@@ -10,7 +10,7 @@
   <img src="assets/purjs-logo-badge.png" alt="purjs logo" height="80" />
 </p>
 
-<h1 align="center">⚡<br>purjs</h1>
+<h1 align="center">🟨<br>purjs</h1>
 
 <p align="center">
   Compile PureScript to <strong>super-optimized ES2022+ JavaScript</strong> for <strong>Node.js, Bun, Deno, and browsers</strong>.
