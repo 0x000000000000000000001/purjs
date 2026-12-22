@@ -224,37 +224,6 @@ const CHARTS = [
       { label: 'PS → JS, purs', value: 1.0, display: '1.00x', bold: false },
     ],
   },
-  {
-    id: 'bench-compile',
-    ariaLabel:
-      'Cold end-to-end compilation across 8 projects: purjs Rust native (--dev and release) vs JS host (lower is better)',
-    unit: 's',
-    caption: '8 projects · 2,671 mod.',
-    maxVal: 100,
-    ticks: [0, 20, 40, 60, 80, 100],
-    rows: [
-      { label: 'purjs Rust --dev', value: 7.65, bold: true },
-      { label: 'purjs Rust host', value: 11.38, bold: false },
-      { label: 'purjs JS host', value: 85.28, bold: false },
-    ],
-  },
-  {
-    id: 'bench-compile-ratio-js',
-    ariaLabel:
-      'Cold end-to-end compilation ratio vs JS host across 8 projects: purjs Rust native (--dev and release) vs JS host (lower is better)',
-    unit: 'x',
-    title: 'Ratio /JS',
-    caption: '8 projects · 2,671 mod.',
-    refValue: 1,
-    refLabel: '1× JS',
-    maxVal: 1.2,
-    ticks: [0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2],
-    rows: [
-      { label: 'purjs Rust --dev', value: 0.09, display: '0.090x', bold: true },
-      { label: 'purjs Rust host', value: 0.13, display: '0.13x', bold: false },
-      { label: 'purjs JS host', value: 1.0, display: '1.00x', bold: false },
-    ],
-  },
 ];
 
 const esc = (s) =>

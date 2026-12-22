@@ -160,12 +160,6 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=81808202)
 
-**Cold compilation across 8 projects (native binary vs JS host):** **far faster** in both `--dev` and release, with byte-identical output.
-
-![Cold end-to-end compilation across 8 projects: purjs Rust native (--dev and release) vs JS host (lower is better)](docs/assets/bench-compile.svg?v=4287824a)
-
-![Cold end-to-end compilation ratio vs JS host across 8 projects: purjs Rust native (--dev and release) vs JS host (lower is better)](docs/assets/bench-compile-ratio-js.svg?v=8754b455)
-
 <sub>Source table: [`b8x` JS vs Go vs PHP vs Rust](https://github.com/0x000000000000000000001/polypurs#focus-on-b8x-js-vs-go-vs-php-vs-rust-end-to-end-compilation-2711-modules-testmain)<br>Related table: [8 projects cold (vs JS host)](https://github.com/0x000000000000000000001/polypurs#-to-js)</sub>
 
 ## Zero library ports (Registry & npm compatible)
