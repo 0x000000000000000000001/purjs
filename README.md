@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <sub>Written in PureScript · Compiled to a native binary by <a href="https://github.com/0x000000000000000000001/purust"><code>purust</code></a></sub>
+  Written in PureScript · Compiled to a native binary by <a href="https://github.com/0x000000000000000000001/purust"><code>purust</code></a>
 </p>
 
 ---
