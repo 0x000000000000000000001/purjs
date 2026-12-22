@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero library ports · 100% Registry &amp; npm compatible</strong>
+  <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero GHC · 100% Registry &amp; npm compatible</strong>
 </p>
 
 ---
@@ -33,7 +33,7 @@ Targets **Linux amd64**, **Linux arm64**, and **macOS arm64**.
 
 > Runtime and compile-time performance are under continuous improvement. If your codebase hits a corner case or an unexpected slowdown, please [open an issue](https://github.com/0x000000000000000000001/purjs/issues) with a minimal repro. Quick-and-dirty issues or repros written by AI are welcome: what matters most is getting feedback to keep improving the compiler.
 
-![purjs single-binary pipeline: PureScript source through purjs into super-optimized ES2022+ modular ESM or single-file bundle, drop-in replacement for purs with zero library ports](docs/assets/purjs-funnel.png)
+![purjs single-binary pipeline: PureScript source through purjs into super-optimized ES2022+ modular ESM or single-file bundle, drop-in replacement for purs with zero GHC](docs/assets/purjs-funnel.png)
 
 ## Try it and delete it (no global install)
 
