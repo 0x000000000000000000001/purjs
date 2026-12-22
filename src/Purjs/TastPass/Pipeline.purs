@@ -12,6 +12,7 @@ module Purjs.TastPass.Pipeline
 
 import Prelude
 
+import Data.Map (Map)
 import Data.Set (Set)
 import Data.Set as Set
 import Purjs.Foreign.PureFfi (PureFfiMap)
@@ -22,7 +23,7 @@ import Purjs.TastPass.StaticSpec as StaticSpec
 import Purjs.TastPass.StaticSpec.Support (StaticDicts, collectExportedStaticDicts)
 import Purjs.TastPass.ThunkFusion as ThunkFusion
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident)
+import PureScript.Backend.Optimizer.CoreFn (Ident, Qualified)
 
 type PipelineResult =
   { module_ :: BackendModule
@@ -30,15 +31,17 @@ type PipelineResult =
   , exportedDicts :: StaticDicts
   }
 
-optimizeModule :: PureFfiMap -> StaticDicts -> BackendModule -> PipelineResult
-optimizeModule pureFfi crossDicts mod0 =
+optimizeModule :: PureFfiMap -> Map (Qualified Ident) Int -> StaticDicts -> BackendModule -> PipelineResult
+optimizeModule pureFfi pureArities crossDicts mod0 =
   let
     r1 = ThunkFusion.optimize mod0
     r2 = CountedEndoFusion.optimize r1.module_
     m2 =
-      if moduleNeedsPreSimplify pureFfi r2.module_ then Simplify.optimize pureFfi r2.module_
+      if moduleNeedsPreSimplify pureFfi r2.module_ then
+        Simplify.optimize pureFfi pureArities r2.module_
       else r2.module_
-    r3 = runStaticFixpoint 6 pureFfi crossDicts m2 (Set.union r1.privateNames r2.privateNames)
+    r3 = runStaticFixpoint 6 pureFfi pureArities crossDicts m2
+      (Set.union r1.privateNames r2.privateNames)
     exportedDicts = collectExportedStaticDicts r3.privateNames r3.module_
   in
     { module_: r3.module_
@@ -49,11 +52,12 @@ optimizeModule pureFfi crossDicts mod0 =
 runStaticFixpoint
   :: Int
   -> PureFfiMap
+  -> Map (Qualified Ident) Int
   -> StaticDicts
   -> BackendModule
   -> Set Ident
   -> { module_ :: BackendModule, privateNames :: Set Ident }
-runStaticFixpoint remaining pureFfi crossDicts mod privs
+runStaticFixpoint remaining pureFfi pureArities crossDicts mod privs
   | remaining <= 0 = { module_: mod, privateNames: privs }
   | otherwise =
       let
@@ -64,6 +68,6 @@ runStaticFixpoint remaining pureFfi crossDicts mod privs
           { module_: specRes.module_, privateNames: privs' }
         else
           let
-            simplified = Simplify.optimize pureFfi specRes.module_
+            simplified = Simplify.optimize pureFfi pureArities specRes.module_
           in
-            runStaticFixpoint (remaining - 1) pureFfi crossDicts simplified privs'
+            runStaticFixpoint (remaining - 1) pureFfi pureArities crossDicts simplified privs'

@@ -44,6 +44,7 @@ import Purjs.Build.Profile as Profile
 import Purjs.CodeGen.Convert
   ( CtorMetaMap
   , FnArityMap
+  , FnConv(..)
   , codegenModule
   , defaultCodegenOptions
   , extractModuleCtors
@@ -533,8 +534,10 @@ translateAndEmit args = do
         }
     else do
       { dicts, dictTargets } <- collectCrossDicts args modName preRefs
+      preArities <- collectPureArities args
+        (earlierNames args.indexByName args.curIdx (map unwrap (Set.toUnfoldable preRefs.mods)))
       tastRes <- Profile.measurePure args.cfg.profile "tast" modNameStr \_ ->
-        TastPass.optimizeModule args.cfg.pureFfiRules dicts args.backendMod
+        TastPass.optimizeModule args.cfg.pureFfiRules preArities dicts args.backendMod
       pure { tastRes, dictReadTargets: dictTargets }
   let
     optMod = tastRes.module_
@@ -542,7 +545,9 @@ translateAndEmit args = do
       if opts.devMode then preRefs
       else ModuleCache.collectExternalRefs modName optMod
     neededOwnerNames = earlierNames args.indexByName args.curIdx
-      (map unwrap (Set.toUnfoldable postRefs.mods) <> [ "Control.Monad.Rec.Class" ])
+      ( map unwrap (Set.toUnfoldable (Set.union preRefs.mods postRefs.mods)) <>
+          [ "Control.Monad.Rec.Class" ]
+      )
   { localCtors, localArities, readCtors } <-
     collectCtorsAndArities args neededOwnerNames
   let
@@ -629,7 +634,7 @@ translateAndEmit args = do
                 Just { owner, key, expected: encodeFnConv <$> Map.lookup q localArities }
           _ -> Nothing
       )
-      (Set.toUnfoldable postRefs.vars :: Array _)
+      (Set.toUnfoldable (Set.union preRefs.vars postRefs.vars) :: Array _)
     freshSave =
       case args.session of
         Nothing -> Nothing
@@ -716,6 +721,24 @@ collectCrossDicts args ownMod preRefs = do
                   (Set.toUnfoldable (ModuleCache.collectSingleDictExternalVars ownMod dict))
               go visitedVars' loadedOwners' (tail <> extraVars) reachable'
     Just { head: _, tail } -> go visitedVars loadedOwners tail reachable
+
+collectPureArities :: TranslateArgs -> Array String -> Effect (Map (Qualified Ident) Int)
+collectPureArities args owners =
+  foldM step Map.empty owners
+  where
+  step acc ownerName =
+    awaitOwnerExports args ownerName >>= case _ of
+      Nothing -> pure acc
+      Just exp ->
+        pure $ Map.union
+          ( map
+              ( case _ of
+                  FnPureUncurried n -> n
+                  FnEffectDirect n -> n + 1
+              )
+              exp.arities
+          )
+          acc
 
 collectCtorsAndArities
   :: TranslateArgs

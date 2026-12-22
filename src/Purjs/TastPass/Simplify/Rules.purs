@@ -14,13 +14,16 @@ module Purjs.TastPass.Simplify.Rules
 
 import Prelude
 
+import Control.Monad.State (State)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (any)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
+import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Foreign.PureFfi (PureFfiMap, PureFfiRule(..))
+import Purjs.TastPass.Common.Freshen (freshLevel)
 import Purjs.TastPass.Common.NeutralExpr (peel)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
@@ -43,47 +46,84 @@ tryApplyPureFfi
   -> (NeutralExpr -> Boolean)
   -> NeutralExpr
   -> NEA.NonEmptyArray NeutralExpr
-  -> Maybe NeutralExpr
+  -> State Int (Maybe NeutralExpr)
 tryApplyPureFfi pureFfi isPure fn args
-  | Map.isEmpty pureFfi = Nothing
+  | Map.isEmpty pureFfi = pure Nothing
   | Var q <- peel fn
   , Just rule <- Map.lookup q pureFfi =
       let
         aArr = NEA.toArray args
+        nArgs = A.length aArr
         applyRest base arity = case NEA.fromArray (A.drop arity aArr) of
           Nothing -> Just base
           Just rest -> Just (NeutralExpr (App base rest))
+        allDroppedPure arity keptSet =
+          A.all identity
+            ( A.mapWithIndex
+                (\i a -> A.elem i keptSet || isPure a)
+                (A.take arity aArr)
+            )
+        etaExpand arity mkBody = do
+          missing <- traverse (\_ -> Tuple Nothing <$> freshLevel) (A.range nArgs (arity - 1))
+          let
+            fullArgs = aArr <> map (\(Tuple id l) -> NeutralExpr (Local id l)) missing
+          case NEA.fromArray missing, mkBody fullArgs of
+            Just neMissing, Just body -> pure (Just (NeutralExpr (Abs neMissing body)))
+            _, _ -> pure Nothing
       in
         case rule of
           FfiProj { arity, index }
-            | A.length aArr >= arity
-            , A.all isPure (A.take arity aArr)
+            | nArgs >= arity
+            , allDroppedPure arity [ index ]
             , Just target <- A.index aArr index ->
-                applyRest target arity
+                pure (applyRest target arity)
+            | nArgs < arity
+            , allDroppedPure nArgs [ index ] ->
+                etaExpand arity (\full -> A.index full index)
           FfiApply { arity, fnIndex, argIndices }
-            | A.length aArr >= arity
-            , A.all isPure (A.take arity aArr)
+            | nArgs >= arity
+            , allDroppedPure arity (A.cons fnIndex argIndices)
             , Just fnArg <- A.index aArr fnIndex
             , Just callArgs <- traverseIdx aArr argIndices
             , Just neArgs <- NEA.fromArray callArgs ->
-                applyRest (NeutralExpr (App fnArg neArgs)) arity
+                pure (applyRest (NeutralExpr (App fnArg neArgs)) arity)
+            | nArgs < arity
+            , allDroppedPure nArgs (A.cons fnIndex argIndices) ->
+                etaExpand arity
+                  ( \full -> do
+                      fnArg <- A.index full fnIndex
+                      callArgs <- traverseIdx full argIndices
+                      neArgs <- NEA.fromArray callArgs
+                      Just (NeutralExpr (App fnArg neArgs))
+                  )
           FfiApplyEmptyObj { arity, fnIndex }
-            | A.length aArr >= arity
-            , A.all isPure (A.take arity aArr)
+            | nArgs >= arity
+            , allDroppedPure arity [ fnIndex ]
             , Just fnArg <- A.index aArr fnIndex ->
-                applyRest
-                  (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
-                  arity
-          _ -> Nothing
-  | otherwise = Nothing
+                pure
+                  ( applyRest
+                      (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
+                      arity
+                  )
+            | nArgs < arity
+            , allDroppedPure nArgs [ fnIndex ] ->
+                etaExpand arity
+                  ( \full -> do
+                      fnArg <- A.index full fnIndex
+                      Just
+                        (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
+                  )
+          _ -> pure Nothing
+  | otherwise = pure Nothing
+
+traverseIdx :: forall a. Array a -> Array Int -> Maybe (Array a)
+traverseIdx arr idxs = go 0 []
   where
-  traverseIdx arr idxs = go 0 []
-    where
-    go i acc = case A.index idxs i of
-      Nothing -> Just acc
-      Just idx -> case A.index arr idx of
-        Nothing -> Nothing
-        Just v -> go (i + 1) (A.snoc acc v)
+  go i acc = case A.index idxs i of
+    Nothing -> Just acc
+    Just idx -> case A.index arr idx of
+      Nothing -> Nothing
+      Just v -> go (i + 1) (A.snoc acc v)
 
 -- | Merge `Update (Lit (LitRecord baseProps)) updProps` into a single closed
 -- | `Lit (LitRecord merged)` when all updated and overwritten values are pure.

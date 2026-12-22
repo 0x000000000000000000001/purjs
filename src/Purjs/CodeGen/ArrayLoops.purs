@@ -1062,6 +1062,13 @@ isEffectPure :: TcoExpr -> Boolean
 isEffectPure (TcoExpr _ syn) = case syn of
   Var (Qualified (Just (ModuleName "Effect")) (Ident "pureE")) -> true
   Var (Qualified (Just (ModuleName "Control.Monad.ST.Internal")) (Ident "pure_")) -> true
+  Accessor (TcoExpr _ (Var (Qualified (Just (ModuleName "Effect")) (Ident "applicativeEffect"))))
+    (GetProp "pure") -> true
+  Accessor
+    ( TcoExpr _
+        (Var (Qualified (Just (ModuleName "Control.Monad.ST.Internal")) (Ident "applicativeST")))
+    )
+    (GetProp "pure") -> true
   Abs args (TcoExpr _ (EffectPure (TcoExpr _ (Local _ l)))) ->
     case NonEmptyArray.toArray args of
       [ Tuple _ p ] -> p == l

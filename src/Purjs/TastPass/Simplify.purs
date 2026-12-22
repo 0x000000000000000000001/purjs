@@ -13,6 +13,8 @@ import Control.Monad.State (State, evalState)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (all, any, foldr)
+import Data.Map (Map)
+import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Traversable (traverse)
@@ -41,7 +43,7 @@ import Purjs.TastPass.Simplify.Rules
   )
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Prop(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Prop(..), Qualified)
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax
   ( BackendAccessor(..)
@@ -53,44 +55,52 @@ import PureScript.Backend.Optimizer.Syntax
   , Pair(..)
   )
 
-optimize :: PureFfiMap -> BackendModule -> BackendModule
-optimize pureFfi mod =
-  mod
-    { bindings = map
-        ( \g -> g
-            { bindings = map
-                ( \(Tuple ident expr) ->
-                    if not (bounded Budget.scanNodes expr) then Tuple ident expr
-                    else Tuple ident
-                      (evalState (simplifyExpr pureFfi Budget.simplifyDepth expr) (maxLevel expr + 1))
-                )
-                g.bindings
-            }
-        )
-        mod.bindings
-    }
+type SimplifyEnv =
+  { pureFfi :: PureFfiMap
+  , pureArities :: Map (Qualified Ident) Int
+  }
 
-simplifyExpr :: PureFfiMap -> Int -> NeutralExpr -> State Int NeutralExpr
-simplifyExpr pureFfi fuel expr@(NeutralExpr syntax)
+optimize :: PureFfiMap -> Map (Qualified Ident) Int -> BackendModule -> BackendModule
+optimize pureFfi pureArities mod =
+  let
+    env = { pureFfi, pureArities }
+  in
+    mod
+      { bindings = map
+          ( \g -> g
+              { bindings = map
+                  ( \(Tuple ident expr) ->
+                      if not (bounded Budget.scanNodes expr) then Tuple ident expr
+                      else Tuple ident
+                        (evalState (simplifyExpr env Budget.simplifyDepth expr) (maxLevel expr + 1))
+                  )
+                  g.bindings
+              }
+          )
+          mod.bindings
+      }
+
+simplifyExpr :: SimplifyEnv -> Int -> NeutralExpr -> State Int NeutralExpr
+simplifyExpr env fuel expr@(NeutralExpr syntax)
   | fuel <= 0 = pure expr
   | otherwise = do
-      descended <- NeutralExpr <$> traverse (simplifyExpr pureFfi fuel) syntax
-      step pureFfi fuel descended
+      descended <- NeutralExpr <$> traverse (simplifyExpr env fuel) syntax
+      step env fuel descended
 
-step :: PureFfiMap -> Int -> NeutralExpr -> State Int NeutralExpr
-step pureFfi fuel expr@(NeutralExpr syntax)
+step :: SimplifyEnv -> Int -> NeutralExpr -> State Int NeutralExpr
+step env fuel expr@(NeutralExpr syntax)
   | fuel <= 0 = pure expr
   | otherwise = case syntax of
-      App fn args -> stepApp pureFfi fuel expr fn args
-      UncurriedApp fn args -> stepUncurriedApp pureFfi fuel expr fn args
-      Accessor target acc -> stepAccessor pureFfi fuel expr target acc
+      App fn args -> stepApp env fuel expr fn args
+      UncurriedApp fn args -> stepUncurriedApp env fuel expr fn args
+      Accessor target acc -> stepAccessor env fuel expr target acc
       Update base props ->
-        case mergeRecordUpdate isPureVal base props of
+        case mergeRecordUpdate (isPureVal env) base props of
           Just merged -> pure merged
           Nothing -> pure expr
-      PrimOp op -> pure (stepPrimOp expr op)
-      Branch pairs def -> stepBranch pureFfi fuel expr pairs def
-      Let ident lvl val body -> stepLet pureFfi fuel ident lvl val body
+      PrimOp op -> pure (stepPrimOp env expr op)
+      Branch pairs def -> stepBranch env fuel expr pairs def
+      Let ident lvl val body -> stepLet env fuel ident lvl val body
       Abs p1 (NeutralExpr (Abs p2 body)) ->
         pure (NeutralExpr (Abs (p1 <> p2) body))
       Abs p1 (NeutralExpr (LetRec lvl binds (NeutralExpr (Local mbId lvl'))))
@@ -112,18 +122,19 @@ step pureFfi fuel expr@(NeutralExpr syntax)
       _ -> pure expr
 
 stepApp
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> NeutralExpr
   -> NeutralExpr
   -> NEA.NonEmptyArray NeutralExpr
   -> State Int NeutralExpr
-stepApp pureFfi fuel expr fn args
-  | Just rewritten <- tryApplyPureFfi pureFfi isPureVal fn args =
-      simplifyExpr pureFfi (fuel - 1) rewritten
-  | otherwise = case peel fn of
+stepApp env fuel expr fn args =
+  tryApplyPureFfi env.pureFfi (isPureVal env) fn args >>= case _ of
+    Just rewritten -> simplifyExpr env (fuel - 1) rewritten
+    Nothing -> case peel fn of
+      Fail msg -> pure (NeutralExpr (Fail msg))
       App fn0 args0 ->
-        stepApp pureFfi fuel (NeutralExpr (App fn0 (args0 <> args))) fn0 (args0 <> args)
+        stepApp env fuel (NeutralExpr (App fn0 (args0 <> args))) fn0 (args0 <> args)
       Abs params body -> do
         Tuple params' body' <- freshenAbsM params body
         let pArr = NEA.toArray params'
@@ -131,21 +142,21 @@ stepApp pureFfi fuel expr fn args
         let m = A.length pArr
         let n = A.length aArr
         if m == n then
-          stepWrapLets pureFfi (fuel - 1) (A.zip pArr aArr) body'
+          stepWrapLets env (fuel - 1) (A.zip pArr aArr) body'
         else if n > m then do
           let
             remArgs = NEA.fromArray (A.drop m aArr)
           inner <- case remArgs of
-            Just ne -> step pureFfi (fuel - 1) (NeutralExpr (App body' ne))
+            Just ne -> step env (fuel - 1) (NeutralExpr (App body' ne))
             Nothing -> pure body'
-          stepWrapLets pureFfi (fuel - 1) (A.zip pArr (A.take m aArr)) inner
+          stepWrapLets env (fuel - 1) (A.zip pArr (A.take m aArr)) inner
         else do
           let
             remParams = NEA.fromArray (A.drop n pArr)
             wrapped = case remParams of
               Just ne -> NeutralExpr (Abs ne body')
               Nothing -> body'
-          stepWrapLets pureFfi (fuel - 1) (A.zip (A.take n pArr) aArr) wrapped
+          stepWrapLets env (fuel - 1) (A.zip (A.take n pArr) aArr) wrapped
       Let id l v inner -> do
         let argsFree = any (hasFreeLevel l) args
         Tuple l' inner' <-
@@ -153,11 +164,11 @@ stepApp pureFfi fuel expr fn args
             fresh <- freshLevel
             pure (Tuple fresh (renameLevel l fresh inner))
           else pure (Tuple l inner)
-        applied <- step pureFfi (fuel - 1) (NeutralExpr (App inner' args))
-        stepLet pureFfi (fuel - 1) id l' v applied
+        applied <- step env (fuel - 1) (NeutralExpr (App inner' args))
+        stepLet env (fuel - 1) id l' v applied
       Branch pairs def
         | NEA.length pairs <= Budget.caseOfCaseMaxArms
-        , all isPureVal args -> do
+        , all (isPureVal env) args -> do
             let
               bindArg a =
                 if isCheapAtom a then pure { bind: Nothing, ref: a }
@@ -172,60 +183,60 @@ stepApp pureFfi fuel expr fn args
               Nothing -> pure expr
               Just neRefs -> do
                 pairs' <- traverse
-                  (\(Pair c b) -> Pair c <$> step pureFfi (fuel - 1) (NeutralExpr (App b neRefs)))
+                  (\(Pair c b) -> Pair c <$> step env (fuel - 1) (NeutralExpr (App b neRefs)))
                   pairs
-                def' <- step pureFfi (fuel - 1) (NeutralExpr (App def neRefs))
-                br <- stepBranch pureFfi (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
-                stepWrapLets pureFfi (fuel - 1) binds br
+                def' <- step env (fuel - 1) (NeutralExpr (App def neRefs))
+                br <- stepBranch env (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
+                stepWrapLets env (fuel - 1) binds br
       _ -> pure expr
 
 stepUncurriedApp
-  :: PureFfiMap -> Int -> NeutralExpr -> NeutralExpr -> Array NeutralExpr -> State Int NeutralExpr
-stepUncurriedApp pureFfi fuel expr fn args = case peel fn of
+  :: SimplifyEnv -> Int -> NeutralExpr -> NeutralExpr -> Array NeutralExpr -> State Int NeutralExpr
+stepUncurriedApp env fuel expr fn args = case peel fn of
   UncurriedAbs params body | A.length params == A.length args -> case NEA.fromArray params of
     Just neParams -> do
       Tuple params' body' <- freshenAbsM neParams body
-      stepWrapLets pureFfi (fuel - 1) (A.zip (NEA.toArray params') args) body'
+      stepWrapLets env (fuel - 1) (A.zip (NEA.toArray params') args) body'
     Nothing -> pure body
   _ -> pure expr
 
 stepWrapLets
-  :: PureFfiMap -> Int -> Array (Tuple Binder NeutralExpr) -> NeutralExpr -> State Int NeutralExpr
-stepWrapLets pureFfi fuel binds body =
+  :: SimplifyEnv -> Int -> Array (Tuple Binder NeutralExpr) -> NeutralExpr -> State Int NeutralExpr
+stepWrapLets env fuel binds body =
   foldr
     ( \(Tuple (Tuple mbId lvl) arg) accM -> do
         acc <- accM
-        stepLet pureFfi fuel mbId lvl arg acc
+        stepLet env fuel mbId lvl arg acc
     )
     (pure body)
     binds
 
 stepAccessor
-  :: PureFfiMap -> Int -> NeutralExpr -> NeutralExpr -> BackendAccessor -> State Int NeutralExpr
-stepAccessor pureFfi fuel expr target acc = case peel target of
+  :: SimplifyEnv -> Int -> NeutralExpr -> NeutralExpr -> BackendAccessor -> State Int NeutralExpr
+stepAccessor env fuel expr target acc = case peel target of
   Let id l v inner -> do
-    proj <- step pureFfi (fuel - 1) (NeutralExpr (Accessor inner acc))
-    stepLet pureFfi (fuel - 1) id l v proj
+    proj <- step env (fuel - 1) (NeutralExpr (Accessor inner acc))
+    stepLet env (fuel - 1) id l v proj
   Branch pairs def | NEA.length pairs <= Budget.caseOfCaseMaxArms -> do
     pairs' <- traverse
-      (\(Pair c b) -> Pair c <$> step pureFfi (fuel - 1) (NeutralExpr (Accessor b acc)))
+      (\(Pair c b) -> Pair c <$> step env (fuel - 1) (NeutralExpr (Accessor b acc)))
       pairs
-    def' <- step pureFfi (fuel - 1) (NeutralExpr (Accessor def acc))
-    stepBranch pureFfi (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
+    def' <- step env (fuel - 1) (NeutralExpr (Accessor def acc))
+    stepBranch env (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
   Lit (LitRecord props) | GetProp prop <- acc ->
     case A.find (\(Prop k _) -> k == prop) props of
       Just (Prop _ v)
-        | A.all (\(Prop k other) -> k == prop || isPureVal other) props ->
+        | A.all (\(Prop k other) -> k == prop || isPureVal env other) props ->
             pure v
       _ -> pure expr
   Update base props | GetProp prop <- acc ->
     case A.find (\(Prop k _) -> k == prop) props of
       Just (Prop _ v)
-        | isPureVal base && A.all (\(Prop k other) -> k == prop || isPureVal other) props ->
+        | isPureVal env base && A.all (\(Prop k other) -> k == prop || isPureVal env other) props ->
             pure v
       Nothing
-        | A.all (\(Prop _ other) -> isPureVal other) props ->
-            step pureFfi (fuel - 1) (NeutralExpr (Accessor base acc))
+        | A.all (\(Prop _ other) -> isPureVal env other) props ->
+            step env (fuel - 1) (NeutralExpr (Accessor base acc))
       _ -> pure expr
   CtorSaturated _ _ _ _ fields | GetCtorField _ _ _ _ _ idx <- acc ->
     case A.index fields idx of
@@ -235,12 +246,12 @@ stepAccessor pureFfi fuel expr target acc = case peel target of
   _ -> pure expr
   where
   allOtherPure idx fs = A.all identity
-    (A.mapWithIndex (\i (Tuple _ e) -> i == idx || isPureVal e) fs)
+    (A.mapWithIndex (\i (Tuple _ e) -> i == idx || isPureVal env e) fs)
 
-stepPrimOp :: NeutralExpr -> BackendOperator NeutralExpr -> NeutralExpr
-stepPrimOp expr = case _ of
+stepPrimOp :: SimplifyEnv -> NeutralExpr -> BackendOperator NeutralExpr -> NeutralExpr
+stepPrimOp env expr = case _ of
   Op1 (OpIsTag tag) arg -> case peel arg of
-    CtorSaturated q _ _ _ fields | A.all (\(Tuple _ v) -> isPureVal v) fields ->
+    CtorSaturated q _ _ _ fields | A.all (\(Tuple _ v) -> isPureVal env v) fields ->
       NeutralExpr (Lit (LitBoolean (q == tag)))
     Var q | q == tag ->
       NeutralExpr (Lit (LitBoolean true))
@@ -261,13 +272,13 @@ stepPrimOp expr = case _ of
   _ -> expr
 
 stepBranch
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> NeutralExpr
   -> NEA.NonEmptyArray (Pair NeutralExpr)
   -> NeutralExpr
   -> State Int NeutralExpr
-stepBranch pureFfi fuel expr pairs def =
+stepBranch env fuel _ pairs def =
   let
     go acc arr = case A.uncons arr of
       Nothing -> { kept: acc, hitTrue: Nothing }
@@ -282,11 +293,11 @@ stepBranch pureFfi fuel expr pairs def =
     res = go [] (NEA.toArray pairs)
   in
     case res.kept, res.hitTrue of
-      [], Just b -> simplifyExpr pureFfi (fuel - 1) b
-      [], Nothing -> simplifyExpr pureFfi (fuel - 1) def
+      [], Just b -> simplifyExpr env (fuel - 1) b
+      [], Nothing -> simplifyExpr env (fuel - 1) def
       ks, Just b -> case NEA.fromArray ks of
         Just ne -> pure (NeutralExpr (Branch ne b))
-        Nothing -> simplifyExpr pureFfi (fuel - 1) b
+        Nothing -> simplifyExpr env (fuel - 1) b
       ks, Nothing ->
         let
           curBranch = case NEA.fromArray ks of
@@ -294,22 +305,22 @@ stepBranch pureFfi fuel expr pairs def =
             Nothing -> def
         in
           case curBranch of
-            NeutralExpr (Branch ps d) -> floatCommonBranchAbs pureFfi fuel ps d curBranch
+            NeutralExpr (Branch ps d) -> floatCommonBranchAbs env fuel ps d curBranch
             _ -> pure curBranch
 
 -- | Float common outer `Abs` parameters out of a `Branch` when every arm
 -- | returns a lambda and all branch conditions are pure. Raises recursive
 -- | function arity (e.g. specialized MTL/Reader/State loops) to unlock TCO.
 floatCommonBranchAbs
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> NEA.NonEmptyArray (Pair NeutralExpr)
   -> NeutralExpr
   -> NeutralExpr
   -> State Int NeutralExpr
-floatCommonBranchAbs pureFfi fuel pairs def orig
+floatCommonBranchAbs env fuel pairs def orig
   | fuel <= 0 = pure orig
-  | not (NEA.all (\(Pair c _) -> isPureVal c) pairs) = pure orig
+  | not (NEA.all (\(Pair c _) -> isPureVal env c) pairs) = pure orig
   | otherwise =
       case traverse (\(Pair c b) -> Tuple c <$> peelAbsArm b) (NEA.toArray pairs), peelAbsArm def of
         Just armList, Just defArm ->
@@ -341,7 +352,7 @@ floatCommonBranchAbs pureFfi fuel pairs def orig
                 of
                 Just neParams, Just nePairs -> do
                   let newBranch = NeutralExpr (Branch nePairs (rebindArm defArm))
-                  simplified <- simplifyExpr pureFfi (fuel - 1) newBranch
+                  simplified <- simplifyExpr env (fuel - 1) newBranch
                   pure (NeutralExpr (Abs neParams simplified))
                 _, _ -> pure orig
         _, _ -> pure orig
@@ -357,25 +368,25 @@ floatCommonBranchAbs pureFfi fuel pairs def orig
         _ -> Nothing
 
 stepLet
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> Maybe Ident
   -> Level
   -> NeutralExpr
   -> NeutralExpr
   -> State Int NeutralExpr
-stepLet pureFfi fuel ident lvl val body
+stepLet env fuel ident lvl val body
   | fuel <= 0 = pure (NeutralExpr (Let ident lvl val body))
   | local lvl body = pure val
-  | not (hasFreeLevel lvl body) && isPureVal val = pure body
+  | not (hasFreeLevel lvl body) && isPureVal env val = pure body
   | isAtomicSub val body = do
       let subbed = replaceLevelWithExpr lvl val body
-      simplifyExpr pureFfi (fuel - 1) subbed
+      simplifyExpr env (fuel - 1) subbed
   | isPartialTraverseArray val
-  , countLevelCap 2 lvl body == 1
-  , allUsesAreCalls lvl (freeLevels val) body -> do
+      && countLevelCap 2 lvl body == 1
+      && allUsesAreCalls lvl (freeLevels val) body = do
       subbed <- replaceWithFreshM lvl val body
-      simplifyExpr pureFfi (fuel - 1) subbed
+      simplifyExpr env (fuel - 1) subbed
   | otherwise = case peel val of
       Let id2 l2 v1 v2 -> do
         Tuple l2' v2' <-
@@ -383,16 +394,16 @@ stepLet pureFfi fuel ident lvl val body
             fresh <- freshLevel
             pure (Tuple fresh (renameLevel l2 fresh v2))
           else pure (Tuple l2 v2)
-        inner <- stepLet pureFfi (fuel - 1) ident lvl v2' body
-        stepLet pureFfi (fuel - 1) id2 l2' v1 inner
+        inner <- stepLet env (fuel - 1) ident lvl v2' body
+        stepLet env (fuel - 1) id2 l2' v1 inner
       Lit (LitRecord _) ->
-        tryInlineProjected pureFfi fuel ident lvl val body
+        tryInlineProjected env fuel ident lvl val body
       CtorSaturated _ _ _ _ _ ->
-        tryInlineProjected pureFfi fuel ident lvl val body
+        tryInlineProjected env fuel ident lvl val body
       Abs _ _ ->
-        tryInlineLambda pureFfi fuel ident lvl val body
+        tryInlineLambda env fuel ident lvl val body
       UncurriedAbs _ _ ->
-        tryInlineLambda pureFfi fuel ident lvl val body
+        tryInlineLambda env fuel ident lvl val body
       Branch pairs def
         | NEA.length pairs <= Budget.caseOfCaseMaxArms
         , exprSizeCap Budget.caseOfCaseMaxNodes body < Budget.caseOfCaseMaxNodes
@@ -400,43 +411,43 @@ stepLet pureFfi fuel ident lvl val body
             let
               commuteArm b = do
                 bodyFresh <- freshenBindersM body
-                stepLet pureFfi (fuel - 1) ident lvl b bodyFresh
+                stepLet env (fuel - 1) ident lvl b bodyFresh
             pairs' <- traverse (\(Pair c b) -> Pair c <$> commuteArm b) pairs
             def' <- commuteArm def
-            stepBranch pureFfi (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
+            stepBranch env (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
       _ ->
         pure (NeutralExpr (Let ident lvl val body))
 
 tryInlineProjected
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> Maybe Ident
   -> Level
   -> NeutralExpr
   -> NeutralExpr
   -> State Int NeutralExpr
-tryInlineProjected pureFfi fuel ident lvl val body =
+tryInlineProjected env fuel ident lvl val body =
   let
     fvs = freeLevels val
   in
     if
-      isPureVal val
+      isPureVal env val
         && bounded Budget.inlineBody val
         && onlyProjectedOrTagChecked lvl fvs body then do
       subbed <- replaceWithFreshM lvl val body
-      simplifyExpr pureFfi (fuel - 1) subbed
+      simplifyExpr env (fuel - 1) subbed
     else
       pure (NeutralExpr (Let ident lvl val body))
 
 tryInlineLambda
-  :: PureFfiMap
+  :: SimplifyEnv
   -> Int
   -> Maybe Ident
   -> Level
   -> NeutralExpr
   -> NeutralExpr
   -> State Int NeutralExpr
-tryInlineLambda pureFfi fuel ident lvl val body =
+tryInlineLambda env fuel ident lvl val body =
   let
     uses = countLevelCap (Budget.smallInlineMaxUses + 1) lvl body
     fvs = freeLevels val
@@ -454,7 +465,7 @@ tryInlineLambda pureFfi fuel ident lvl val body =
   in
     if canInline then do
       subbed <- replaceWithFreshM lvl val body
-      simplifyExpr pureFfi (fuel - 1) subbed
+      simplifyExpr env (fuel - 1) subbed
     else
       pure (NeutralExpr (Let ident lvl val body))
 
@@ -465,8 +476,8 @@ replaceWithFreshM target replacement = go
     Local _ l | l == target -> freshenBindersM replacement
     other -> traverseNonShadowed target go other
 
-isPureVal :: NeutralExpr -> Boolean
-isPureVal expr = not (hasEffects expr) && not (hasLetRec expr) && go expr
+isPureVal :: SimplifyEnv -> NeutralExpr -> Boolean
+isPureVal env expr = not (hasEffects expr) && not (hasLetRec expr) && go expr
   where
   go (NeutralExpr syntax) = case syntax of
     Var _ -> true
@@ -485,6 +496,11 @@ isPureVal expr = not (hasEffects expr) && not (hasLetRec expr) && go expr
     CtorSaturated _ _ _ _ fs -> A.all (\(Tuple _ v) -> go v) fs
     PrimOp (Op1 _ a) -> go a
     PrimOp (Op2 _ a b) -> go a && go b
+    App fn args
+      | Var q <- peel fn
+      , Just arity <- Map.lookup q env.pureArities
+      , NEA.length args < arity ->
+          NEA.all go args
     _ -> false
 
 isCheapAtom :: NeutralExpr -> Boolean

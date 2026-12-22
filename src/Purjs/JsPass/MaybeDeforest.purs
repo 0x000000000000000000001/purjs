@@ -27,6 +27,7 @@ import Purjs.JsAst
   , JsIdent(..)
   , JsObjElem(..)
   , JsStmt(..)
+  , JsUnaryOp(..)
   , identToString
   )
 import Purjs.JsPass.AstUtil
@@ -58,7 +59,48 @@ rewriteBlock stmts = go 0 []
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
-  tryRewriteAt ix = do
+  tryRewriteAt ix = case tryRewriteTwoIfs ix of
+    Just r -> Just r
+    Nothing -> case tryRewriteSingleIf ix of
+      Just r -> Just r
+      Nothing -> tryRewriteCompoundAndIf ix
+
+  tryRewriteCompoundAndIf ix = do
+    stmt0 <- Array.index stmts ix
+    Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
+    if ctorT.tag == ctorF.tag then Nothing
+    else case Array.index stmts (ix + 1) of
+      Just (JsIf (JsBinary JsAnd guard1 guard2) body1 []) -> do
+        tag1 <- matchGuardTag tmpId guard1
+        let restStmts = Array.drop (ix + 2) stmts
+        if countLocalRefsStmts tmpId restStmts > 0 then Nothing
+        else do
+          Tuple ifCond ifCtor <-
+            if tag1 == ctorT.tag then Just (Tuple cond ctorT)
+            else if tag1 == ctorF.tag then Just (Tuple (negateCond cond) ctorF)
+            else Nothing
+          let guard2Stmt = [ JsExprStmt guard2 ]
+          if not (onlyFieldReads tmpId guard2Stmt && onlyFieldReads tmpId body1) then Nothing
+          else do
+            let
+              -- Bind multi-use / non-atom fields safely inside the outer `if (ifCond)`.
+              combinedBody = [ JsIf guard2 body1 [] ]
+              rewritten = replaceFieldReads true tmpId ifCtor.fields combinedBody
+            Just { nextIx: ix + 2, emitted: [ JsIf ifCond rewritten [] ] }
+      _ -> Nothing
+
+  matchGuardTag target = case _ of
+    JsBinary JsEq (JsProp (JsVar (Qualified Nothing id)) "tag") tagExpr | id == target ->
+      extractIntTag tagExpr
+    JsBinary JsEq (JsVar (Qualified Nothing id))
+      (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
+      | id == target && nid == JsUserIdent (Ident "Nothing") -> Just 0
+    JsBinary JsNotEq (JsVar (Qualified Nothing id))
+      (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
+      | id == target && nid == JsUserIdent (Ident "Nothing") -> Just 1
+    _ -> Nothing
+
+  tryRewriteTwoIfs ix = do
     stmt0 <- Array.index stmts ix
     Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
     if ctorT.tag == ctorF.tag then Nothing
@@ -74,7 +116,6 @@ rewriteBlock stmts = go 0 []
           _ -> false
         afterIdx = if hasTrailingFail then restStart + 1 else restStart
         restStmts = Array.drop afterIdx stmts
-      -- Ensure tmpId does not escape beyond these two branches.
       if countLocalRefsStmts tmpId restStmts > 0 then Nothing
       else if
         not (endsWithControlTransfer body1 && endsWithControlTransfer body2) && hasTrailingFail then
@@ -85,14 +126,44 @@ rewriteBlock stmts = go 0 []
           else if tag1 == ctorF.tag && tag2 == ctorT.tag then Just (Tuple body2 body1)
           else Nothing
         if not (onlyFieldReads tmpId bodyT && onlyFieldReads tmpId bodyF) then Nothing
+        else Just
+          { nextIx: afterIdx
+          , emitted:
+              [ JsIf cond (replaceFieldReads false tmpId ctorT.fields bodyT)
+                  (replaceFieldReads false tmpId ctorF.fields bodyF)
+              ]
+          }
+
+  tryRewriteSingleIf ix = do
+    stmt0 <- Array.index stmts ix
+    Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
+    if ctorT.tag == ctorF.tag then Nothing
+    else do
+      stmt1 <- Array.index stmts (ix + 1)
+      Tuple tag1 body1 <- matchTagIf tmpId stmt1
+      if not (endsWithControlTransfer body1) then Nothing
+      else do
+        let restStmts = Array.drop (ix + 2) stmts
+        Tuple ifCond (Tuple ifCtor fallCtor) <-
+          if tag1 == ctorT.tag then Just (Tuple cond (Tuple ctorT ctorF))
+          else if tag1 == ctorF.tag then Just (Tuple (negateCond cond) (Tuple ctorF ctorT))
+          else Nothing
+        if not (onlyFieldReads tmpId body1 && onlyFieldReads tmpId restStmts) then Nothing
         else do
           let
-            bodyT' = replaceFieldReads tmpId ctorT.fields bodyT
-            bodyF' = replaceFieldReads tmpId ctorF.fields bodyF
-          Just
-            { nextIx: afterIdx
-            , emitted: [ JsIf cond bodyT' bodyF' ]
-            }
+            hoistAllFall = case restStmts of
+              [ JsReturn _ ] -> false
+              _ -> true
+            body1' = replaceFieldReads false tmpId ifCtor.fields body1
+            rest' = replaceFieldReads hoistAllFall tmpId fallCtor.fields restStmts
+          Just { nextIx: len, emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock rest' }
+
+negateCond :: JsExpr -> JsExpr
+negateCond = case _ of
+  JsUnary JsNot e -> e
+  JsBinary JsEq a b -> JsBinary JsNotEq a b
+  JsBinary JsNotEq a b -> JsBinary JsEq a b
+  other -> JsUnary JsNot other
 
 matchTernaryCtorBind :: JsStmt -> Maybe (Tuple JsIdent (Tuple JsExpr (Tuple CtorApp CtorApp)))
 matchTernaryCtorBind = case _ of
@@ -241,10 +312,18 @@ parseFieldIndex = case _ of
   "_8" -> Just 7
   _ -> Nothing
 
-replaceFieldReads :: JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
-replaceFieldReads target fields body =
+replaceFieldReads :: Boolean -> JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
+replaceFieldReads hoistNonLit target fields body =
   let
     counts = countFieldReads target body
+    isSafeInline e = case e of
+      JsInt _ -> true
+      JsNumber _ -> true
+      JsString _ -> true
+      JsBool _ -> true
+      JsNull -> true
+      JsUndefined -> true
+      _ -> false
     prefixAndMap = foldl
       ( \acc ix -> case Array.index fields ix of
           Nothing -> acc
@@ -254,9 +333,8 @@ replaceFieldReads target fields body =
                 Just n -> n
                 Nothing -> 0
             in
-              if cnt == 0 then
-                acc
-              else if cnt == 1 || isSimpleAtom fieldExpr then
+              if cnt == 0 then acc
+              else if isSafeInline fieldExpr || (not hoistNonLit && (cnt == 1 || isSimpleAtom fieldExpr)) then
                 acc { repl = Map.insert ix fieldExpr acc.repl }
               else
                 let

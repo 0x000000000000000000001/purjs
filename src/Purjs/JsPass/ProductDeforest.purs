@@ -28,11 +28,41 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsPass.AstUtil (isPureExpr, isSimpleAtom, mapBlocksBottomUp)
+import Purjs.JsPass.AstUtil (isPureExpr, isSimpleAtom, mapBlocksBottomUp, mapExprsBottomUp)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false rewriteBlock
+run = mapExprsBottomUp simplifyObjSpreads <<< mapBlocksBottomUp false rewriteBlock
+
+simplifyObjSpreads :: JsExpr -> JsExpr
+simplifyObjSpreads = case _ of
+  JsObject elems | Array.any isInlineableSpread elems ->
+    JsObject (dedupOverwrittenProps (Array.concatMap expandElem elems))
+  other -> other
+  where
+  isInlineableSpread = case _ of
+    JsObjSpread (JsObject inner) -> Array.all isPureProp inner
+    _ -> false
+
+  isPureProp = case _ of
+    JsObjProp _ e -> isPureExpr e
+    JsObjSpread _ -> false
+
+  expandElem = case _ of
+    JsObjSpread (JsObject inner) | Array.all isPureProp inner -> inner
+    other -> [ other ]
+
+dedupOverwrittenProps :: Array JsObjElem -> Array JsObjElem
+dedupOverwrittenProps elems =
+  let
+    step (Tuple seen acc) el = case el of
+      JsObjProp k e
+        | Array.elem k seen && isPureExpr e -> Tuple seen acc
+        | otherwise -> Tuple (Array.snoc seen k) (Array.cons el acc)
+      JsObjSpread _ -> Tuple [] (Array.cons el acc)
+  in
+    case Array.foldr (\el st -> step st el) (Tuple [] []) elems of
+      Tuple _ out -> out
 
 rewriteBlock :: Array JsStmt -> Array JsStmt
 rewriteBlock stmts = go 0 []

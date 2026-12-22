@@ -3,7 +3,8 @@
 -- | Every rule is strictly gated on `ctx.hasContract "<ModuleName>"` so custom
 -- | or patched `foreign.js` files automatically fall back untouched.
 module Purjs.CodeGen.ContractIntrinsics
-  ( HoistedFn
+  ( CallResult
+  , HoistedFn
   , ExtraCtx
   , tryInlineExtraApp
   , tryInlineExtraUncurriedApp
@@ -241,8 +242,10 @@ emitCaseJsonKind ctx kind dTco fTco mbJ = case mbJ of
 
 emitCaseJsonFull :: forall env. ExtraCtx env -> Array TcoExpr -> Maybe TcoExpr -> JsExpr
 emitCaseJsonFull ctx arms mbJ = case detectSingleMatchArm arms of
-  Just { kind, matchArm, fallback } ->
+  Just (SingleConstArm { kind, matchArm, fallback }) ->
     emitCaseJsonKind ctx kind fallback matchArm mbJ
+  Just (SingleFnArm { kind, matchArm, fallbackFn }) ->
+    emitCaseJsonSingleFn ctx kind fallbackFn matchArm mbJ
   Nothing -> case mbJ of
     Nothing ->
       let
@@ -288,20 +291,80 @@ emitCaseJsonChain ctx env0 arms jVar = case arms of
         <> [ JsReturn (Just ap5.expr) ]
   _ -> []
 
--- | Detect `caseJson` where 5 of 6 arms are identical constant-ignoring
--- | lambdas `(_unused) => fallback`, allowing a single JS type check.
-detectSingleMatchArm
-  :: Array TcoExpr -> Maybe { kind :: JsonKind, matchArm :: TcoExpr, fallback :: TcoExpr }
+emitCaseJsonSingleFn
+  :: forall env. ExtraCtx env -> JsonKind -> TcoExpr -> TcoExpr -> Maybe TcoExpr -> JsExpr
+emitCaseJsonSingleFn ctx kind fallbackFn matchArm mbJ = case mbJ of
+  Nothing ->
+    let
+      Tuple jId env1 = ctx.genFresh "j" ctx.env
+      jVar = JsVar (Qualified Nothing jId)
+      argVal = case kind of
+        JNull -> JsUndefined
+        _ -> jVar
+      apM = ctx.applyPure1 env1 matchArm argVal
+      apF = ctx.applyPure1 env1 fallbackFn jVar
+      body =
+        if A.null apM.prefix && A.null apF.prefix then
+          [ JsReturn (Just (JsTernary (jsonKindPred kind jVar) apM.expr apF.expr)) ]
+        else
+          [ JsIf (jsonKindPred kind jVar) (apM.prefix <> [ JsReturn (Just apM.expr) ]) []
+          ]
+            <> apF.prefix
+            <> [ JsReturn (Just apF.expr) ]
+    in
+      JsArrow [ jId ] body
+  Just jTco ->
+    let
+      jExpr = ctx.codegenExpr ctx.env jTco
+      emitFor env1 jUse binds =
+        let
+          argVal = case kind of
+            JNull -> JsUndefined
+            _ -> jUse
+          apM = ctx.applyPure1 env1 matchArm argVal
+          apF = ctx.applyPure1 env1 fallbackFn jUse
+        in
+          if A.null binds && A.null apM.prefix && A.null apF.prefix then
+            JsTernary (jsonKindPred kind jUse) apM.expr apF.expr
+          else
+            JsCall
+              ( JsArrow []
+                  ( binds
+                      <> [ JsIf (jsonKindPred kind jUse) (apM.prefix <> [ JsReturn (Just apM.expr) ])
+                             []
+                         ]
+                      <> apF.prefix
+                      <> [ JsReturn (Just apF.expr) ]
+                  )
+              )
+              []
+    in
+      if isSimpleAtomJs jExpr then emitFor ctx.env jExpr []
+      else
+        let
+          Tuple jId env1 = ctx.genFresh "j" ctx.env
+        in
+          emitFor env1 (JsVar (Qualified Nothing jId)) [ mkConst jId jExpr ]
+
+data SingleMatchArm
+  = SingleConstArm { kind :: JsonKind, matchArm :: TcoExpr, fallback :: TcoExpr }
+  | SingleFnArm { kind :: JsonKind, matchArm :: TcoExpr, fallbackFn :: TcoExpr }
+
+-- | Detect `caseJson` where 5 of 6 arms are identical constant-ignoring lambdas
+-- | `(_unused) => fallback` OR 5 identical `Var`/`Local` fallback functions.
+detectSingleMatchArm :: Array TcoExpr -> Maybe SingleMatchArm
 detectSingleMatchArm arms = case arms of
   [ f0, f1, f2, f3, f4, f5 ] ->
     let
       tagged = A.zip [ JNull, JBool, JNum, JStr, JArr, JObj ] [ f0, f1, f2, f3, f4, f5 ]
       consts = map (\(Tuple k f) -> Tuple k (constIgnoringBody f)) tagged
     in
-      findUniqueNonConst tagged consts 0
+      case findUniqueConst tagged consts 0 of
+        Just r -> Just (SingleConstArm r)
+        Nothing -> SingleFnArm <$> findUniqueSameFn tagged 0
   _ -> Nothing
   where
-  findUniqueNonConst tagged consts idx = case A.index tagged idx of
+  findUniqueConst tagged consts idx = case A.index tagged idx of
     Nothing -> Nothing
     Just (Tuple kind matchArm) ->
       let
@@ -312,7 +375,32 @@ detectSingleMatchArm arms = case arms of
           Just { head: first, tail }
             | A.length others == 5 && A.all (sameConstTco first) tail ->
                 Just { kind, matchArm, fallback: first }
-          _ -> findUniqueNonConst tagged consts (idx + 1)
+          _ -> findUniqueConst tagged consts (idx + 1)
+
+  findUniqueSameFn tagged idx = case A.index tagged idx of
+    Nothing -> Nothing
+    Just (Tuple kind matchArm) ->
+      let
+        others = A.mapMaybe identity
+          (A.mapWithIndex (\i (Tuple _ f) -> if i == idx then Nothing else Just f) tagged)
+      in
+        case A.uncons others of
+          Just { head: first, tail }
+            | isSimpleFnRef first && A.all (sameFnRef first) tail ->
+                Just { kind, matchArm, fallbackFn: first }
+          _ -> findUniqueSameFn tagged (idx + 1)
+
+isSimpleFnRef :: TcoExpr -> Boolean
+isSimpleFnRef (TcoExpr _ syn) = case syn of
+  Var _ -> true
+  Local _ _ -> true
+  _ -> false
+
+sameFnRef :: TcoExpr -> TcoExpr -> Boolean
+sameFnRef (TcoExpr _ a) (TcoExpr _ b) = case a, b of
+  Var q1, Var q2 -> q1 == q2
+  Local _ l1, Local _ l2 -> l1 == l2
+  _, _ -> false
 
 constIgnoringBody :: TcoExpr -> Maybe TcoExpr
 constIgnoringBody (TcoExpr _ syn) = case syn of

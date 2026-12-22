@@ -136,7 +136,7 @@ purjsOverrideDirectives =
   Foreign.Object.traversableWithIndexObject never
 
   Data.Either.bindEither.bind arity=2
-  Data.Either.functorEither.map arity=2
+  Data.Either.functorEither.map arity=1
   Data.Bifunctor.lmap arity=2
   Data.Traversable.sequence arity=2
   Data.TraversableWithIndex.traverseWithIndex arity=2

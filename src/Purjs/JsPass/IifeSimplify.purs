@@ -29,6 +29,7 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
+import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , declaredInStmts
@@ -45,7 +46,7 @@ import Purjs.JsPass.AstUtil
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false flattenBlock
+run = mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false flattenBlock <<< BetaReduce.run
 
 simplifyIifeExpr :: JsExpr -> JsExpr
 simplifyIifeExpr = case _ of
