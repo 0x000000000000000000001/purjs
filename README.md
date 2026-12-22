@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <strong>PureScript's type system</strong> with <strong>TypeScript's zero-perf-sacrifice promise</strong>, from a <strong>single binary</strong>.
+  <strong>PureScript's type system</strong> with <strong>TypeScript's zero perf sacrifice</strong>, from a <strong>single binary</strong>.
 </p>
 
 <p align="center">
@@ -181,7 +181,7 @@ Unlike native-target backends (`gopurs`, `purust`, `phpurs`), `purjs` targets Ja
 
 ## Why purjs?
 
-PureScript offers a far stronger, explicit type system than TypeScript (higher-kinded types, type classes, row polymorphism, exhaustive ADTs, and tracked purity and effects), yet teams often stayed on TypeScript for its zero-runtime-sacrifice promise and fast JS workflow. `purjs` removes that trade-off: the exact guarantees that make PureScript's type system expressive become optimization fuel for generating clean, JIT-friendly ES2022+ JavaScript.
+PureScript offers a far stronger, explicit type system than TypeScript (higher-kinded types, type classes, row polymorphism, exhaustive ADTs, and tracked purity and effects), yet teams often stayed on TypeScript for its zero perf sacrifice and fast JS workflow. `purjs` removes that trade-off: the exact guarantees that make PureScript's type system expressive become optimization fuel for generating clean, JIT-friendly ES2022+ JavaScript.
 
 - **PureScript's type system, without the runtime tax**: far faster than `purs` JS, ahead of `purs-backend-es` and hand-written functional JS, and close to hand-written imperative JS on V8 (Node.js) and JavaScriptCore (Bun). TAST specialization, fusion, ADT/record/`Ord` deforestation, and monomorphic object shapes give the JS JIT exactly what it likes.
 - **Snappy builds that feel like raw JS**: embedded [mu](https://github.com/0x000000000000000000001/mu) frontend, parallel workers (`--jobs`), and persistent binary early-cutoff caching deliver sub-second incremental rebuilds (`~0.25s` single-file edits across `b8x`'s 2,711 modules) and fast cold builds (`~5.5s` release on `b8x` vs `~26s` for `purs`).
