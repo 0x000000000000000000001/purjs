@@ -49,6 +49,7 @@ import Purjs.CodeGen.Convert
   , extractModuleCtors
   )
 import Purjs.CodeGen.Foreign (jsForeignSemantics)
+import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.Frontend.Path (joinPath)
 import Purjs.Printer
   ( BundleBlock
@@ -89,6 +90,8 @@ type GenerateConfig =
   , directivesHash :: String
   , foreignMap :: Map ModuleName String
   , verifiedContracts :: Set ModuleName
+  , pureFfiRules :: PureFfiMap
+  , pureFfiHash :: String
   , digests :: Map String String
   , cacheable :: Boolean
   , targetMains :: Array String
@@ -137,6 +140,7 @@ generate cfg = do
             , directivesHash: cfg.directivesHash
             , baseDirectives: cfg.directives
             , verifiedContracts: cfg.verifiedContracts
+            , pureFfiHash: cfg.pureFfiHash
             }
         ModuleCache.prepareCacheSession cacheCtx moduleInputs
       case mbSession of
@@ -230,6 +234,7 @@ runCachedAttempt cfg session emitModular emitBundle = do
           , coreFnMod
           , backendMod
           , preEncodedImpl: Nothing
+          , publishForEarlyCutoff: hasCandidates
           }
       Bin.putOwner cgFutures modNameStr fut
       Ref.modify_ (Cons (PendingFresh fut)) pendingRef
@@ -352,15 +357,9 @@ tryEagerTranslateAndPublish
       , coreFnMod
       , backendMod
       , preEncodedImpl: Nothing
+      , publishForEarlyCutoff: true
       }
-    case outcome.freshSave of
-      Nothing -> pure Nothing
-      Just fs -> do
-        enc <- encodeAndHashImplSection fs.backend.implementations fs.exportedDicts
-        ModuleCache.publishOwnerImplHashes preloaded.live fs.name enc.implHashes
-        ModuleCache.publishOwnerDictHashes preloaded.live fs.name enc.dictHashes
-        ModuleCache.markOwnerPublished preloaded.live fs.name
-        pure (Just (outcome { freshSave = Just (fs { encodedImpl = Just enc }) }))
+    pure (Just outcome)
 
 allOwnersReady :: Bin.OwnerStore ModuleCache.OwnerExports -> Array String -> Effect Boolean
 allOwnersReady store names = foldM check true names
@@ -474,6 +473,7 @@ generateUncached cfg emitModular emitBundle = do
           , coreFnMod
           , backendMod
           , preEncodedImpl: Nothing
+          , publishForEarlyCutoff: false
           }
       Bin.putOwner cgFutures modNameStr fut
       Ref.modify_ (Cons fut) pendingRef
@@ -511,6 +511,7 @@ type TranslateArgs =
   , coreFnMod :: Module Ann
   , backendMod :: BackendModule
   , preEncodedImpl :: Maybe EncodedImplSection
+  , publishForEarlyCutoff :: Boolean
   }
 
 translateAndEmit :: TranslateArgs -> Effect ModuleOutcome
@@ -533,7 +534,7 @@ translateAndEmit args = do
     else do
       { dicts, dictTargets } <- collectCrossDicts args modName preRefs
       tastRes <- Profile.measurePure args.cfg.profile "tast" modNameStr \_ ->
-        TastPass.optimizeModule dicts args.backendMod
+        TastPass.optimizeModule args.cfg.pureFfiRules dicts args.backendMod
       pure { tastRes, dictReadTargets: dictTargets }
   let
     optMod = tastRes.module_
@@ -608,6 +609,16 @@ translateAndEmit args = do
       for_ rendered.sourceMap \sm -> do
         mkdirAndWriteIfChanged modDir (joinPath modDir "index.js.map") sm
         recordStatIfCached args (modNameStr <> "/index.js.map") sourceMapSha
+  encodedImpl <- case args.preEncodedImpl of
+    Just pre -> pure (Just pre)
+    Nothing -> case args.preloaded of
+      Just pre | args.publishForEarlyCutoff -> do
+        enc <- encodeAndHashImplSection args.backendMod.implementations tastRes.exportedDicts
+        ModuleCache.publishOwnerImplHashes pre.live modNameStr enc.implHashes
+        ModuleCache.publishOwnerDictHashes pre.live modNameStr enc.dictHashes
+        ModuleCache.markOwnerPublished pre.live modNameStr
+        pure (Just enc)
+      _ -> pure Nothing
   let
     readArities :: Array ReadArity
     readArities = Array.mapMaybe
@@ -636,7 +647,7 @@ translateAndEmit args = do
           , sourceMap: rendered.sourceMap
           , sourceMapSha
           , bundleBlock: rendered.bundleBlock
-          , encodedImpl: args.preEncodedImpl
+          , encodedImpl
           , reads: Nothing
           , readArities
           , readCtors
@@ -672,35 +683,39 @@ collectCrossDicts
   -> Effect { dicts :: StaticDicts, dictTargets :: Array (Qualified Ident) }
 collectCrossDicts args ownMod preRefs = do
   let
-    initialOwners = earlierNames args.indexByName args.curIdx
-      (map unwrap (Set.toUnfoldable preRefs.mods))
-    initialTargets = Set.filter isEarlierQual preRefs.vars
-  go Set.empty initialOwners Map.empty initialTargets
+    initialVars = Set.toUnfoldable (Set.filter isEarlierQual preRefs.vars)
+  go Set.empty Map.empty initialVars Map.empty
   where
   isEarlierQual (Qualified (Just (ModuleName owner)) _) =
     maybe false (_ < args.curIdx) (Map.lookup owner args.indexByName)
   isEarlierQual _ = false
 
-  go visited queue dicts targets = case Array.uncons queue of
-    Nothing -> pure { dicts, dictTargets: Set.toUnfoldable targets }
-    Just { head: owner, tail }
-      | Set.member owner visited -> go visited tail dicts targets
+  loadOwnerDicts owner loadedOwners = case Map.lookup owner loadedOwners of
+    Just dicts -> pure (Tuple dicts loadedOwners)
+    Nothing -> do
+      mbExp <- awaitOwnerExports args owner
+      dicts <- case mbExp of
+        Just exp | exp.hasDicts -> exp.loadDicts
+        _ -> pure Map.empty
+      pure (Tuple dicts (Map.insert owner dicts loadedOwners))
+
+  go visitedVars loadedOwners queue reachable = case Array.uncons queue of
+    Nothing -> pure { dicts: reachable, dictTargets: Set.toUnfoldable visitedVars }
+    Just { head: q@(Qualified (Just (ModuleName owner)) _), tail }
+      | Set.member q visitedVars -> go visitedVars loadedOwners tail reachable
       | otherwise -> do
-          let visited' = Set.insert owner visited
-          mbExp <- awaitOwnerExports args owner
-          case mbExp of
-            Just exp | exp.hasDicts -> do
-              ownerDicts <- exp.loadDicts
+          let visitedVars' = Set.insert q visitedVars
+          Tuple ownerDicts loadedOwners' <- loadOwnerDicts owner loadedOwners
+          case Map.lookup q ownerDicts of
+            Nothing -> go visitedVars' loadedOwners' tail reachable
+            Just dict -> do
               let
-                dicts' = Map.union ownerDicts dicts
-                extraMods = earlierNames args.indexByName args.curIdx
-                  ( map unwrap
-                      (Set.toUnfoldable (ModuleCache.collectDictExternalMods ownMod ownerDicts))
-                  )
-                nextQueue = tail <> Array.filter (\m -> not (Set.member m visited')) extraMods
-                extraTargets = Set.fromFoldable (Map.keys ownerDicts)
-              go visited' nextQueue dicts' (Set.union targets extraTargets)
-            _ -> go visited' tail dicts targets
+                reachable' = Map.insert q dict reachable
+                extraVars = Array.filter
+                  (\v -> isEarlierQual v && not (Set.member v visitedVars'))
+                  (Set.toUnfoldable (ModuleCache.collectSingleDictExternalVars ownMod dict))
+              go visitedVars' loadedOwners' (tail <> extraVars) reachable'
+    Just { head: _, tail } -> go visitedVars loadedOwners tail reachable
 
 collectCtorsAndArities
   :: TranslateArgs

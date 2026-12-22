@@ -14,8 +14,10 @@ import Prelude
 
 import Data.Set (Set)
 import Data.Set as Set
+import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.TastPass.CountedEndoFusion as CountedEndoFusion
 import Purjs.TastPass.Simplify as Simplify
+import Purjs.TastPass.Simplify.Rules (moduleNeedsPreSimplify)
 import Purjs.TastPass.StaticSpec as StaticSpec
 import Purjs.TastPass.StaticSpec.Support (StaticDicts, collectExportedStaticDicts)
 import Purjs.TastPass.ThunkFusion as ThunkFusion
@@ -28,12 +30,15 @@ type PipelineResult =
   , exportedDicts :: StaticDicts
   }
 
-optimizeModule :: StaticDicts -> BackendModule -> PipelineResult
-optimizeModule crossDicts mod0 =
+optimizeModule :: PureFfiMap -> StaticDicts -> BackendModule -> PipelineResult
+optimizeModule pureFfi crossDicts mod0 =
   let
     r1 = ThunkFusion.optimize mod0
     r2 = CountedEndoFusion.optimize r1.module_
-    r3 = runStaticFixpoint 6 crossDicts r2.module_ (Set.union r1.privateNames r2.privateNames)
+    m2 =
+      if moduleNeedsPreSimplify pureFfi r2.module_ then Simplify.optimize pureFfi r2.module_
+      else r2.module_
+    r3 = runStaticFixpoint 6 pureFfi crossDicts m2 (Set.union r1.privateNames r2.privateNames)
     exportedDicts = collectExportedStaticDicts r3.privateNames r3.module_
   in
     { module_: r3.module_
@@ -43,11 +48,12 @@ optimizeModule crossDicts mod0 =
 
 runStaticFixpoint
   :: Int
+  -> PureFfiMap
   -> StaticDicts
   -> BackendModule
   -> Set Ident
   -> { module_ :: BackendModule, privateNames :: Set Ident }
-runStaticFixpoint remaining crossDicts mod privs
+runStaticFixpoint remaining pureFfi crossDicts mod privs
   | remaining <= 0 = { module_: mod, privateNames: privs }
   | otherwise =
       let
@@ -58,6 +64,6 @@ runStaticFixpoint remaining crossDicts mod privs
           { module_: specRes.module_, privateNames: privs' }
         else
           let
-            simplified = Simplify.optimize specRes.module_
+            simplified = Simplify.optimize pureFfi specRes.module_
           in
-            runStaticFixpoint (remaining - 1) crossDicts simplified privs'
+            runStaticFixpoint (remaining - 1) pureFfi crossDicts simplified privs'

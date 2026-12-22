@@ -130,7 +130,9 @@ runMuFrontendLazy config = do
           <> " total)"
           <> (if config.emitTcorefn then " [+tcorefn]" else " [in-memory]")
       )
-  mat <- liftEffect $ makeMaterializer muOpts compiledMap
+  let
+    entryPaths = Map.fromFoldable (map (\e -> Tuple e.name e.path) targetEntries)
+  mat <- liftEffect $ makeMaterializer muOpts entryPaths compiledMap
   pure
     { orderedKeys: targetOrderedKeys
     , moduleEntries: targetEntries
@@ -282,12 +284,13 @@ requireCompileResult config project = case _ of
 
 makeMaterializer
   :: Mu.CompileOptions
+  -> Map String String
   -> Map String (Module Ann)
   -> Effect
        { materializeKeys :: Array String -> Aff (Map String (Module Ann))
        , materializeOne :: String -> Effect (Either String (Module Ann))
        }
-makeMaterializer muOpts initialCompiled = do
+makeMaterializer muOpts entryPaths initialCompiled = do
   lock <- Host.newMuLock
   sessionRef <- Ref.new (Nothing :: Maybe Mu.CacheSession)
   loadedRef <- Ref.new initialCompiled
@@ -323,11 +326,64 @@ makeMaterializer muOpts initialCompiled = do
         Left err -> throwError (error err)
         Right m -> pure m
 
-    materializeOne name = materializeBatchSync [ name ] >>= case _ of
-      Left err -> pure (Left err)
-      Right m -> pure case Map.lookup name m of
-        Just mod -> Right mod
-        Nothing -> Left ("mu cache did not materialize module: " <> name)
+    -- Parallel single-module materialization: file read, parse, typecheck, and
+    -- CoreFn lowering all run outside `withMuLock`; only session extern loading
+    -- (interfaces and cached `.insts` maps) holds the lock briefly.
+    materializeOne name = do
+      cached <- Host.withMuLock lock \_ -> Map.lookup name <$> Ref.read loadedRef
+      case cached of
+        Just mod -> pure (Right mod)
+        Nothing -> case Map.lookup name entryPaths of
+          Nothing ->
+            materializeBatchSync [ name ] >>= case _ of
+              Left err -> pure (Left err)
+              Right m -> pure case Map.lookup name m of
+                Just mod -> Right mod
+                Nothing -> Left ("mu cache did not materialize module: " <> name)
+          Just sourcePath -> do
+            fileRes <- Host.readTextFile sourcePath
+            if not fileRes.ok then
+              pure (Left ("mu: failed to read " <> sourcePath <> ": " <> fileRes.error))
+            else case Mu.parseMaterializeSourceWithHost Host.muHost sourcePath fileRes.value of
+              Left errs ->
+                pure
+                  ( Left
+                      ("mu cache parse failed: " <> show (Array.length errs) <> " error(s)")
+                  )
+              Right parsed -> do
+                ePrep <- Host.withMuLock lock \_ ->
+                  ensureSession >>= case _ of
+                    Left err -> pure (Left err)
+                    Right sess ->
+                      Mu.prepareMaterializeFromSessionWithHost Host.muHost sess [ parsed ] >>=
+                        case _ of
+                          Left errs ->
+                            pure
+                              ( Left
+                                  ( "mu cache session prepare failed: "
+                                      <> show (Array.length errs)
+                                      <> " error(s)"
+                                  )
+                              )
+                          Right res -> do
+                            Ref.write (Just res.session) sessionRef
+                            pure (Right res.env)
+                case ePrep of
+                  Left err -> pure (Left err)
+                  Right env -> case Mu.compilePreparedSourceWithHost Host.muHost env parsed of
+                    Left errs ->
+                      pure
+                        ( Left
+                            ( "mu cache materialization failed: "
+                                <> show (Array.length errs)
+                                <> " error(s)"
+                            )
+                        )
+                    Right compiled -> do
+                      let mod = muModuleToCoreFn compiled.coreModule
+                      Host.withMuLock lock \_ ->
+                        Ref.modify_ (Map.insert name mod) loadedRef
+                      pure (Right mod)
   pure { materializeKeys, materializeOne }
 
 selectModuleEntries

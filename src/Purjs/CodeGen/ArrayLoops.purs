@@ -27,6 +27,7 @@ import Prelude
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
+import Purjs.CodeGen.ContractIntrinsics as ContractIntrinsics
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -209,7 +210,9 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
       Just (JsProp (ctx.codegenExpr ctx.env err) "message")
     "Effect.Exception", "name", [ err ] | ctx.hasContract "Effect.Exception" ->
       Just (JsBinary JsOr (JsProp (ctx.codegenExpr ctx.env err) "name") (JsString "Error"))
-    _, _, _ -> Nothing
+    _, _, _ -> ContractIntrinsics.tryInlineExtraApp (mkExtraCtx ctx)
+      (Qualified (Just (ModuleName mn)) (Ident fn))
+      args
 tryInlineContractApp _ _ _ = Nothing
 
 tryInlineContractUncurriedApp
@@ -235,8 +238,32 @@ tryInlineContractUncurriedApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) 
       Just (emitObjFmap ctx m f)
     "Foreign.Object", "_mapWithKey", [ m, f ] | ctx.hasContract "Foreign.Object" ->
       Just (emitObjMapWithKey ctx f m)
-    _, _, _ -> Nothing
+    _, _, _ -> ContractIntrinsics.tryInlineExtraUncurriedApp (mkExtraCtx ctx)
+      (Qualified (Just (ModuleName mn)) (Ident fn))
+      args
 tryInlineContractUncurriedApp _ _ _ = Nothing
+
+mkExtraCtx :: forall env. LoopCtx env -> ContractIntrinsics.ExtraCtx env
+mkExtraCtx ctx =
+  { env: ctx.env
+  , hasContract: ctx.hasContract
+  , genFresh: ctx.genFresh
+  , codegenExpr: ctx.codegenExpr
+  , ctorJust: ctx.ctorJust
+  , ctorNothing: ctx.ctorNothing
+  , ctorRight: ctx.ctorRight
+  , applyPure1: \e fn arg -> applyCb1 ctx e (CbExpr fn) arg
+  , hoistFn: \e pfx fn ->
+      let
+        Tuple h e' = hoistCb ctx e pfx fn
+      in
+        Tuple
+          { setup: h.setup
+          , call1: \e1 a -> applyCb1 ctx e1 h.cb a
+          , call2: \e1 a b -> applyCb2 ctx e1 h.cb a b
+          }
+          e'
+  }
 
 extractSource :: (String -> Boolean) -> TcoExpr -> ArraySource
 extractSource hasContract expr@(TcoExpr _ syn) = case syn of
@@ -1209,6 +1236,10 @@ applyCb1 ctx env cb arg = case cb of
   CbVar id ->
     { env, prefix: [], expr: JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg ] }
   CbExpr fnTco -> case fnTco of
+    TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Either")) (Ident "Right"))) ->
+      { env, prefix: [], expr: ctx.ctorRight env arg }
+    TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just"))) ->
+      { env, prefix: [], expr: ctx.ctorJust env arg }
     TcoExpr _ (Abs args body) | [ Tuple pId pLvl ] <- NonEmptyArray.toArray args ->
       let
         Tuple pFresh env1 = ctx.freshName pId pLvl env
@@ -1229,6 +1260,10 @@ applyEffectCb1 ctx env cb arg = case cb of
   CbVar id ->
     { env, prefix: [], expr: JsCall (JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg ]) [] }
   CbExpr fnTco -> case fnTco of
+    TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Either")) (Ident "Right"))) ->
+      { env, prefix: [], expr: ctx.ctorRight env arg }
+    TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just"))) ->
+      { env, prefix: [], expr: ctx.ctorJust env arg }
     TcoExpr _ (Abs args body) | [ Tuple pId pLvl ] <- NonEmptyArray.toArray args ->
       let
         Tuple pFresh env1 = ctx.freshName pId pLvl env

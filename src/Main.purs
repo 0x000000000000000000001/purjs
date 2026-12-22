@@ -37,6 +37,7 @@ import Purjs.Build.StubCache as StubCache
 import Purjs.CodeGen.Directives (loadPurjsDirectives, purjsDirectivesHash)
 import Purjs.Foreign.Contracts (verifyContracts)
 import Purjs.Foreign.JsFiles (extractForeignModuleRefs, resolveForeignJs)
+import Purjs.Foreign.PureFfi (extractPureFfiRules, hashPureFfiRules)
 import Purjs.Frontend.Compile
   ( FrontendConfig
   , LazyFrontendResult
@@ -135,6 +136,10 @@ compile profile options = do
     verifiedContracts =
       if options.devMode then Set.empty
       else verifyContracts allForeignMap
+    pureFfiRules =
+      if options.devMode then Map.empty
+      else extractPureFfiRules allForeignMap
+    pureFfiHash = hashPureFfiRules pureFfiRules
   directives <- loadPurjsDirectives
   Generate.generate
     { profile
@@ -144,6 +149,8 @@ compile profile options = do
     , directivesHash: purjsDirectivesHash
     , foreignMap: allForeignMap
     , verifiedContracts
+    , pureFfiRules
+    , pureFfiHash
     , digests: loaded.digests
     , cacheable: loaded.cacheable
     , targetMains

@@ -26,6 +26,7 @@ module Purjs.Build.ModuleCache
   , storeFreshModules
   , collectExternalRefs
   , collectDictExternalMods
+  , collectSingleDictExternalVars
   ) where
 
 import Prelude
@@ -75,7 +76,7 @@ import Purjs.Build.CacheWire
 import Purjs.Build.Parallel as Parallel
 import Purjs.CodeGen.Convert (CtorMetaMap, FnArityMap)
 import Purjs.Printer (BundleBlock)
-import Purjs.TastPass.StaticSpec.Support (StaticDicts)
+import Purjs.TastPass.StaticSpec.Support (StaticDict, StaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendImplementations, BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ident(..)
@@ -123,6 +124,7 @@ type CacheContext =
   , directivesHash :: String
   , baseDirectives :: InlineDirectiveMap
   , verifiedContracts :: Set ModuleName
+  , pureFfiHash :: String
   }
 
 type ModuleInput =
@@ -275,6 +277,7 @@ hashContext ctx =
       , show ctx.sourceMaps
       , ctx.directivesHash
       , contractsStr
+      , ctx.pureFfiHash
       ]
 
 hashSelfKey :: String -> ModuleInput -> Array String -> String
@@ -791,6 +794,15 @@ collectDictExternalMods ownMod dicts =
       { mods: Set.empty, vars: Set.empty }
       (Array.fromFoldable (Map.values dicts))
   ).mods
+
+-- | Collect external qualified vars referenced inside a single `StaticDict`.
+collectSingleDictExternalVars :: ModuleName -> StaticDict -> Set (Qualified Ident)
+collectSingleDictExternalVars ownMod dict =
+  let
+    a1 = foldl (\a f -> walkNeutral ownMod a f.value) { mods: Set.empty, vars: Set.empty }
+      dict.frames
+  in
+    (foldl (\a (Prop _ v) -> walkNeutral ownMod a v) a1 dict.props).vars
 
 walkNeutral
   :: ModuleName
