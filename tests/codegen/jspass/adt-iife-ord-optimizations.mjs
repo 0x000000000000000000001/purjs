@@ -1,0 +1,224 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(fileURLToPath(new URL('../../..', import.meta.url)));
+const PURJS_JS = path.join(ROOT, 'bin/purjs.js');
+
+function withTempDir(fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purjs-wave2-'));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('Wave 2 passes preserve exact semantics across Int, Number (NaN/-0/Inf), String, Boolean, Record, ADT, and newtype', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: wave2test',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - maybe',
+        '    - either',
+        '    - tuples',
+        '    - arrays',
+        '    - foldable-traversable',
+        '    - ordered-collections',
+        '    - nullable',
+        '    - newtype',
+        '    - numbers',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Data.Array as Array',
+        'import Data.Either (Either(..))',
+        'import Data.Foldable (foldl)',
+        'import Data.Int.Bits ((.&.), xor)',
+        'import Data.Map as Map',
+        'import Data.Maybe (Maybe(..), fromMaybe)',
+        'import Data.Newtype (class Newtype, unwrap)',
+        'import Data.Nullable as Nullable',
+        'import Data.Number (infinity, isNaN, nan)',
+        'import Data.Set as Set',
+        'import Data.Traversable (traverse)',
+        'import Data.Tuple (Tuple(..))',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        '',
+        'newtype Tag = Tag Int',
+        'derive instance Newtype Tag _',
+        'derive newtype instance Eq Tag',
+        'derive newtype instance Ord Tag',
+        '',
+        'data Tree2 a = Empty | Branch a (Tree2 a) (Tree2 a)',
+        'data Multi3 = M0 | M1 Int | M2 String Boolean',
+        '',
+        '-- 1. ScalarInduction: positive, zero, negative, and Int32-wrapping step.',
+        'affineSum :: Int -> Int -> Int -> Int',
+        'affineSum c step acc',
+        '  | c <= 0 = acc',
+        '  | otherwise = affineSum (c - 1) step (acc + step)',
+        '',
+        '-- 2. Exact Int32 multiply: small const (Math.imul) vs large const (> 2^22, float64 * | 0).',
+        'mulBoundary :: Int -> Int',
+        'mulBoundary x = ((x * 5) `xor` (x * 4194303) `xor` (x * 16777619)) .&. 2147483647',
+        '',
+        '-- 3. TcoRecordOpt write-before-read alias soundness:',
+        '-- later loop parameter reads OLD record snapshot after record loop var updated.',
+        'aliasCompareLoop :: Int -> { a :: Int, b :: String, flag :: Boolean } -> Int -> Int',
+        'aliasCompareLoop n st acc',
+        '  | n <= 0 = acc',
+        '  | otherwise =',
+        '      let next = { a: st.a + 1, b: st.b, flag: not st.flag }',
+        '      in aliasCompareLoop (n - 1) next (acc + (if st == next then 100 else 1))',
+        '',
+        '-- 4. IEEE-754 NaN, -0.0, +/-Infinity with LoopClean & OrdDeforest.',
+        'checkFloat :: Number -> String',
+        'checkFloat x =',
+        '  let',
+        '    ordTag = case compare x 0.0 of',
+        '      LT -> "LT"',
+        '      EQ -> "EQ"',
+        '      GT -> "GT"',
+        '    eqSelf = x == x',
+        '    negZeroSign = (1.0 / x) < 0.0',
+        '  in ordTag <> ":" <> show eqSelf <> ":" <> show negZeroSign',
+        '',
+        '-- 5. Zero-tag singleton 2-ctor ADT + Data.Nullable.notNull Nothing soundness.',
+        'treeSum :: Tree2 Int -> Int',
+        'treeSum Empty = 0',
+        'treeSum (Branch v l r) = v + treeSum l + treeSum r',
+        '',
+        'multiScore :: Multi3 -> Int',
+        'multiScore M0 = 1',
+        'multiScore (M1 n) = n + 2',
+        'multiScore (M2 s b) = (if b then 10 else 0) + (if s == "hi" then 5 else 0)',
+        '',
+        '-- 6. Partial traverseArrayImpl with Maybe and Either.',
+        'travMaybe :: Array Int -> Maybe (Array Int)',
+        'travMaybe = traverse (\\x -> if x > 0 then Just (x * 2) else Nothing)',
+        '',
+        'travEither :: Array String -> Either String (Array String)',
+        'travEither = traverse (\\s -> if s == "bad" then Left "err" else Right (s <> "!"))',
+        '',
+        '-- 7. Return-wrapped binary IIFE hoisting + short-circuit safety.',
+        'foldAndMask :: Array Int -> Int',
+        'foldAndMask xs = foldl (\\a x -> (a * 31) + x) 7 xs .&. 1048575',
+        '',
+        '-- 8. Specialized Data.Map & Data.Set across Int, String, Number, Record, and newtype keys.',
+        'mapSetCheck :: String',
+        'mapSetCheck =',
+        '  let',
+        '    mi = Map.fromFoldable [ Tuple 3 "c", Tuple 1 "a", Tuple 2 "b" ]',
+        '    ms = Map.insert "k2" 20 (Map.insert "k1" 10 Map.empty)',
+        '    mn = Map.fromFoldable [ Tuple (-0.0) "z", Tuple 1.5 "p", Tuple (-2.5) "n" ]',
+        '    mt = Map.fromFoldable [ Tuple (Tag 2) true, Tuple (Tag 1) false ]',
+        '    mr = Map.fromFoldable [ Tuple { k: 1, s: "a" } 10, Tuple { k: 1, s: "b" } 20 ]',
+        '    si = Set.delete 2 (Set.fromFoldable [ 1, 2, 3, 2 ])',
+        '  in',
+        '    fromMaybe "?" (Map.lookup 2 mi)',
+        '      <> "," <> show (fromMaybe 0 (Map.lookup "k2" ms))',
+        '      <> "," <> fromMaybe "?" (Map.lookup 0.0 mn)',
+        '      <> "," <> show (fromMaybe false (Map.lookup (Tag 2) mt))',
+        '      <> "," <> show (fromMaybe 0 (Map.lookup { k: 1, s: "b" } mr))',
+        '      <> "," <> show (Set.member 2 si) <> "," <> show (Set.member 3 si) <> "," <> show (unwrap (Tag 9))',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  let nulNothing = Nullable.toMaybe (Nullable.notNull (Nothing :: Maybe Int))',
+        '  let nulIsJust = case nulNothing of',
+        '        Just Nothing -> "ok"',
+        '        _ -> "BAD"',
+        '  let a1 = affineSum 100000 3 7',
+        '  let a2 = affineSum 0 3 7',
+        '  let a3 = affineSum (-5) 3 7',
+        '  let a4 = affineSum 100000 1000000 0',
+        '  let mb = mulBoundary (-123456789)',
+        '  let ac = aliasCompareLoop 20 { a: 0, b: "x", flag: true } 0',
+        '  let ts = treeSum (Branch 10 (Branch 3 Empty Empty) (Branch 7 Empty Empty))',
+        '  let ms = multiScore M0 + multiScore (M1 4) + multiScore (M2 "hi" true)',
+        '  let tm1 = show (travMaybe [ 1, 2, 3 ])',
+        '  let tm2 = show (travMaybe [ 1, 0, 3 ])',
+        '  let te1 = show (travEither [ "a", "b" ])',
+        '  let te2 = show (travEither [ "a", "bad" ])',
+        '  let fm = foldAndMask (Array.range 1 20)',
+        '  log (nulIsJust <> "|" <> show a1 <> "," <> show a2 <> "," <> show a3 <> "," <> show a4)',
+        '  log (show mb <> "|" <> show ac <> "|" <> show ts <> "," <> show ms)',
+        '  log (checkFloat nan <> "|" <> checkFloat (-0.0) <> "|" <> checkFloat infinity <> "|" <> checkFloat (-infinity) <> "|" <> show (isNaN nan))',
+        '  log (tm1 <> "|" <> tm2 <> "|" <> te1 <> "|" <> te2 <> "|" <> show fm)',
+        '  log mapSetCheck',
+        '',
+      ].join('\n'),
+    );
+
+    const outputs = {};
+    for (const [dir, flags] of [
+      ['out-rel', ['--main', 'Main', '--bundle', '-q']],
+      ['out-dev', ['--main', 'Main', '--dev', '-q']],
+    ]) {
+      execFileSync(process.execPath, [PURJS_JS, ...flags, '--output', dir], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      outputs[dir] = execFileSync(process.execPath, [path.join(tmp, dir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      });
+    }
+
+    // Release and --dev outputs must be 100% identical across all edge cases.
+    assert.equal(outputs['out-rel'], outputs['out-dev']);
+    const lines = outputs['out-rel'].trim().split('\n');
+    // Line 1: Data.Nullable.notNull Nothing preserved + ScalarInduction (pos, 0, neg, Int32 wrap).
+    assert.equal(lines[0], 'ok|300007,7,7,1215752192');
+    // Line 2: Exact mulBoundary (JS `(x * 16777619 | 0)` semantics!) + aliasCompareLoop == 20 + ADTs.
+    const x = -123456789;
+    const expectedMul = (((x * 5) | 0) ^ ((x * 4194303) | 0) ^ ((x * 16777619) | 0)) & 2147483647;
+    assert.equal(lines[1], `${expectedMul}|20|20,22`);
+    // Line 3: IEEE-754 NaN -> GT/false/false, -0.0 -> EQ/true/true, +Inf -> GT/true/false, -Inf -> LT/true/false.
+    assert.equal(lines[2], 'GT:false:false|EQ:true:true|GT:true:false|LT:true:false|true');
+    // Line 4: Partial traverseArrayImpl + foldAndMask.
+    let fm = 7;
+    for (let i = 1; i <= 20; i++) fm = (((fm * 31) | 0) + i) | 0;
+    assert.equal(
+      lines[3],
+      `(Just [2,4,6])|Nothing|(Right ["a!","b!"])|(Left "err")|${fm & 1048575}`,
+    );
+    // Line 5: Specialized Map & Set across 5 key types.
+    assert.equal(lines[4], 'b,20,z,true,20,false,true,9');
+
+    // Structural codegen assertions on Release output:
+    const relCode = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
+    // Zero-tag singleton for 2-ctor Tree2 (Empty = {}) without `.tag`.
+    assert.match(relCode, /const Empty = \{\};/);
+    // Multi-ctor Multi3 retains integer `.tag`.
+    assert.match(relCode, /tag: 1 \/\* M1 \*\//);
+    // Exact Math.imul emitted for small constants (<= 4194303), `(a * b) | 0` kept for 16777619.
+    assert.match(relCode, /Math\.imul\([^)]*4194303\)/);
+    assert.match(relCode, /\* 16777619 \| 0/);
+    // Return-wrapped foldAndMask IIFE flattened cleanly into enclosing function.
+    assert.doesNotMatch(relCode, /\(\(\) => \{[\s\S]*?\}\)\(\) & 1048575/);
+  });
+});

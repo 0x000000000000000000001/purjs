@@ -142,6 +142,7 @@ scalarizeLoop bindings body rest = do
       let keySet = Set.fromFoldable keys
       if
         not (atMostOneAssignPerPath accId checkBody)
+          || not (noAliasReadAfterAssign accId aliasId checkBody)
           || not (verifySafeUsage accId targets keySet checkBody) then
         Nothing
       else do
@@ -268,6 +269,67 @@ atMostOneAssignPerPath accId = goBlock
     JsWhile _ b -> blockAssigns b
     JsFor r -> blockAssigns r.body
     JsForIn r -> blockAssigns r.body
+    _ -> false
+
+-- | Ensure `aliasId` (the snapshot of `accId` taken at loop head) is NEVER
+-- | read in any statement that can execute after `accId` has been reassigned
+-- | (e.g. a later tail-call argument update `loop$a3 = f(oldAlias, newVal)`
+-- | emitted after `loop$a2 = newVal`).
+noAliasReadAfterAssign :: JsIdent -> Maybe JsIdent -> Array JsStmt -> Boolean
+noAliasReadAfterAssign _ Nothing _ = true
+noAliasReadAfterAssign accId (Just aliasId) body = (goBlock false body).ok
+  where
+  goBlock assigned0 = foldl step { ok: true, assigned: assigned0 }
+
+  step acc s
+    | not acc.ok = acc
+    | otherwise =
+        let
+          readViolation = acc.assigned && countLocalRefsStmts aliasId [ s ] > 0
+        in
+          if readViolation then { ok: false, assigned: true }
+          else case s of
+            JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) _) | id == accId ->
+              { ok: true, assigned: true }
+            JsIf _ t f ->
+              let
+                rt = goBlock acc.assigned t
+                rf = goBlock acc.assigned f
+                tFallsThrough = not (endsWithTransfer t)
+                fFallsThrough = Array.null f || not (endsWithTransfer f)
+                nextAssigned =
+                  acc.assigned
+                    || (rt.assigned && tFallsThrough)
+                    || (rf.assigned && fFallsThrough)
+              in
+                { ok: rt.ok && rf.ok, assigned: nextAssigned }
+            JsWhile _ b ->
+              let
+                rb = goBlock acc.assigned b
+                -- If the inner loop assigns `accId`, subsequent iterations could
+                -- read `aliasId` after the assignment.
+                okLoop = rb.ok && (not rb.assigned || countLocalRefsStmts aliasId b == 0)
+              in
+                { ok: okLoop, assigned: acc.assigned || rb.assigned }
+            JsFor r ->
+              let
+                rb = goBlock acc.assigned r.body
+                okLoop = rb.ok && (not rb.assigned || countLocalRefsStmts aliasId r.body == 0)
+              in
+                { ok: okLoop, assigned: acc.assigned || rb.assigned }
+            JsForIn r ->
+              let
+                rb = goBlock acc.assigned r.body
+                okLoop = rb.ok && (not rb.assigned || countLocalRefsStmts aliasId r.body == 0)
+              in
+                { ok: okLoop, assigned: acc.assigned || rb.assigned }
+            _ -> acc
+
+  endsWithTransfer ss = case Array.last ss of
+    Just (JsReturn _) -> true
+    Just JsContinue -> true
+    Just JsBreak -> true
+    Just (JsIf _ t f) -> not (Array.null f) && endsWithTransfer t && endsWithTransfer f
     _ -> false
 
 extractShapeKind :: JsExpr -> Maybe ShapeKind

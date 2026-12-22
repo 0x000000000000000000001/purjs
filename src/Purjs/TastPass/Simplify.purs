@@ -82,6 +82,22 @@ step fuel expr@(NeutralExpr syntax)
       Let ident lvl val body -> stepLet fuel ident lvl val body
       Abs p1 (NeutralExpr (Abs p2 body)) ->
         pure (NeutralExpr (Abs (p1 <> p2) body))
+      Abs p1 (NeutralExpr (LetRec lvl binds (NeutralExpr (Local mbId lvl'))))
+        | [ Tuple goId (NeutralExpr (Abs innerPs _)) ] <- NEA.toArray binds
+        , lvl == lvl'
+        , mbId == Just goId -> do
+            outerInner <- traverse (\(Tuple id _) -> Tuple id <$> freshLevel) innerPs
+            let argRefs = map (\(Tuple id l) -> NeutralExpr (Local id l)) outerInner
+            pure
+              ( NeutralExpr
+                  ( Abs (p1 <> outerInner)
+                      ( NeutralExpr
+                          ( LetRec lvl binds
+                              (NeutralExpr (App (NeutralExpr (Local mbId lvl)) argRefs))
+                          )
+                      )
+                  )
+              )
       _ -> pure expr
 
 stepApp

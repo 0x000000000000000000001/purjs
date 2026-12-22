@@ -15,11 +15,14 @@ import Purjs.JsPass.LoopClean as LoopClean
 import Purjs.JsPass.MaybeDeforest as MaybeDeforest
 import Purjs.JsPass.OrdDeforest as OrdDeforest
 import Purjs.JsPass.ProductDeforest as ProductDeforest
+import Purjs.JsPass.ScalarInduction as ScalarInduction
 import Purjs.JsPass.TcoRecordOpt as TcoRecordOpt
 
 optimizeDecls :: Array JsStmt -> Array JsStmt
 optimizeDecls =
   LoopClean.run
+    <<< DeadLocal.run
+    <<< ScalarInduction.run
     <<< TcoRecordOpt.run
     <<< DeadLocal.run
     <<< IifeSimplify.run
@@ -27,4 +30,5 @@ optimizeDecls =
     <<< OrdDeforest.run
     <<< MaybeDeforest.run
     <<< IifeSimplify.run
+    <<< LoopClean.run
     <<< DeadLocal.run

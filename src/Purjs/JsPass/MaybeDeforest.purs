@@ -108,10 +108,32 @@ extractCtorApp = case _ of
     tag <- extractIntTag tagExpr
     fields <- traverseArrayVals tail
     Just { tag, fields }
+  JsObject elems | Just { tag, fields } <- extractObjectCtor elems ->
+    Just { tag, fields }
   JsVar (Qualified (Just (ModuleName "Data.Maybe")) id)
     | id == JsUserIdent (Ident "Nothing") ->
         Just { tag: 0, fields: [] }
   _ -> Nothing
+
+extractObjectCtor :: Array JsObjElem -> Maybe CtorApp
+extractObjectCtor elems = case Array.uncons elems of
+  Just { head: JsObjProp "tag" tagExpr, tail } -> do
+    tag <- extractIntTag tagExpr
+    fields <- traverseObjFields 1 tail
+    Just { tag, fields }
+  Just { head: JsObjProp "_1" _, tail: _ } -> do
+    fields <- traverseObjFields 1 elems
+    Just { tag: 1, fields }
+  _ -> Nothing
+
+traverseObjFields :: Int -> Array JsObjElem -> Maybe (Array JsExpr)
+traverseObjFields start elems = go start elems []
+  where
+  go idx rem acc = case Array.uncons rem of
+    Nothing -> Just acc
+    Just { head: JsObjProp k v, tail }
+      | k == ("_" <> show idx) -> go (idx + 1) tail (Array.snoc acc v)
+    _ -> Nothing
 
 traverseArrayVals :: Array JsArrayElem -> Maybe (Array JsExpr)
 traverseArrayVals elems =
@@ -137,6 +159,22 @@ matchTagIf target = case _ of
     | id == target -> do
         tag <- extractIntTag tagExpr
         Just (Tuple tag body)
+  JsIf
+    ( JsBinary JsEq (JsVar (Qualified Nothing id))
+        (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
+    )
+    body
+    []
+    | id == target && nid == JsUserIdent (Ident "Nothing") ->
+        Just (Tuple 0 body)
+  JsIf
+    ( JsBinary JsNotEq (JsVar (Qualified Nothing id))
+        (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
+    )
+    body
+    []
+    | id == target && nid == JsUserIdent (Ident "Nothing") ->
+        Just (Tuple 1 body)
   _ -> Nothing
 
 -- | Verify every occurrence of `target` in `stmts` is strictly a `_k` field access.

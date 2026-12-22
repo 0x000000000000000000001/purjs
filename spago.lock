@@ -1,6 +1,42 @@
 {
   "workspace": {
     "packages": {
+      "browser-demo": {
+        "path": "examples/browser-demo",
+        "core": {
+          "dependencies": []
+        },
+        "test": {
+          "dependencies": []
+        }
+      },
+      "hello-ffi": {
+        "path": "examples/hello-ffi",
+        "core": {
+          "dependencies": []
+        },
+        "test": {
+          "dependencies": []
+        }
+      },
+      "hello-world": {
+        "path": "examples/hello-world",
+        "core": {
+          "dependencies": []
+        },
+        "test": {
+          "dependencies": []
+        }
+      },
+      "npm-ffi": {
+        "path": "examples/npm-ffi",
+        "core": {
+          "dependencies": []
+        },
+        "test": {
+          "dependencies": []
+        }
+      },
       "purjs": {
         "path": "./",
         "core": {
@@ -34,6 +70,15 @@
             "strings",
             "tuples"
           ]
+        },
+        "test": {
+          "dependencies": []
+        }
+      },
+      "task-list-api": {
+        "path": "examples/task-list-api",
+        "core": {
+          "dependencies": []
         },
         "test": {
           "dependencies": []

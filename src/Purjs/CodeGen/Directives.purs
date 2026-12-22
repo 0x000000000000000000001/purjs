@@ -22,7 +22,7 @@ import PureScript.Backend.Optimizer.Directives (parseDirectiveFile)
 import PureScript.Backend.Optimizer.Semantics (EvalRef(..), InlineDirectiveMap)
 
 purjsDirectivesHash :: String
-purjsDirectivesHash = sha256Utf8 ("purjs-directives-v1\n" <> purjsOverrideDirectives)
+purjsDirectivesHash = sha256Utf8 ("purjs-directives-v2\n" <> purjsOverrideDirectives)
 
 loadPurjsDirectives :: Aff InlineDirectiveMap
 loadPurjsDirectives = do
@@ -118,4 +118,17 @@ purjsOverrideDirectives =
   Effect.Ref.modify' arity=2
 
   Control.Monad.Rec.Class.tailRecM arity=1
+
+  Data.Map.Internal.lookup arity=1
+  Data.Map.Internal.member arity=1
+  Data.Map.Internal.insert arity=1
+  Data.Map.Internal.insertWith arity=1
+  Data.Map.Internal.delete arity=1
+  Data.Map.Internal.update arity=1
+  Data.Map.Internal.fromFoldable arity=2
+  Data.Map.Internal.fromFoldableWith arity=2
+  Data.Set.member arity=1
+  Data.Set.insert arity=1
+  Data.Set.delete arity=1
+  Data.Set.fromFoldable arity=2
   """

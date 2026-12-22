@@ -266,7 +266,7 @@ hashContext ctx =
       (Array.sort (map unwrap (Set.toUnfoldable ctx.verifiedContracts :: Array ModuleName)))
   in
     Bin.sha256Utf8 $ String.joinWith "\x00"
-      [ "purjs/module-cache-v1"
+      [ "purjs/module-cache-v2"
       , ctx.purjsVersion
       , show ctx.rewriteLimit
       , show ctx.devMode

@@ -32,7 +32,7 @@ import Data.Array as Array
 import Data.List (List(..))
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), maybe)
 import Data.Set as Set
 import Data.String as String
 import Data.Tuple (Tuple(..))
@@ -90,7 +90,7 @@ import PureScript.Backend.Optimizer.Semantics
 import PureScript.Backend.Optimizer.Syntax (Level(..))
 
 type ImplHash = { ident :: String, hash :: String }
-type CtorRecord = { ident :: String, size :: Int, tag :: Int }
+type CtorRecord = { ident :: String, size :: Int, tag :: Int, nullarySingleton :: String }
 type ReadImpl = { owner :: String, ident :: String, expectedHash :: String }
 
 type ReadDirective =
@@ -154,19 +154,32 @@ decodeFnConv n
 
 ctorsToRecords :: CtorMetaMap -> Array CtorRecord
 ctorsToRecords ctors =
-  map (\(Tuple (Qualified _ (Ident ident)) info) -> { ident, size: info.size, tag: info.tag })
+  map
+    ( \(Tuple (Qualified _ (Ident ident)) info) ->
+        { ident
+        , size: info.size
+        , tag: info.tag
+        , nullarySingleton: maybe "" (\(Ident s) -> s) info.nullarySingleton
+        }
+    )
     (Map.toUnfoldable ctors :: Array _)
 
 recordsToCtors :: ModuleName -> Array CtorRecord -> CtorMetaMap
 recordsToCtors mn recs =
   Map.fromFoldable $ map
-    (\r -> Tuple (Qualified (Just mn) (Ident r.ident)) { size: r.size, tag: r.tag })
+    ( \r -> Tuple (Qualified (Just mn) (Ident r.ident))
+        { size: r.size
+        , tag: r.tag
+        , nullarySingleton:
+            if r.nullarySingleton == "" then Nothing else Just (Ident r.nullarySingleton)
+        }
+    )
     recs
 
 hashCtorRecords :: Array CtorRecord -> String
 hashCtorRecords recs =
   sha256Utf8 $ String.joinWith "\n" $
-    map (\r -> r.ident <> ":" <> show r.size <> ":" <> show r.tag) recs
+    map (\r -> r.ident <> ":" <> show r.size <> ":" <> show r.tag <> ":" <> r.nullarySingleton) recs
 
 emptyHeaderModule :: ModuleName -> InlineDirectiveMap -> BackendModule
 emptyHeaderModule name directives =
@@ -372,6 +385,7 @@ encodeMeta meta = do
         writeStr w' c.ident
         writeVarInt w' c.size
         writeVarInt w' c.tag
+        writeStr w' c.nullarySingleton
     )
     meta.ctors
   writeStr w meta.ctorsHash
@@ -427,7 +441,8 @@ decodeMeta bytes = runDecode bytes \wr -> do
     ident <- readStr r'
     size <- readVarInt r'
     tag <- readVarInt r'
-    pure { ident, size, tag }
+    nullarySingleton <- readStr r'
+    pure { ident, size, tag, nullarySingleton }
   ctorsHash <- readStr r
   arities <- readMap r readStr readVarInt
   dictHashes <- readArray r readImplHash

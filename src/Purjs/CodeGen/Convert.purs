@@ -129,6 +129,7 @@ data InlineSpine a
 type CtorInfo =
   { size :: Int
   , tag :: Int
+  , nullarySingleton :: Maybe Ident
   }
 
 type CtorMetaMap = Map (Qualified Ident) CtorInfo
@@ -153,17 +154,32 @@ type CodegenResult =
 
 extractModuleCtors :: BackendModule -> CtorMetaMap
 extractModuleCtors mod =
-  foldl
-    ( \acc dm ->
-        foldl
-          ( \acc2 (Tuple ctorIdent meta) ->
-              Map.insert (Qualified (Just mod.name) ctorIdent) { size: dm.size, tag: meta.tag } acc2
-          )
-          acc
-          (Map.toUnfoldable dm.constructors :: Array (Tuple Ident CtorMeta))
-    )
-    Map.empty
-    (Array.fromFoldable (Map.values mod.dataTypes))
+  let
+    bindingNames = Set.fromFoldable (map fst (mod.bindings >>= _.bindings))
+  in
+    foldl
+      ( \acc dm ->
+          let
+            ctorsArr = Map.toUnfoldable dm.constructors :: Array (Tuple Ident CtorMeta)
+            nullarySing = case ctorsArr of
+              [ Tuple idA mA, Tuple idB mB ]
+                | Array.null mA.fields && not (Array.null mB.fields) && Set.member idA bindingNames ->
+                    Just idA
+                | Array.null mB.fields && not (Array.null mA.fields) && Set.member idB bindingNames ->
+                    Just idB
+              _ -> Nothing
+          in
+            foldl
+              ( \acc2 (Tuple ctorIdent meta) ->
+                  Map.insert (Qualified (Just mod.name) ctorIdent)
+                    { size: dm.size, tag: meta.tag, nullarySingleton: nullarySing }
+                    acc2
+              )
+              acc
+              ctorsArr
+      )
+      Map.empty
+      (Array.fromFoldable (Map.values mod.dataTypes))
 
 newtype CodegenEnv = CodegenEnv
   { bound :: Map Ident Int
@@ -456,7 +472,7 @@ codegenModule options prevCtors prevArities verifiedContracts modOriginal =
 
     dataTypes :: Array (Tuple ProperName DataTypeMeta)
     dataTypes = Map.toUnfoldable mod.dataTypes
-    ctors = map (uncurry (codegenCtorForType options)) dataTypes
+    ctors = if options.intTags then [] else map (uncurry (codegenCtorForType options)) dataTypes
     built =
       foldl
         ( \acc grp ->
@@ -499,7 +515,7 @@ codegenModule options prevCtors prevArities verifiedContracts modOriginal =
       JsUserIdent id -> not (Set.member id options.privateNames)
       JsGenIdent _ -> true
     localExports =
-      map (asCtorIdent <<< fst) dataTypes
+      (if options.intTags then [] else map (asCtorIdent <<< fst) dataTypes)
         <> map JsUserIdent
           ( Array.filter (\id -> not (Set.member id options.privateNames))
               (map fst (mod.bindings >>= _.bindings))
@@ -1456,14 +1472,23 @@ codegenCtor env@(CodegenEnv { currentModule, options }) mod ct name tag values =
     in
       if info.size == 0 then
         codegenTagInt options tag info.tag
+      else if options.intTags then
+        case info.nullarySingleton of
+          Just nullId
+            | tag == nullId && Array.null values -> JsObject []
+            | otherwise -> JsObject fieldProps
+          Nothing ->
+            JsObject (Array.cons (JsObjProp "tag" (codegenTagInt options tag info.tag)) fieldProps)
       else
         JsCall ctorName (Array.cons (JsArrayVal (codegenTagInt options tag info.tag)) ctorValues)
   ProductType ->
-    JsCall ctorName ctorValues
+    if options.intTags then JsObject fieldProps
+    else JsCall ctorName ctorValues
   where
   ctorName = JsVar (Qualified ctorModule (asCtorIdent name))
   ctorModule = if mod == currentModule then Nothing else Just mod
   ctorValues = JsArrayVal <$> values
+  fieldProps = Array.mapWithIndex (\i v -> JsObjProp ("_" <> show (i + 1)) v) values
 
 codegenTag :: CodegenOptions -> Ident -> CtorMeta -> JsExpr
 codegenTag opts ident { tag } = codegenTagInt opts ident tag
@@ -1480,7 +1505,7 @@ codegenName (Tuple ident refType) = case refType of
   RefLazy -> JsCall (JsVar (Qualified Nothing (asLazyIdent ident))) []
 
 codegenPrimOp :: CodegenEnv -> BackendOperator TcoExpr -> JsExpr
-codegenPrimOp env@(CodegenEnv { options }) = case _ of
+codegenPrimOp env@(CodegenEnv { currentModule: envMod, options }) = case _ of
   Op1 op a ->
     let
       expr = codegenExpr env a
@@ -1491,11 +1516,20 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
         OpIntNegate -> JsBinary JsBitOr (JsUnary JsNegate expr) (JsInt 0)
         OpNumberNegate -> JsUnary JsNegate expr
         OpArrayLength -> JsProp expr "length"
-        OpIsTag qual@(Qualified _ tag) ->
+        OpIsTag qual@(Qualified mbMod tag) ->
           case lookupCtorInfo env qual of
-            { size, tag: tagInt }
+            { size, tag: tagInt, nullarySingleton }
               | size == 0 ->
                   JsBinary JsEq expr (codegenTagInt options tag tagInt)
+              | options.intTags, Just nullId <- nullarySingleton ->
+                  let
+                    nullMod = case mbMod of
+                      Just m | m == envMod -> Nothing
+                      other -> other
+                    nullRef = JsVar (Qualified nullMod (JsUserIdent nullId))
+                  in
+                    if tag == nullId then JsBinary JsEq expr nullRef
+                    else JsBinary JsNotEq expr nullRef
               | otherwise ->
                   JsBinary JsEq (JsProp expr "tag") (codegenTagInt options tag tagInt)
   Op2 op a b ->
@@ -1518,6 +1552,7 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
         OpIntNum num -> case num of
           OpDivide -> codegenIntDiv e1 b e2
           OpMod -> codegenIntMod e1 b e2
+          OpMultiply -> codegenIntMul a e1 b e2
           _ -> JsBinary JsBitOr (JsBinary (numOp num) e1 e2) (JsInt 0)
         OpIntOrd ord -> JsBinary (ordOp ord) e1 e2
         OpNumberNum num -> JsBinary (numOp num) e1 e2
@@ -1539,6 +1574,24 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
     OpMultiply -> JsMul
     OpSubtract -> JsSub
     OpMod -> JsRem
+
+-- | Exact 32-bit PureScript `Int` multiplication.
+-- | Official PureScript `Data.Semiring.intMul` computes `(a * b) | 0` via IEEE-754
+-- | float64 multiply then ToInt32. When either operand is a literal integer `k`
+-- | with `|k| <= 4194303` (`2^22 - 1`), `|a * k| <= 2^31 * (2^22 - 1) < 2^53`,
+-- | so IEEE-754 multiplication is mathematically exact (zero rounding across all
+-- | 2^32 signed Int32 values) and `Math.imul(a, k)` is bit-for-bit identical while
+-- | compiling to a single native `imul` instruction in V8/JSC.
+codegenIntMul :: TcoExpr -> JsExpr -> TcoExpr -> JsExpr -> JsExpr
+codegenIntMul a e1 b e2 =
+  if isExactImulConst a || isExactImulConst b then
+    JsCall (JsProp (JsGlobal "Math") "imul") [ JsArrayVal e1, JsArrayVal e2 ]
+  else
+    JsBinary JsBitOr (JsBinary JsMul e1 e2) (JsInt 0)
+  where
+  isExactImulConst = case _ of
+    TcoExpr _ (Lit (LitInt k)) -> k >= (-4194303) && k <= 4194303
+    _ -> false
 
 codegenCtorForType :: CodegenOptions -> ProperName -> DataTypeMeta -> JsStmt
 codegenCtorForType opts name meta =
@@ -1572,7 +1625,31 @@ codegenCtorForType opts name meta =
 -- | Uses zero-allocation native `for` loops (instead of generator/iterator
 -- | protocols) and `.slice()`/`.concat()` (instead of spread allocations).
 inlineApp :: CodegenEnv -> Qualified Ident -> InlineSpine TcoExpr -> Maybe JsExpr
-inlineApp env (Qualified (Just (ModuleName mn)) (Ident fn)) spine = case mn, fn, spine of
+inlineApp
+  env@(CodegenEnv { currentModule, verifiedContracts })
+  (Qualified (Just (ModuleName mn)) (Ident fn))
+  spine = case mn, fn, spine of
+  "Data.Ord", ordFn, InlineApp [ lt, eq_, gt ]
+    | currentModule == ModuleName "Data.Ord"
+    , Set.member (ModuleName "Data.Ord") verifiedContracts
+    , ordFn == "ordIntImpl" || ordFn == "ordNumberImpl" || ordFn == "ordStringImpl"
+        || ordFn == "ordCharImpl"
+        || ordFn == "ordBooleanImpl" ->
+        let
+          xId = JsGenIdent "$x"
+          yId = JsGenIdent "$y"
+          xVar = JsVar (Qualified Nothing xId)
+          yVar = JsVar (Qualified Nothing yId)
+          ltE = codegenExpr env lt
+          eqE = codegenExpr env eq_
+          gtE = codegenExpr env gt
+        in
+          Just $ JsArrow [ xId ]
+            [ JsReturn $ Just $ JsArrow [ yId ]
+                [ JsReturn $ Just $ JsTernary (JsBinary JsLt xVar yVar) ltE
+                    (JsTernary (JsBinary JsEq xVar yVar) eqE gtE)
+                ]
+            ]
   "Control.Monad.ST.Internal", "run", InlineApp [ eff ] ->
     Just (codegenBindEffect env eff)
   "Control.Monad.ST.Internal", "for", InlineApp [ lo, hi, TcoExpr _ (Abs args body) ] ->

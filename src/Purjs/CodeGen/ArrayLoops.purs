@@ -65,6 +65,7 @@ type LoopCtx env =
 
 data ArraySource
   = SrcArray TcoExpr
+  | SrcJsExpr JsExpr
   | SrcRange TcoExpr TcoExpr
   | SrcReplicate TcoExpr TcoExpr
   | SrcMap TcoExpr ArraySource
@@ -111,6 +112,9 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
     "Data.Traversable", "traverseArrayImpl", [ applyFn, mapFn, pureFn, f, xs ]
       | ctx.hasContract "Data.Traversable" ->
           emitTraverseArray ctx applyFn mapFn pureFn f (extractSource ctx.hasContract xs)
+    "Data.Traversable", "traverseArrayImpl", [ applyFn, mapFn, pureFn, f ]
+      | ctx.hasContract "Data.Traversable" ->
+          emitTraverseArrayPartial ctx applyFn mapFn pureFn f
     "Data.String.CodeUnits", "length", [ s ] | ctx.hasContract "Data.String.CodeUnits" ->
       Just (JsProp (ctx.codegenExpr ctx.env s) "length")
     "Data.String.CodeUnits", "fromCharArray", [ a ] | ctx.hasContract "Data.String.CodeUnits" ->
@@ -199,6 +203,12 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
         ( JsCall (JsProp (ctx.codegenExpr ctx.env s) "replaceAll")
             [ JsArrayVal (ctx.codegenExpr ctx.env a), JsArrayVal (ctx.codegenExpr ctx.env b) ]
         )
+    "Effect.Exception", "error", [ msg ] | ctx.hasContract "Effect.Exception" ->
+      Just (JsNew (JsGlobal "Error") [ JsArrayVal (ctx.codegenExpr ctx.env msg) ])
+    "Effect.Exception", "message", [ err ] | ctx.hasContract "Effect.Exception" ->
+      Just (JsProp (ctx.codegenExpr ctx.env err) "message")
+    "Effect.Exception", "name", [ err ] | ctx.hasContract "Effect.Exception" ->
+      Just (JsBinary JsOr (JsProp (ctx.codegenExpr ctx.env err) "name") (JsString "Error"))
     _, _, _ -> Nothing
 tryInlineContractApp _ _ _ = Nothing
 
@@ -277,6 +287,7 @@ extractSource hasContract expr@(TcoExpr _ syn) = case syn of
 sourceHasFilter :: ArraySource -> Boolean
 sourceHasFilter = case _ of
   SrcArray _ -> false
+  SrcJsExpr _ -> false
   SrcRange _ _ -> false
   SrcReplicate _ _ -> false
   SrcMap _ inner -> sourceHasFilter inner
@@ -295,6 +306,31 @@ type PipelineOutput env =
 buildForwardPipeline
   :: forall env. LoopCtx env -> env -> ArraySource -> Tuple (PipelineOutput env) env
 buildForwardPipeline ctx env0 src = case src of
+  SrcJsExpr arrExpr ->
+    let
+      Tuple arrId env1 = ctx.genFresh "arr" env0
+      Tuple idxId env2 = ctx.genFresh "i" env1
+      Tuple lenId env3 = ctx.genFresh "len" env2
+      arrVar = JsVar (Qualified Nothing arrId)
+      idxVar = JsVar (Qualified Nothing idxId)
+      lenVar = JsVar (Qualified Nothing lenId)
+      setup =
+        [ mkConst arrId arrExpr
+        , mkConst lenId (JsProp arrVar "length")
+        ]
+      buildLoop mkBody =
+        [ JsFor
+            { initIdent: idxId
+            , initExpr: JsInt 0
+            , endIdent: Nothing
+            , cond: JsBinary JsLt idxVar lenVar
+            , step: JsAssign idxVar (JsBinary JsAdd idxVar (JsInt 1))
+            , body: mkBody env3 (JsIndex arrVar idxVar) (Just idxVar)
+            }
+        ]
+    in
+      Tuple { setup, lenExpr: Just lenVar, buildLoop } env3
+
   SrcArray arrTco ->
     let
       Tuple arrId env1 = ctx.genFresh "arr" env0
@@ -915,6 +951,23 @@ buildSortComparator ctx env0 compTco = case matchPrimOrdCompare compTco of
 -- | Consumer: `Data.Traversable.traverseArrayImpl(apply)(map)(pure)(f)(src)`
 -- | Specializes Maybe, Either, Effect/ST, Identity, and associative Const
 -- | traversals into single linear loops (replacing divide-and-conquer `concat2`).
+emitTraverseArrayPartial
+  :: forall env
+   . LoopCtx env
+  -> TcoExpr
+  -> TcoExpr
+  -> TcoExpr
+  -> TcoExpr
+  -> Maybe JsExpr
+emitTraverseArrayPartial ctx applyFn mapFn pureFn fTco =
+  let
+    Tuple xsId env1 = ctx.genFresh "xs" ctx.env
+    xsVar = JsVar (Qualified Nothing xsId)
+    ctx1 = ctx { env = env1 }
+  in
+    map (\body -> JsArrow [ xsId ] [ JsReturn (Just body) ])
+      (emitTraverseArray ctx1 applyFn mapFn pureFn fTco (SrcJsExpr xsVar))
+
 emitTraverseArray
   :: forall env
    . LoopCtx env
@@ -927,11 +980,20 @@ emitTraverseArray
 emitTraverseArray ctx applyFn mapFn pureFn fTco src
   | isMaybePure pureFn =
       Just
-        ( emitTraverseShortCircuit ctx 0 (\e -> ctx.ctorJust ctx.env e) (\_ -> ctx.ctorNothing) fTco
+        ( emitTraverseShortCircuit ctx (\stepVar -> JsBinary JsEq stepVar ctx.ctorNothing)
+            (\e -> ctx.ctorJust ctx.env e)
+            (\_ -> ctx.ctorNothing)
+            fTco
             src
         )
   | isEitherPure pureFn =
-      Just (emitTraverseShortCircuit ctx 0 (\e -> ctx.ctorRight ctx.env e) identity fTco src)
+      Just
+        ( emitTraverseShortCircuit ctx (\stepVar -> JsBinary JsEq (JsProp stepVar "tag") (JsInt 0))
+            (\e -> ctx.ctorRight ctx.env e)
+            identity
+            fTco
+            src
+        )
   | isEffectPure pureFn =
       Just (emitTraverseEffect ctx fTco src)
   | isIdentityApplicative applyFn mapFn pureFn =
@@ -1023,13 +1085,13 @@ matchAssociativeConst applyFn mapFn pureFn = case mapFn, pureFn, applyFn of
 emitTraverseShortCircuit
   :: forall env
    . LoopCtx env
-  -> Int
+  -> (JsExpr -> JsExpr)
   -> (JsExpr -> JsExpr)
   -> (JsExpr -> JsExpr)
   -> TcoExpr
   -> ArraySource
   -> JsExpr
-emitTraverseShortCircuit ctx failTag wrapOk wrapFail fTco src =
+emitTraverseShortCircuit ctx isFailCond wrapOk wrapFail fTco src =
   let
     Tuple cbHoist env1 = hoistCb ctx ctx.env "tf" fTco
     Tuple resId env2 = ctx.genFresh "res" env1
@@ -1050,7 +1112,7 @@ emitTraverseShortCircuit ctx failTag wrapOk wrapFail fTco src =
         applied.prefix
           <>
             [ mkConst stepId applied.expr
-            , JsIf (JsBinary JsEq (JsProp stepVar "tag") (JsInt failTag))
+            , JsIf (isFailCond stepVar)
                 [ JsReturn (Just (wrapFail stepVar)) ]
                 []
             , writeStmt

@@ -1,15 +1,12 @@
 import * as $runtime from "../runtime.js";
 import * as $foreign from "./foreign.js";
 
-const $Color = (tag) => tag;
-const $Pair = (_1, _2) => ({ _1, _2 });
-const $Tree = (tag, _1, _2) => ({ tag, _1, _2 });
 const Red = 0 /* Red */;
 const Green = 1 /* Green */;
 const Blue = 2 /* Blue */;
-const Leaf = (value0) => $Tree(0 /* Leaf */, value0);
-const Node = (value0) => (value1) => $Tree(1 /* Node */, value0, value1);
-const Pair = (value0) => (value1) => $Pair(value0, value1);
+const Leaf = (value0) => ({ tag: 0 /* Leaf */, _1: value0 });
+const Node = (value0) => (value1) => ({ tag: 1 /* Node */, _1: value0, _2: value1 });
+const Pair = (value0) => (value1) => ({ _1: value0, _2: value1 });
 const colorName = (c) => {
   if (c === 0 /* Red */) {
     return "red";
@@ -38,7 +35,7 @@ const firstLeaf = (firstLeaf$a0$copy) => {
 };
 const fstPair = (_arg0) => _arg0._1;
 const main = /*#__PURE__*/ $foreign.log((() => {
-  const $0 = firstLeaf($Tree(0 /* Leaf */, Green));
+  const $0 = firstLeaf({ tag: 0 /* Leaf */, _1: Green });
   if ($0 === 0 /* Red */) {
     return "red";
   }
@@ -51,5 +48,5 @@ const main = /*#__PURE__*/ $foreign.log((() => {
   $runtime.fail();
 })());
 
-export { $Color, $Pair, $Tree, Red, Green, Blue, Leaf, Node, Pair, colorName, firstLeaf, fstPair, main };
+export { Red, Green, Blue, Leaf, Node, Pair, colorName, firstLeaf, fstPair, main };
 export { log } from "./foreign.js";
