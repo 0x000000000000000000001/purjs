@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <strong>PureScript's type system</strong> with <strong>TypeScript's zero perf sacrifice</strong>, from a <strong>single binary</strong>.
+  <strong>Faster than <code>purs</code> JS</strong> and <strong>hand-written JS</strong>, with <strong>blazing-fast builds</strong>, from a <strong>single binary</strong>.
 </p>
 
 <p align="center">
