@@ -23,8 +23,16 @@ import Main.Options as Options
 import Main.Selection as Selection
 import Purjs.Build.FileEmission (mkdirAndWriteIfChanged)
 import Purjs.Build.Metrics as Metrics
-import Purjs.CodeGen.Convert (CtorMetaMap, codegenModule, defaultCodegenOptions, extractModuleCtors)
+import Purjs.CodeGen.Convert
+  ( CtorMetaMap
+  , FnArityMap
+  , codegenModule
+  , defaultCodegenOptions
+  , extractModuleCtors
+  )
+import Purjs.CodeGen.Directives (loadPurjsDirectives)
 import Purjs.CodeGen.Foreign (jsForeignSemantics)
+import Purjs.Foreign.Contracts (verifyContracts)
 import Purjs.Foreign.JsFiles (resolveForeignJs)
 import Purjs.Frontend.Compile (runMuFrontend)
 import Purjs.Frontend.MuHost as Host
@@ -32,7 +40,8 @@ import Purjs.Frontend.MuHost.Dag as MuDag
 import Purjs.Frontend.Path (joinPath)
 import Purjs.Printer (BundleModuleInput, printBundle, printEntrypoint, printModule, printRuntime)
 import Purjs.RuntimeNames as RN
-import PureScript.Backend.Optimizer.App (loadDirectives)
+import Purjs.TastPass.Pipeline as TastPass
+import Purjs.TastPass.StaticSpec.Support (StaticDicts)
 import PureScript.Backend.Optimizer.Builder (buildModulesWithObservationAndProfile)
 import PureScript.Backend.Optimizer.CoreFn (ModuleName(..))
 import PureScript.Backend.Optimizer.Semantics (OptimizationProfile(..))
@@ -122,9 +131,12 @@ compile options = do
   foreignMap <- liftEffect (resolveForeignJs options.ffiDirs selectedArr) >>= case _ of
     Left errs -> throwError (error (String.joinWith "\n" errs))
     Right m -> pure m
-  directives <- loadDirectives
+  let verifiedContracts = verifyContracts foreignMap
+  directives <- loadPurjsDirectives
   runtimeHelpersRef <- liftEffect (Ref.new Set.empty)
   ctorMetaRef <- liftEffect (Ref.new (Map.empty :: CtorMetaMap))
+  fnArityRef <- liftEffect (Ref.new (Map.empty :: FnArityMap))
+  crossDictsRef <- liftEffect (Ref.new (Map.empty :: StaticDicts))
   bundleInputsRef <- liftEffect (Ref.new ([] :: Array BundleModuleInput))
   let
     profile = if options.devMode then Dev else Release
@@ -141,14 +153,29 @@ compile options = do
       , onSkipModule: \_ _ -> pure Nothing
       , onCodegenModule: \_ _ backendMod _ -> liftEffect do
           prevCtors <- Ref.read ctorMetaRef
+          prevArities <- Ref.read fnArityRef
+          prevDicts <- Ref.read crossDictsRef
           let
-            modCtors = extractModuleCtors backendMod
+            tastRes =
+              if options.devMode then
+                { module_: backendMod, privateNames: Set.empty, exportedDicts: Map.empty }
+              else
+                TastPass.optimizeModule prevDicts backendMod
+            optMod = tastRes.module_
+            modCtors = extractModuleCtors optMod
             nextCtors = Map.union modCtors prevCtors
           Ref.write nextCtors ctorMetaRef
+          when (not (Map.isEmpty tastRes.exportedDicts)) $
+            Ref.write (Map.union tastRes.exportedDicts prevDicts) crossDictsRef
           let
-            jsMod = codegenModule codegenOpts nextCtors backendMod
+            cgRes = codegenModule (codegenOpts { privateNames = tastRes.privateNames }) nextCtors
+              prevArities
+              verifiedContracts
+              optMod
+            jsMod = cgRes.jsModule
             ModuleName mnStr = jsMod.name
             mbForeign = Map.lookup jsMod.name foreignMap
+          Ref.write (Map.union cgRes.arities prevArities) fnArityRef
           when jsMod.usesRuntime $
             Ref.modify_ (Set.union jsMod.runtimeHelpers) runtimeHelpersRef
           when emitBundle $

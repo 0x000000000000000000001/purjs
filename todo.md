@@ -11,7 +11,7 @@
 
 - **Isolation par worktree :** travailler exclusivement dans `htdocs/purjs` et dans des worktrees dédiés (`htdocs/polypurs-purjs`, `htdocs/purescript-backend-optimizer-purjs`, `htdocs/mu-purjs`). Ne jamais modifier les checkouts principaux (`htdocs/polypurs` / `htdocs/altbak.pub`, `htdocs/purescript-backend-optimizer`, `htdocs/mu`) ni les worktrees d'autres backends.
 - **Zéro portage `purjs-*` :** aucune réécriture ni fork des paquets du PureScript Registry. Toute accélération de FFI standard (`Data.Array`, `Data.Foldable`, `Effect.Ref`, `Control.Monad.ST`, `Data.String.*`, `Foreign.Object`, etc.) repose sur des contrats vérifiés (empreinte SHA-256 + signature) avec repli garanti sur le `foreign.js` original.
-- **Compatibilité ABI JS aux frontières :** les représentations internes (workers exacts, `Effect` direct, régions privées, scalarisation TCO, hints `Int32`) sont libres à l'intérieur des modules `purjs`, mais toutes les frontières publiques et les appels vers un `foreign.js` non contractualisé respectent strictement l'ABI officielle de `purs` (fonctions curriées, thunks `() => a`, `.value0` / constructeurs publics, records JS plats).
+- **Compatibilité ABI JS aux frontières (modèle Arista `purs-backend-es` + PureScript 0.15) :** les représentations internes (workers exacts, `Effect` direct, régions privées, scalarisation TCO, hints `Int32`) sont libres à l'intérieur des modules `purjs`. Aux frontières publiques et FFI, `purjs` respecte l'ABI PureScript 0.15 standard (fonctions curriées, thunks `() => a`, records JS plats, et encodage ADT `{ tag, _1, ... }` + entiers bruts pour enums 0-arité, 100 % compatible avec les `foreign.js` du Registry qui reçoivent les constructeurs en arguments). La limite sur les rares anciens `foreign.js` inspectant `.value0` ou `instanceof` directement doit être documentée clairement dans `docs/ffi-contract.md` et `docs/limitations.md`.
 - **Généralité stricte et empirisme :** chaque optimisation est une passe générale préservant la sémantique, validée par inspection du JS généré et profiling réel (`node --cpu-prof`, `--trace-opt`, `--trace-deopt`, `--trace-ic`, et contrôle croisé sous Bun / JavaScriptCore). Aucun pattern-match calibré sur un benchmark. Tests multi-types (`Int`, `Number`, `String`, `Boolean`, `Record`, ADT, `newtype`) et cas limites IEEE-754 (`NaN`, `-0.0`, `±Inf`, non-associativité flottante, overflow `Int` 32 bits, aliasing).
 - **Parité multi-hôtes octet-pour-octet :** l'hôte JS (`bin/purjs.js`) et l'hôte natif autonome (`bin/purjs-native`, compilé via `purust`/Rust et optionnellement `gopurs`/Go) doivent produire exactement les mêmes fichiers JS, source maps et diagnostics JSON octet-pour-octet.
 - **Pureté, budgets et zéro dette :** toutes les passes TAST et JsAst sont pures, sans mutation ni I/O ; tous les seuils sont centralisés dans `Purjs.Budget` ; architecture en couches vérifiée en CI (`0` erreur, `0` warning).
@@ -27,7 +27,7 @@
   - `htdocs/mu-purjs` (branche dédiée `edge-purjs` ; inclut le fix `data StrInterner` préservant l'arité 1 sous `purust`)
   - `htdocs/polypurs-purjs` (branche dédiée `edge-purjs`, worktree créé depuis le dépôt `polypurs`)
 - [ ] Mettre à jour en lecture de référence `htdocs/purescript-iris` (si utile pour inspecter les dernières évolutions de `compiler-backend/javascript/src/`).
-- [ ] Définir et figer la stratégie de mutualisation avec PBO : recenser les passes `Phpurs.TastPass.*` agnostiques à la cible (`Simplify`, `StaticSpec`, `GenericDeforest`, `LetRecLift`, `ListFusion`, `StateFusion`, `CountedEndoFusion`, `ThunkFusion`, `PartialBindings`, `EnumRegions`) et planifier ce qui remonte dans `purescript-backend-optimizer` vs ce qui vit dans `purjs`.
+- [ ] Définir et figer la stratégie de mutualisation avec PBO : itérer librement dans `Purjs.TastPass.*` pour converger vite sur les perfs, puis prévoir un jalon explicite de remontée dans `purescript-backend-optimizer` des passes réellement agnostiques à la cible (`Simplify`, `StaticSpec`, `GenericDeforest`, `LetRecLift`, `ListFusion`, `StateFusion`, `CountedEndoFusion`, `ThunkFusion`, `PartialBindings`, `EnumRegions`) afin d'éviter une duplication durable avec `phpurs`.
 
 ### 0.2 Squelette de dépôt (parité `phpurs`)
 - [x] Initialiser les fichiers racine : `package.json`, `spago.yaml`, `spago.lock`, `Cargo.toml` (pour `build:native` via `purust`), `.gitignore`, `.gitattributes`, `.editorconfig`, `.prettierrc.json`, `.tidyrc.json`.
@@ -62,7 +62,10 @@
   - ABI 100 % compatible `purs` aux frontières publiques et FFI (tags entiers pour enums 0-arité, constructeurs monomorphiques, currying, `Effect` = `() => a`, records JS plats, `for` natifs sur `ST.for`/`Effect.forE`/`ST.foreach`/`Effect.foreachE`) ;
   - TCO complet (self-recursion et mutual recursion -> boucles `while` propres) ;
   - modes de sortie : modulaire par défaut, `--bundle`, `--bundle-only`.
-- [ ] Compléter 1.1 : validation fine des exports ESM dans `foreign.js` (`MissingJsFfiExport`) et émission de source maps v3 (`--source-maps`, `index.js.map` inspiré d'Iris `source_map.rs`).
+- [ ] Compléter 1.1 (**priorité haute pour la prod / projets clients**) :
+  - validation fine des exports ESM dans `foreign.js` (`MissingJsFfiExport`) ;
+  - émission de source maps v3 (`--source-maps`, `index.js.map` inspiré d'Iris `source_map.rs`) et conservation de noms de fonctions lisibles dans les stack traces ;
+  - contrat clair du bundling : garantir une compatibilité 100 % zéro-friction du mode **ESM modulaire** avec `esbuild`/Vite/Rollup/Node/Bun/Deno pour les apps avec packages npm, et soit blinder un vrai lexer ESM pour `--bundle` / `--bundle-only`, soit documenter explicitement le périmètre supporté sur les `foreign.js` complexes (imports multi-lignes, `export default`, `export * from`, dépendances npm externes).
 
 ### 1.2 CLI complète (parité `phpurs`)
 - [x] Implémenter `purjs init [dir] [--force]` (projet starter zéro-dépendance exécutable directement avec `node` ou `bun`).
@@ -80,6 +83,8 @@
 
 ## Phase 2 : Correctness totale (langage, FFI, Registry, applications réelles)
 
+> **Priorité d'ordonnancement :** brancher `tests/passing/` (319+ fixtures Node + Bun) et `b8x` **dès la fin de la vague d'optimisations TAST actuelle**, avant d'empiler les passes JIT fines (3.4), afin de disposer d'un filet de sécurité complet contre les régressions subtiles.
+
 ### 2.1 Corpus officiel PureScript (`tests/passing/`)
 - [ ] Porter le runner `tools/test/run-passing.mjs` et le manifeste `tests/runner/` (zéro `purs`, dépendances du Registry officiel).
 - [ ] Passer **100 % des ~319+ fixtures actives** de `tests/passing/` dans les 3 configurations :
@@ -96,7 +101,7 @@
   - `tests/codegen/jspass/` (chaque passe `JsPass` + replis + non-régression IEEE-754)
   - `tests/codegen/printer/` (ESM, échappement, priorité d'opérateurs, `/*#__PURE__*/`, source maps, bundle)
   - `tests/codegen/cli/` (tous les flags, exclusions mutuelles, `init`, `--watch`, `--dev`, `--strict`, `--censor-codes`, `--json-errors`, cache incrémental, manifeste)
-  - `tests/codegen/ffi/` (compatibilité `foreign.js` ESM, currying, `Effect`, `EffectFn*`, `Fn*`, `Aff`, accès `.value0`/`instanceof`, contrats SHA-256 + repli si `foreign.js` custom)
+  - `tests/codegen/ffi/` (compatibilité `foreign.js` ESM, currying, `Effect`, `EffectFn*`, `Fn*`, `Aff`, contrats SHA-256 + repli si `foreign.js` custom, compatibilité ESM modulaire avec `esbuild` et limites documentées de `--bundle-only`)
 - [ ] Inclure des tests de propriétés (`fast-check`) et un test de couverture (`npm run test:coverage` via `c8`).
 
 ### 2.3 Validation sur le PureScript Registry officiel et des applications réelles
@@ -169,12 +174,13 @@
   - `bin/purjs/campaign.py` (campagne 3 processus indépendants, 100 % d'oracles, médianes)
   - `bin/purjs/compile_bench.py` (campagne cold multi-projets : hôte JS vs hôte natif Go/Rust Release & `--dev`, vérification d'identité octet-pour-octet)
 - [ ] Ajouter les tests de validation générés (`test/native/purjs/generated.py`) et les scripts README (`bin/benchmark/purjs_readme.py`, `bin/benchmark/test_purjs_readme.py`).
-- [ ] Intégrer `purjs` dans **toutes les sections pertinentes** de `polypurs/README.md` et `bin/gen-readme-charts.mjs` (avec calcul automatique des couleurs de barres sur 5 tranches) :
-  1. **Core stresstest (`#### JavaScript`) :** colonne `purjs` (V8 JIT, 151/151 benchs, progression `WIP` -> `Stable`), colonnes ratios `/C` et `/JS`, régénération `core-javascript*.svg`.
-  2. **Extended (`srx/`) :** colonne `purjs` (`FileOps`, `STArray`, `StringOps`, `AffOperations`, `Parallelism`), régénération `extended*.svg`.
-  3. **Application runtime (`CST`, `tidy`, `b8x`, `gopurs`, `phpurs`) :** mesurer `purjs` en face de `purs` JS (et Go/Rust) sur de vraies apps.
-  4. **Compilation times (`Focus on b8x`, 2 711 modules) :** colonnes `purjs (Release)` et `purjs (--dev)`, régénération `compile-b8x*.svg`.
-  5. **Compilation times (`#### ... to JS`) :** nouvelle section dédiée comparant `purjs` JS host vs Native Go/Rust (Release & `--dev`) sur un panel représentatif de ~20 projets PureScript (paquets Registry + `AppStable` + `b8x`), avec SVGs `compile-js*.svg`.
+- [ ] Intégrer `purjs` **et `purescript-iris` (JS)** (`htdocs/purescript-iris`, mis à jour via `git pull` si nécessaire) dans **toutes les sections pertinentes** de `polypurs/README.md` et `bin/gen-readme-charts.mjs` (avec calcul automatique des couleurs de barres sur 5 tranches) afin de comparer à armes égales `purs` officiel vs `iris` vs `Arista` (`purs-backend-es`) vs `purjs` :
+  1. **Core stresstest (`#### JavaScript`) :** colonnes `purjs` (V8 JIT, 151/151 benchs, progression `WIP` -> `Stable`) et `iris` (JS), colonnes ratios `/C` et `/JS`, régénération `core-javascript*.svg`.
+  2. **Extended (`srx/`) :** colonnes `purjs` et `iris` (JS) (`FileOps`, `STArray`, `StringOps`, `AffOperations`, `Parallelism`), régénération `extended*.svg`.
+  3. **Application runtime (`CST`, `tidy`, `b8x`, `gopurs`, `phpurs`) :** mesurer `purjs` et `iris` (JS) en face de `purs` JS (et Go/Rust) sur de vraies apps, avec régénération des SVGs correspondants.
+  4. **Compilation times (`Focus on b8x`, 2 711 modules) :** colonnes `purjs (Release)` et `purjs (--dev)` en face de `purs`, `iris`, `mu`, régénération `compile-b8x*.svg`.
+  5. **Compilation times (`#### ... to JS`) :** nouvelle section dédiée comparant `purs`, `iris`, `purjs` JS host et `purjs` Native Go/Rust (Release & `--dev`) sur un panel représentatif de ~20 projets PureScript (paquets Registry + `AppStable` + `b8x`), avec SVGs `compile-js*.svg`.
+- [ ] Créer aussi le driver `bin/iris/` (ou intégrer le runner JS de `purescript-iris`) dans `polypurs-purjs` avec validation 100 % des oracles et campagnes 3 processus indépendants archivées dans `docs/benchmark-results/`.
 - [ ] Archiver les campagnes brutes validées sur Apple M4 Pro dans `docs/benchmark-results/YYYY-MM-DD-purjs-*.json`.
 
 ---
@@ -284,7 +290,7 @@
   - `assets/purjs-logo-badge.png`, `assets/purjs-logo-black.png`, `assets/purjs-logo-white.png`
   - `docs/assets/purjs-funnel.png` (schéma pipeline single-binary : PureScript -> `purjs` -> ESM / bundle optimisé, zéro GHC, zéro `purs`)
 - [ ] Générer les SVGs Neon DSO dark via `tools/docs/gen-readme-charts.mjs` (couleurs calculées automatiquement sur 5 tranches, cache-busting `?v=<hash>` synchronisé) :
-  - `docs/assets/bench-runtime.svg` et `docs/assets/bench-runtime-ratio-js.svg` (`purjs` vs `purs-backend-es` vs JS FFI imp. vs `purs` JS)
+  - `docs/assets/bench-runtime.svg` et `docs/assets/bench-runtime-ratio-js.svg` (`purjs` vs `purs-backend-es` vs `iris` vs JS FFI imp. vs `purs` JS)
   - `docs/assets/bench-b8x.svg` et `docs/assets/bench-b8x-ratio-js.svg` (`mu`, `purjs --dev`, `purjs`, `iris`, `purs`)
   - `docs/assets/bench-b8x-inc.svg` et `docs/assets/bench-b8x-inc-ratio-js.svg` (incrémental 3 scénarios sur 2 711 modules)
   - `docs/assets/bench-compile.svg` et `docs/assets/bench-compile-ratio-js.svg` (N projets cold : natif vs hôte JS)
@@ -317,6 +323,6 @@
 ### 7.2 Release `v1.0.0`
 - [ ] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`).
 - [ ] Vérifier CI 100 % verte sur `main` (`check`, `native-build`, `passing-fixtures 1..4`, `library-tests`, `benchmark-guard`, `nix`).
-- [ ] Configurer OIDC Trusted Publishing sur `npmjs.com` pour `purjs`.
+- [ ] Bootstrap npm + OIDC Trusted Publishing pour `purjs` (nom vérifié libre sur npm) : publier une pré-version `1.0.0-rc.1` en local (`npm publish --access public --tag next`) juste avant le passage Public pour créer la page `/access`, configurer le Trusted Publisher GitHub Actions (`publish.yml`), puis laisser `publish.yml` publier `purjs@1.0.0` en OIDC avec `--provenance`.
 - [ ] Créer et pousser le tag annoté `v1.0.0`, vérifier les 3 builds Tier-1 (`linux-amd64`, `linux-arm64`, `darwin-arm64`) + attestations + draft GitHub Release.
 - [ ] Exécuter `.github/workflows/publish.yml`, vérifier la propagation npm octet-pour-octet et tester `install.sh` en conditions réelles.

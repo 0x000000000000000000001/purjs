@@ -17,6 +17,7 @@ import PureScript.Backend.Optimizer.Semantics
   ( BackendSemantics(..)
   , ExternSpine(..)
   , SemConditional(..)
+  , evalAccessor
   , evalApp
   , evalPrimOp
   , liftInt
@@ -30,7 +31,9 @@ import PureScript.Backend.Optimizer.Semantics.Foreign
   , qualified
   )
 import PureScript.Backend.Optimizer.Syntax
-  ( BackendOperator(..)
+  ( BackendAccessor(..)
+  , BackendEffect(..)
+  , BackendOperator(..)
   , BackendOperator1(..)
   , BackendOperator2(..)
   , BackendOperatorOrd(..)
@@ -48,6 +51,8 @@ esSpecificSemantics = Map.fromFoldable
   [ control_monad_st_internal_for
   , control_monad_st_internal_foreach
   , control_monad_st_internal_while
+  , control_monad_st_internal_monadRecST
+  , control_monad_rec_class_monadRecEffect
   , data_array_indexImpl
   , data_array_st_unsafeFreeze
   , data_bounded_topInt
@@ -62,10 +67,16 @@ esSpecificSemantics = Map.fromFoldable
   , data_show_showNumberImpl
   , data_show_showStringImpl
   , data_show_showArrayImpl
+  , data_show_generic_intercalate
   , data_unit_unit
   , effect_forE
   , effect_foreachE
+  , effect_untilE
   , effect_whileE
+  , effect_ref_new
+  , effect_ref_read
+  , effect_ref_write
+  , effect_ref_modifyImpl
   , foreign_object_copyST
   , foreign_object_member
   , foreign_object_st_delete
@@ -190,6 +201,81 @@ data_unit_unit = Tuple (qualified "Data.Unit" "unit") go
     [] -> Just NeutPrimUndefined
     _ -> Nothing
 
+data_show_generic_intercalate :: ForeignSemantics
+data_show_generic_intercalate = Tuple (qualified "Data.Show.Generic" "intercalate") go
+  where
+  go env _ = case _ of
+    [ ExternApp [ NeutLit (LitString sep), NeutLit (LitArray arr) ] ] ->
+      Just case NonEmptyArray.fromArray arr of
+        Nothing ->
+          NeutLit (LitString "")
+        Just nea ->
+          let
+            appendStrings l r = evalPrimOp env (Op2 OpStringAppend l r)
+            foldFn next acc =
+              appendStrings next (appendStrings (NeutLit (LitString sep)) acc)
+          in
+            foldr1Array foldFn identity nea
+    _ ->
+      Nothing
+
+effect_untilE :: ForeignSemantics
+effect_untilE = Tuple (qualified "Effect" "untilE") go
+  where
+  go env qual = case _ of
+    [ ExternApp [ f ] ] ->
+      Just $
+        makeLet Nothing f \f' ->
+          SemEffectDefer $ evalApp env (NeutStop qual) [ SemEffectDefer f' ]
+    _ ->
+      Nothing
+
+-- | Lower `Effect.Ref` operations to PBO `PrimEffect` so non-escaping refs
+-- | unbox cleanly into local `let` variables while escaping refs keep the
+-- | exact `{ value }` JS representation expected by `Effect.Ref/foreign.js`.
+effect_ref_new :: ForeignSemantics
+effect_ref_new = Tuple (qualified "Effect.Ref" "_new") go
+  where
+  go _ _ = case _ of
+    [ ExternApp [ val ] ] ->
+      Just $ makeLet Nothing val \val' ->
+        NeutPrimEffect (EffectRefNew val')
+    _ -> Nothing
+
+effect_ref_read :: ForeignSemantics
+effect_ref_read = Tuple (qualified "Effect.Ref" "read") go
+  where
+  go _ _ = case _ of
+    [ ExternApp [ ref ] ] ->
+      Just $ makeLet Nothing ref \ref' ->
+        NeutPrimEffect (EffectRefRead ref')
+    _ -> Nothing
+
+effect_ref_write :: ForeignSemantics
+effect_ref_write = Tuple (qualified "Effect.Ref" "write") go
+  where
+  go _ _ = case _ of
+    [ ExternApp [ val, ref ] ] ->
+      Just $ makeLet Nothing val \val' ->
+        makeLet Nothing ref \ref' ->
+          makeEffectBind Nothing (NeutPrimEffect (EffectRefWrite ref' val')) \_ ->
+            SemEffectPure NeutPrimUndefined
+    _ -> Nothing
+
+effect_ref_modifyImpl :: ForeignSemantics
+effect_ref_modifyImpl = Tuple (qualified "Effect.Ref" "modifyImpl") go
+  where
+  go env _ = case _ of
+    [ ExternApp [ fn, ref ] ] ->
+      Just $ makeLet Nothing fn \fn' ->
+        makeLet Nothing ref \ref' ->
+          makeEffectBind Nothing (NeutPrimEffect (EffectRefRead ref')) \val ->
+            makeLet Nothing (evalApp env fn' [ val ]) \res ->
+              makeEffectBind Nothing
+                (NeutPrimEffect (EffectRefWrite ref' (evalAccessor env res (GetProp "state"))))
+                \_ -> SemEffectPure (evalAccessor env res (GetProp "value"))
+    _ -> Nothing
+
 showLit :: forall a. Show a => (BackendSemantics -> Maybe a) -> ForeignEval
 showLit match _ _ = case _ of
   [ ExternApp [ sem ] ] | Just val <- match sem ->
@@ -206,6 +292,40 @@ control_monad_st_internal_foreach = Tuple (qualified "Control.Monad.ST.Internal"
 
 control_monad_st_internal_while :: ForeignSemantics
 control_monad_st_internal_while = Tuple (qualified "Control.Monad.ST.Internal" "while") whileLoop
+
+control_monad_st_internal_monadRecST :: ForeignSemantics
+control_monad_st_internal_monadRecST =
+  Tuple (qualified "Control.Monad.ST.Internal" "monadRecST") tailRecMEffect
+
+control_monad_rec_class_monadRecEffect :: ForeignSemantics
+control_monad_rec_class_monadRecEffect =
+  Tuple (qualified "Control.Monad.Rec.Class" "monadRecEffect") tailRecMEffect
+
+tailRecMEffect :: ForeignEval
+tailRecMEffect env _ = case _ of
+  [ ExternAccessor (GetProp "tailRecM") ] ->
+    Just (SemLam Nothing 0 mkTailRec)
+  [ ExternAccessor (GetProp "tailRecM"), ExternApp [ fn ] ] ->
+    Just (mkTailRec fn)
+  [ ExternAccessor (GetProp "tailRecM"), ExternApp [ fn, init ] ] ->
+    Just (evalApp env (mkTailRec fn) [ init ])
+  _ ->
+    Nothing
+  where
+  intr = NeutStop (qualified "$purjs" "tailRecMEffect")
+
+  mkTailRec = case _ of
+    SemLam ident w body ->
+      SemLam Nothing 0 \init ->
+        makeLet Nothing init \init' ->
+          SemEffectDefer $ evalApp env intr
+            [ SemLam ident w (SemEffectDefer <<< body), init' ]
+    fn ->
+      makeLet Nothing fn \fn' ->
+        SemLam Nothing 0 \init ->
+          makeLet Nothing init \init' ->
+            SemEffectDefer $ evalApp env intr
+              [ SemLam Nothing 0 (SemEffectDefer <<< evalApp env fn' <<< pure), init' ]
 
 effect_forE :: ForeignSemantics
 effect_forE = Tuple (qualified "Effect" "forE") forRangeLoop

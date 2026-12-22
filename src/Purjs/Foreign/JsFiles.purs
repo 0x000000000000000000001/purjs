@@ -29,7 +29,8 @@ foreignPathForSource srcPath =
     Nothing
 
 -- | Resolve foreign `.js` sources for all modules declaring foreign imports.
--- | Checks sibling `.js` beside `mod.path` first, then any `--ffi` directories.
+-- | Checks explicit `--ffi` directories first (enabling clean FFI overrides),
+-- | then falls back to the sibling `.js` beside `mod.path`.
 resolveForeignJs
   :: forall ann
    . Array String
@@ -52,9 +53,9 @@ resolveForeignJs extraFfiDirs modules = do
           ModuleName mnStr = m.name
           relModuleJs = String.joinWith "/" (String.split (Pattern ".") mnStr) <> ".js"
           candidates =
-            Array.catMaybes [ foreignPathForSource m.path ]
-              <> map (\d -> joinPath d relModuleJs) extraFfiDirs
+            map (\d -> joinPath d relModuleJs) extraFfiDirs
               <> map (\d -> joinPath d (mnStr <> ".js")) extraFfiDirs
+              <> Array.catMaybes [ foreignPathForSource m.path ]
         tryCandidates mnStr candidates
 
   tryCandidates mnStr candidates = case Array.uncons candidates of

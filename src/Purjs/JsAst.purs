@@ -102,11 +102,13 @@ data JsExpr
   | JsProp JsExpr String
   | JsIndex JsExpr JsExpr
   | JsCall JsExpr (Array JsArrayElem)
+  | JsNew JsExpr (Array JsArrayElem)
   | JsArrow (Array JsIdent) (Array JsStmt)
   | JsUnary JsUnaryOp JsExpr
   | JsBinary JsBinaryOp JsExpr JsExpr
   | JsTernary JsExpr JsExpr JsExpr
   | JsAssign JsExpr JsExpr
+  | JsSeq (Array JsExpr)
   | JsPure JsExpr
   | JsComment String JsExpr
 
@@ -125,6 +127,11 @@ data JsStmt
       , endIdent :: Maybe (Tuple JsIdent JsExpr)
       , cond :: JsExpr
       , step :: JsExpr
+      , body :: Array JsStmt
+      }
+  | JsForIn
+      { keyIdent :: JsIdent
+      , objExpr :: JsExpr
       , body :: Array JsStmt
       }
   | JsContinue
@@ -206,6 +213,8 @@ collectStmtUsage = case _ of
       u5 = collectStmtsUsage r.body
     in
       mergeUsage u1 (mergeUsage u2 (mergeUsage u3 (mergeUsage u4 u5)))
+  JsForIn r ->
+    mergeUsage (collectExprUsage r.objExpr) (collectStmtsUsage r.body)
   JsContinue -> emptyUsage
   JsBreak -> emptyUsage
 
@@ -237,12 +246,14 @@ collectExprUsage = case _ of
   JsProp e _ -> collectExprUsage e
   JsIndex a b -> mergeUsage (collectExprUsage a) (collectExprUsage b)
   JsCall fn args -> mergeUsage (collectExprUsage fn) (foldMapUsage collectArrayElemUsage args)
+  JsNew fn args -> mergeUsage (collectExprUsage fn) (foldMapUsage collectArrayElemUsage args)
   JsArrow _ body -> collectStmtsUsage body
   JsUnary _ e -> collectExprUsage e
   JsBinary _ a b -> mergeUsage (collectExprUsage a) (collectExprUsage b)
   JsTernary a b c ->
     mergeUsage (collectExprUsage a) (mergeUsage (collectExprUsage b) (collectExprUsage c))
   JsAssign a b -> mergeUsage (collectExprUsage a) (collectExprUsage b)
+  JsSeq es -> foldMapUsage collectExprUsage es
   JsPure e -> collectExprUsage e
   JsComment _ e -> collectExprUsage e
 

@@ -446,6 +446,13 @@ printStmt ind =
             <> "\n"
             <> pad
             <> "}"
+      JsForIn r ->
+        pad <> "for (const " <> identToString r.keyIdent <> " in " <> printExpr ind 0 r.objExpr
+          <> ") {\n"
+          <> String.joinWith "\n" (map (printStmt (ind + 2)) r.body)
+          <> "\n"
+          <> pad
+          <> "}"
       JsContinue ->
         pad <> "continue;"
       JsBreak ->
@@ -502,6 +509,11 @@ printExpr ind minPrec = case _ of
     in
       wrapPrec minPrec 13
         (fnStr <> "(" <> String.joinWith ", " (map (printArrayElem ind) args) <> ")")
+  JsNew fn args ->
+    wrapPrec minPrec 13
+      ( "new " <> printExpr ind 13 fn <> "(" <> String.joinWith ", " (map (printArrayElem ind) args)
+          <> ")"
+      )
   JsArrow params body ->
     let
       paramStr = "(" <> String.joinWith ", " (map identToString params) <> ")"
@@ -553,6 +565,8 @@ printExpr ind minPrec = case _ of
       (printExpr ind 2 c <> " ? " <> printExpr ind 1 t <> " : " <> printExpr ind 1 f)
   JsAssign lhs rhs ->
     wrapPrec minPrec 1 (printExpr ind 13 lhs <> " = " <> printExpr ind 1 rhs)
+  JsSeq es ->
+    "(" <> String.joinWith ", " (map (printExpr ind 1) es) <> ")"
   JsPure e ->
     "/*#__PURE__*/ " <> printExpr ind minPrec e
   JsComment label e ->

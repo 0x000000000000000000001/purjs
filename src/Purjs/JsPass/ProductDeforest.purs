@@ -1,0 +1,307 @@
+-- | General short-lived product/record deforestation:
+-- | Eliminates local `const p = $Ctor(e1, e2, ...)` (e.g. `Data_Tuple.$Tuple`)
+-- | or closed `const p = { k1: e1, k2: e2, ... }` bindings when `p` never escapes
+-- | its block and is only read via field projections (`p._1`, `p._2`, `p.k1`).
+-- | Non-atomic fields read more than once (or any impure fields) are hoisted into
+-- | single-evaluation `const` bindings at `p`'s original position to preserve
+-- | exact evaluation order and avoid recomputation.
+module Purjs.JsPass.ProductDeforest
+  ( run
+  ) where
+
+import Prelude
+
+import Data.Array as Array
+import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (all, foldl)
+import Data.FunctorWithIndex (mapWithIndex)
+import Data.Map (Map)
+import Data.Map as Map
+import Data.Maybe (Maybe(..), maybe)
+import Data.String.CodeUnits as SCU
+import Data.Tuple (Tuple(..))
+import Purjs.JsAst
+  ( JsArrayElem(..)
+  , JsExpr(..)
+  , JsIdent(..)
+  , JsObjElem(..)
+  , JsStmt(..)
+  , identToString
+  )
+import Purjs.JsPass.AstUtil (isPureExpr, isSimpleAtom, mapBlocksBottomUp)
+import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
+
+run :: Array JsStmt -> Array JsStmt
+run = mapBlocksBottomUp false rewriteBlock
+
+rewriteBlock :: Array JsStmt -> Array JsStmt
+rewriteBlock stmts = go 0 []
+  where
+  len = Array.length stmts
+
+  go ix acc
+    | ix >= len = acc
+    | otherwise = case Array.index stmts ix of
+        Nothing -> acc
+        Just stmt -> case matchProductBind stmt of
+          Just (Tuple id fieldList) ->
+            let
+              rest = Array.drop (ix + 1) stmts
+              fieldMap = Map.fromFoldable fieldList
+            in
+              if onlySafeFieldReads id fieldMap rest then
+                let
+                  counts = countFieldReads id rest
+                  prepared = foldl
+                    ( \a (Tuple k e) ->
+                        let
+                          cnt = case Map.lookup k counts of
+                            Just n -> n
+                            Nothing -> 0
+                        in
+                          if cnt == 0 then
+                            if isPureExpr e then a
+                            else a { prefix = Array.snoc a.prefix (JsExprStmt e) }
+                          else if cnt == 1 && isSimpleAtom e then
+                            a { repl = Map.insert k e a.repl }
+                          else if cnt == 1 && isPureExpr e then
+                            a { repl = Map.insert k e a.repl }
+                          else
+                            let
+                              tmp = JsGenIdent (identToString id <> "$p" <> show a.idx)
+                            in
+                              { idx: a.idx + 1
+                              , prefix: Array.snoc a.prefix
+                                  (JsConst (NonEmptyArray.singleton (Tuple tmp e)))
+                              , repl: Map.insert k (JsVar (Qualified Nothing tmp)) a.repl
+                              }
+                    )
+                    { idx: 0, prefix: [], repl: Map.empty :: Map String JsExpr }
+                    fieldList
+                  rewrittenRest = rewriteFieldReads id prepared.repl rest
+                in
+                  -- Continue processing the rewritten remainder so chained products also deforest!
+                  acc <> prepared.prefix <> rewriteBlock rewrittenRest
+              else
+                go (ix + 1) (Array.snoc acc stmt)
+          Nothing ->
+            go (ix + 1) (Array.snoc acc stmt)
+
+-- | Match `const id = $Ctor(e1, e2, ...)` (product constructor without tag) or
+-- | `const id = { k1: e1, k2: e2, ... }` (closed object literal without spreads).
+matchProductBind :: JsStmt -> Maybe (Tuple JsIdent (Array (Tuple String JsExpr)))
+matchProductBind = case _ of
+  JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs -> case rhs of
+    JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args
+      | SCU.take 1 ctorName == "$"
+      , not (Array.null args)
+      , Just vals <- traverseVals args ->
+          -- Distinguish tagged sum constructors (first arg is `JsComment _ (JsInt _)`)
+          -- from untagged product constructors (e.g. `$Tuple(a, b)` -> `_1`, `_2`).
+          case Array.head vals of
+            Just (JsComment _ (JsInt _)) ->
+              let
+                restFields = Array.drop 1 vals
+                pairs = Array.cons (Tuple "tag" (maybe (JsInt 0) identity (Array.head vals)))
+                  (mapWithIndex (\i e -> Tuple ("_" <> show (i + 1)) e) restFields)
+              in
+                Just (Tuple id pairs)
+            _ ->
+              Just (Tuple id (mapWithIndex (\i e -> Tuple ("_" <> show (i + 1)) e) vals))
+    JsObject elems | not (Array.null elems) -> do
+      pairs <- traverseProps elems
+      Just (Tuple id pairs)
+    _ -> Nothing
+  _ -> Nothing
+
+traverseVals :: Array JsArrayElem -> Maybe (Array JsExpr)
+traverseVals elems =
+  let
+    vals = Array.mapMaybe
+      ( case _ of
+          JsArrayVal e -> Just e
+          JsArraySpread _ -> Nothing
+      )
+      elems
+  in
+    if Array.length vals == Array.length elems then Just vals else Nothing
+
+traverseProps :: Array JsObjElem -> Maybe (Array (Tuple String JsExpr))
+traverseProps elems =
+  let
+    pairs = Array.mapMaybe
+      ( case _ of
+          JsObjProp k e -> Just (Tuple k e)
+          JsObjSpread _ -> Nothing
+      )
+      elems
+  in
+    if Array.length pairs == Array.length elems then Just pairs else Nothing
+
+onlySafeFieldReads :: JsIdent -> Map String JsExpr -> Array JsStmt -> Boolean
+onlySafeFieldReads target fieldMap = all checkStmt
+  where
+  checkStmt = case _ of
+    JsConst bs -> all (\(Tuple _ e) -> checkExpr e) bs
+    JsLet bs -> all (\(Tuple _ mb) -> maybe true checkExpr mb) bs
+    JsExprStmt e -> checkExpr e
+    JsReturn Nothing -> true
+    JsReturn (Just e) -> checkExpr e
+    JsIf c t f -> checkExpr c && all checkStmt t && all checkStmt f
+    JsWhile c b -> checkExpr c && all checkStmt b
+    JsFor r ->
+      checkExpr r.initExpr
+        && maybe true (\(Tuple _ e) -> checkExpr e) r.endIdent
+        && checkExpr r.cond
+        && checkExpr r.step
+        && all checkStmt r.body
+    JsForIn r ->
+      checkExpr r.objExpr && (r.keyIdent == target || all checkStmt r.body)
+    JsContinue -> true
+    JsBreak -> true
+
+  checkExpr = case _ of
+    JsAssign (JsProp (JsVar (Qualified Nothing id)) _) _ | id == target -> false
+    JsProp (JsVar (Qualified Nothing id)) prop | id == target ->
+      Map.member prop fieldMap
+    JsVar (Qualified Nothing id) | id == target -> false
+    JsRuntimeCall _ args -> all checkExpr args
+    JsArray elems -> all checkArr elems
+    JsObject elems -> all checkObj elems
+    JsProp e _ -> checkExpr e
+    JsIndex a b -> checkExpr a && checkExpr b
+    JsCall fn args -> checkExpr fn && all checkArr args
+    JsNew fn args -> checkExpr fn && all checkArr args
+    -- Do not substitute across inner arrows if any field could be impure or loop-dependent.
+    JsArrow params body ->
+      if Array.elem target params then true
+      else all (\e -> isSimpleAtom e) (Array.fromFoldable (Map.values fieldMap)) && all checkStmt
+        body
+    JsUnary _ e -> checkExpr e
+    JsBinary _ a b -> checkExpr a && checkExpr b
+    JsTernary c t f -> checkExpr c && checkExpr t && checkExpr f
+    JsAssign a b -> checkExpr a && checkExpr b
+    JsSeq es -> all checkExpr es
+    JsPure e -> checkExpr e
+    JsComment _ e -> checkExpr e
+    _ -> true
+
+  checkArr = case _ of
+    JsArrayVal e -> checkExpr e
+    JsArraySpread e -> checkExpr e
+
+  checkObj = case _ of
+    JsObjProp _ e -> checkExpr e
+    JsObjSpread e -> checkExpr e
+
+countFieldReads :: JsIdent -> Array JsStmt -> Map String Int
+countFieldReads target = foldl countStmt Map.empty
+  where
+  merge = Map.unionWith (+)
+
+  countStmt acc = case _ of
+    JsConst bs -> foldl (\m (Tuple _ e) -> merge m (countExpr e)) acc bs
+    JsLet bs -> foldl (\m (Tuple _ mb) -> maybe m (\e -> merge m (countExpr e)) mb) acc bs
+    JsExprStmt e -> merge acc (countExpr e)
+    JsReturn Nothing -> acc
+    JsReturn (Just e) -> merge acc (countExpr e)
+    JsIf c t f -> merge acc
+      (merge (countExpr c) (merge (countFieldReads target t) (countFieldReads target f)))
+    JsWhile c b -> merge acc (merge (countExpr c) (countFieldReads target b))
+    JsFor r ->
+      merge acc
+        $ merge (countExpr r.initExpr)
+        $ merge (maybe Map.empty (\(Tuple _ e) -> countExpr e) r.endIdent)
+        $
+          merge (countExpr r.cond) (merge (countExpr r.step) (countFieldReads target r.body))
+    JsForIn r ->
+      merge acc $
+        merge (countExpr r.objExpr)
+          (if r.keyIdent == target then Map.empty else countFieldReads target r.body)
+    JsContinue -> acc
+    JsBreak -> acc
+
+  countExpr = case _ of
+    JsProp (JsVar (Qualified Nothing id)) prop | id == target ->
+      Map.singleton prop 1
+    JsRuntimeCall _ args -> foldl (\m e -> merge m (countExpr e)) Map.empty args
+    JsArray elems -> foldl (\m el -> merge m (countArr el)) Map.empty elems
+    JsObject elems -> foldl (\m el -> merge m (countObj el)) Map.empty elems
+    JsProp e _ -> countExpr e
+    JsIndex a b -> merge (countExpr a) (countExpr b)
+    JsCall fn args -> foldl (\m el -> merge m (countArr el)) (countExpr fn) args
+    JsNew fn args -> foldl (\m el -> merge m (countArr el)) (countExpr fn) args
+    JsArrow params body ->
+      if Array.elem target params then Map.empty else countFieldReads target body
+    JsUnary _ e -> countExpr e
+    JsBinary _ a b -> merge (countExpr a) (countExpr b)
+    JsTernary c t f -> merge (countExpr c) (merge (countExpr t) (countExpr f))
+    JsAssign a b -> merge (countExpr a) (countExpr b)
+    JsSeq es -> foldl (\m e -> merge m (countExpr e)) Map.empty es
+    JsPure e -> countExpr e
+    JsComment _ e -> countExpr e
+    _ -> Map.empty
+
+  countArr = case _ of
+    JsArrayVal e -> countExpr e
+    JsArraySpread e -> countExpr e
+
+  countObj = case _ of
+    JsObjProp _ e -> countExpr e
+    JsObjSpread e -> countExpr e
+
+rewriteFieldReads :: JsIdent -> Map String JsExpr -> Array JsStmt -> Array JsStmt
+rewriteFieldReads target repl = map rwStmt
+  where
+  rwStmt = case _ of
+    JsConst bs -> JsConst (map (\(Tuple id e) -> Tuple id (rwExpr e)) bs)
+    JsLet bs -> JsLet (map (\(Tuple id mb) -> Tuple id (map rwExpr mb)) bs)
+    JsExprStmt e -> JsExprStmt (rwExpr e)
+    JsReturn mb -> JsReturn (map rwExpr mb)
+    JsIf c t f -> JsIf (rwExpr c) (map rwStmt t) (map rwStmt f)
+    JsWhile c b -> JsWhile (rwExpr c) (map rwStmt b)
+    JsFor r -> JsFor r
+      { initExpr = rwExpr r.initExpr
+      , endIdent = map (\(Tuple id e) -> Tuple id (rwExpr e)) r.endIdent
+      , cond = rwExpr r.cond
+      , step = rwExpr r.step
+      , body = map rwStmt r.body
+      }
+    JsForIn r -> JsForIn r
+      { objExpr = rwExpr r.objExpr
+      , body = if r.keyIdent == target then r.body else map rwStmt r.body
+      }
+    JsContinue -> JsContinue
+    JsBreak -> JsBreak
+
+  rwExpr = case _ of
+    JsProp (JsVar (Qualified Nothing id)) prop
+      | id == target
+      , Just e <- Map.lookup prop repl ->
+          e
+    JsRuntimeCall h args -> JsRuntimeCall h (map rwExpr args)
+    JsArray elems -> JsArray (map rwArr elems)
+    JsObject elems -> JsObject (map rwObj elems)
+    JsProp e p -> JsProp (rwExpr e) p
+    JsIndex a b -> JsIndex (rwExpr a) (rwExpr b)
+    JsCall fn args -> JsCall (rwExpr fn) (map rwArr args)
+    JsNew fn args -> JsNew (rwExpr fn) (map rwArr args)
+    JsArrow params body ->
+      if Array.elem target params then JsArrow params body
+      else JsArrow params (map rwStmt body)
+    JsUnary op e -> JsUnary op (rwExpr e)
+    JsBinary op a b -> JsBinary op (rwExpr a) (rwExpr b)
+    JsTernary c t f -> JsTernary (rwExpr c) (rwExpr t) (rwExpr f)
+    JsAssign a b -> JsAssign (rwExpr a) (rwExpr b)
+    JsSeq es -> JsSeq (map rwExpr es)
+    JsPure e -> JsPure (rwExpr e)
+    JsComment l e -> JsComment l (rwExpr e)
+    other -> other
+
+  rwArr = case _ of
+    JsArrayVal e -> JsArrayVal (rwExpr e)
+    JsArraySpread e -> JsArraySpread (rwExpr e)
+
+  rwObj = case _ of
+    JsObjProp k e -> JsObjProp k (rwExpr e)
+    JsObjSpread e -> JsObjSpread (rwExpr e)

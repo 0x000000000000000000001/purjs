@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const ROOT = path.resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 const PURJS_JS = path.join(ROOT, 'bin/purjs.js');
 
 function runPurjs(args, cwd) {

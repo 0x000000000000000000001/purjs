@@ -21,7 +21,15 @@ LIB_ROOT="${PURUST_LIBRARY_ROOT:-$HTDOCS/purust}"
 SPAGO_CACHE="${PURJS_SPAGO_CACHE:-$ROOT/.spago}"
 WORK="${PURJS_NATIVE_WORK:-/tmp/purjs-rust-native-build}"
 OUT_BIN="${PURJS_NATIVE_OUTPUT:-$ROOT/bin/purjs-native}"
-LTO_MODE="${PURJS_NATIVE_LTO:-thin}"
+if [[ -z "${PURJS_NATIVE_LTO:-}" ]]; then
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    LTO_MODE="off"
+  else
+    LTO_MODE="thin"
+  fi
+else
+  LTO_MODE="$PURJS_NATIVE_LTO"
+fi
 TARGET="${PURJS_NATIVE_TARGET:-}"
 PROFILE_FLAG=""
 KEEP_WORKSPACE=0

@@ -6,6 +6,9 @@ module Purjs.CodeGen.Convert
   ( CodegenOptions
   , CtorInfo
   , CtorMetaMap
+  , FnConv(..)
+  , FnArityMap
+  , CodegenResult
   , defaultCodegenOptions
   , extractModuleCtors
   , codegenModule
@@ -17,8 +20,9 @@ import Control.Alternative (guard)
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (all, fold, foldMap, foldl, foldr)
+import Data.Foldable (all, any, fold, foldMap, foldl, foldr)
 import Data.FunctorWithIndex (mapWithIndex)
+import Data.Int.Bits as Bits
 import Data.List (List)
 import Data.List as List
 import Data.Map (Map)
@@ -34,6 +38,7 @@ import Data.String.CodeUnits as SCU
 import Data.Traversable (class Traversable, Accum, mapAccumL, traverse)
 import Data.Tuple (Tuple(..), fst, snd, uncurry)
 import Partial.Unsafe (unsafeCrashWith)
+import Purjs.CodeGen.ArrayLoops as ArrayLoops
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -47,6 +52,7 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsAst.Names (escapeIdent)
+import Purjs.JsPass.Pipeline as JsPass
 import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.Codegen.Tco
   ( LocalRef
@@ -64,6 +70,7 @@ import PureScript.Backend.Optimizer.Codegen.Tco as Tco
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup, BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( ConstructorType(..)
+  , ExprType(Record, Row)
   , Ident(..)
   , Literal(..)
   , ModuleName(..)
@@ -92,12 +99,14 @@ import PureScript.Backend.Optimizer.Syntax
 type CodegenOptions =
   { intTags :: Boolean
   , pureAnnotations :: Boolean
+  , privateNames :: Set Ident
   }
 
 defaultCodegenOptions :: CodegenOptions
 defaultCodegenOptions =
   { intTags: true
   , pureAnnotations: true
+  , privateNames: Set.empty
   }
 
 data CodegenRefType = RefStrict | RefLazy | RefUnboxed
@@ -122,6 +131,24 @@ type CtorInfo =
 
 type CtorMetaMap = Map (Qualified Ident) CtorInfo
 
+data FnConv
+  = FnPureUncurried Int
+  | FnEffectDirect Int
+
+derive instance Eq FnConv
+
+type FnArityMap = Map (Qualified Ident) FnConv
+
+type LocalWorker =
+  { worker :: JsIdent
+  , conv :: FnConv
+  }
+
+type CodegenResult =
+  { jsModule :: JsModule
+  , arities :: FnArityMap
+  }
+
 extractModuleCtors :: BackendModule -> CtorMetaMap
 extractModuleCtors mod =
   foldl
@@ -141,6 +168,9 @@ newtype CodegenEnv = CodegenEnv
   , currentModule :: ModuleName
   , foreignIdents :: Set Ident
   , ctorMeta :: CtorMetaMap
+  , globalConvs :: FnArityMap
+  , localConvs :: Map CodegenRef LocalWorker
+  , verifiedContracts :: Set ModuleName
   , names :: Map CodegenRef CodegenName
   , options :: CodegenOptions
   }
@@ -161,35 +191,224 @@ data ReturnMode
   = Return
   | Discard
   | Continue
+  | UntilBreak
+  | TailRecMStep JsIdent
 
 derive instance Eq ReturnMode
+
+type EffectTcoTarget =
+  { ref :: TcoRef
+  , ident :: Ident
+  , arity :: Int
+  }
 
 type BlockMode =
   { effect :: Boolean
   , return :: ReturnMode
   , tco :: Boolean
+  , directTco :: Boolean
   , tcoScope :: TcoScope
   , tcoJoins :: Set LocalRef
+  , effectTco :: Maybe EffectTcoTarget
   }
 
+-- | Normalize a TAST NeutralExpr before TCO analysis and JS codegen:
+-- | 1. Expand closed-row `Update` and `Record.Unsafe.Union.unsafeUnionFn`
+-- |    into fixed-shape sorted `LitRecord` literals (preserving V8 Hidden
+-- |    Classes and avoiding slow `{ ...r, k: v }` CopyDataProperties stubs),
+-- |    while keeping safe fallbacks for open/polymorphic rows.
+-- | 2. Erase `Typed` and `TypeApp` wrappers so `inlineApp` and TCO analysis
+-- |    always see the true call spine and lambda arities.
+-- | 3. Flatten nested `Abs` and `App` spines exposed by type erasure.
 normalizeExpr :: NeutralExpr -> NeutralExpr
-normalizeExpr (NeutralExpr expr) = case expr of
-  Typed _ inner -> normalizeExpr inner
-  Abs args1 body -> case normalizeExpr body of
-    NeutralExpr (Abs args2 inner) -> NeutralExpr (Abs (args1 <> args2) inner)
-    body' -> NeutralExpr (Abs args1 body')
-  App fn args1 ->
-    let
-      fn' = normalizeExpr fn
-      args1' = normalizeExpr <$> args1
-    in
-      case fn' of
-        NeutralExpr (App fn0 args0) -> NeutralExpr (App fn0 (args0 <> args1'))
-        _ -> NeutralExpr (App fn' args1')
-  _ -> NeutralExpr (normalizeExpr <$> expr)
+normalizeExpr root = snd (go (maxExprLevel root + 1) root)
+  where
+  go :: Int -> NeutralExpr -> Tuple Int NeutralExpr
+  go nextLvl (NeutralExpr expr) = case expr of
+    Typed ty inner ->
+      case expandClosedUpdate nextLvl ty inner of
+        Just res -> res
+        Nothing -> go nextLvl inner
+    TypeApp inner _ ->
+      go nextLvl inner
+    UncurriedApp fn args
+      | [ l, r ] <- args
+      , isUnsafeUnionFn fn
+      , Just res <- expandClosedUnion nextLvl l r ->
+          res
+    Abs args1 body ->
+      let
+        Tuple lvl1 body' = go nextLvl body
+      in
+        case body' of
+          NeutralExpr (Abs args2 inner) -> Tuple lvl1 (NeutralExpr (Abs (args1 <> args2) inner))
+          _ -> Tuple lvl1 (NeutralExpr (Abs args1 body'))
+    App fn args1 ->
+      let
+        Tuple lvl1 fn' = go nextLvl fn
+        Tuple lvl2 args1' = goNonEmpty lvl1 args1
+      in
+        case fn' of
+          NeutralExpr (App fn0 args0) -> Tuple lvl2 (NeutralExpr (App fn0 (args0 <> args1')))
+          _ -> Tuple lvl2 (NeutralExpr (App fn' args1'))
+    _ ->
+      let
+        res = mapAccumL (\l e -> let Tuple l' e' = go l e in { accum: l', value: e' }) nextLvl expr
+      in
+        Tuple res.accum (NeutralExpr res.value)
 
-codegenModule :: CodegenOptions -> CtorMetaMap -> BackendModule -> JsModule
-codegenModule options prevCtors modOriginal =
+  goNonEmpty :: Int -> NonEmptyArray NeutralExpr -> Tuple Int (NonEmptyArray NeutralExpr)
+  goNonEmpty lvl xs =
+    let
+      res = mapAccumL (\l e -> let Tuple l' e' = go l e in { accum: l', value: e' }) lvl xs
+    in
+      Tuple res.accum res.value
+
+  expandClosedUpdate :: Int -> ExprType -> NeutralExpr -> Maybe (Tuple Int NeutralExpr)
+  expandClosedUpdate nextLvl outerTy inner = case peelTypedAndTypeApp outerTy inner of
+    Tuple ty (NeutralExpr (Update base props)) -> do
+      fields <- closedRecordFieldNames ty
+      let fieldSet = Set.fromFoldable fields
+      guard (all (\(Prop k _) -> Set.member k fieldSet) props)
+      let
+        Tuple lvl1 baseNorm = go nextLvl base
+        Tuple lvl2 propsNorm =
+          let
+            r = mapAccumL
+              ( \l (Prop k v) ->
+                  let
+                    Tuple l' v' = go l v
+                  in
+                    { accum: l', value: Prop k v' }
+              )
+              lvl1
+              props
+          in
+            Tuple r.accum r.value
+        updMap = foldl (\m (Prop k v) -> Map.insert k v m) Map.empty propsNorm
+        mkRecord refExpr =
+          NeutralExpr $ Lit $ LitRecord $
+            map
+              ( \k -> case Map.lookup k updMap of
+                  Just v -> Prop k v
+                  Nothing -> Prop k (NeutralExpr (Accessor refExpr (GetProp k)))
+              )
+              fields
+      case baseNorm of
+        NeutralExpr (Local _ _) ->
+          Just (Tuple lvl2 (mkRecord baseNorm))
+        _ ->
+          let
+            tmpLvl = Level lvl2
+            tmpRef = NeutralExpr (Local Nothing tmpLvl)
+          in
+            Just (Tuple (lvl2 + 1) (NeutralExpr (Let Nothing tmpLvl baseNorm (mkRecord tmpRef))))
+    _ -> Nothing
+
+  expandClosedUnion :: Int -> NeutralExpr -> NeutralExpr -> Maybe (Tuple Int NeutralExpr)
+  expandClosedUnion nextLvl l r = do
+    fieldsL <- extractClosedRecordFields l
+    fieldsR <- extractClosedRecordFields r
+    let
+      setL = Set.fromFoldable fieldsL
+      allKeys = Array.sort (Array.nub (fieldsL <> fieldsR))
+    guard (Array.length allKeys <= 64)
+    let
+      Tuple lvl1 lNorm = go nextLvl l
+      Tuple lvl2 rNorm = go lvl1 r
+      Tuple lvl3 { ref: lRef, wrap: wrapL } = bindIfNonLocal lvl2 lNorm
+      Tuple lvl4 { ref: rRef, wrap: wrapR } = bindIfNonLocal lvl3 rNorm
+      recExpr =
+        NeutralExpr $ Lit $ LitRecord $
+          map
+            ( \k ->
+                if Set.member k setL then
+                  Prop k (NeutralExpr (Accessor lRef (GetProp k)))
+                else
+                  Prop k (NeutralExpr (Accessor rRef (GetProp k)))
+            )
+            allKeys
+    Just (Tuple lvl4 (wrapL (wrapR recExpr)))
+
+  bindIfNonLocal
+    :: Int
+    -> NeutralExpr
+    -> Tuple Int { ref :: NeutralExpr, wrap :: NeutralExpr -> NeutralExpr }
+  bindIfNonLocal lvl expr = case expr of
+    NeutralExpr (Local _ _) -> Tuple lvl { ref: expr, wrap: identity }
+    _ ->
+      let
+        tmpLvl = Level lvl
+        tmpRef = NeutralExpr (Local Nothing tmpLvl)
+      in
+        Tuple (lvl + 1)
+          { ref: tmpRef
+          , wrap: \body -> NeutralExpr (Let Nothing tmpLvl expr body)
+          }
+
+peelTypedAndTypeApp :: ExprType -> NeutralExpr -> Tuple ExprType NeutralExpr
+peelTypedAndTypeApp bestTy expr@(NeutralExpr syn) = case syn of
+  Typed ty inner ->
+    let
+      nextTy = case closedRecordFieldNames ty of
+        Just _ -> ty
+        Nothing -> bestTy
+    in
+      peelTypedAndTypeApp nextTy inner
+  TypeApp inner _ ->
+    peelTypedAndTypeApp bestTy inner
+  _ ->
+    Tuple bestTy expr
+
+extractClosedRecordFields :: NeutralExpr -> Maybe (Array String)
+extractClosedRecordFields (NeutralExpr syn) = case syn of
+  Typed ty inner ->
+    case closedRecordFieldNames ty of
+      Just fs -> Just fs
+      Nothing -> extractClosedRecordFields inner
+  TypeApp inner _ -> extractClosedRecordFields inner
+  Lit (LitRecord props) ->
+    let
+      keys = Array.sort (Array.nub (map (\(Prop k _) -> k) props))
+    in
+      if Array.length keys <= 64 then Just keys else Nothing
+  _ -> Nothing
+
+closedRecordFieldNames :: ExprType -> Maybe (Array String)
+closedRecordFieldNames = case _ of
+  Record (Row fields Nothing) ->
+    let
+      names = Array.sort (Array.nub (map fst fields))
+    in
+      if Array.length names == Array.length fields && Array.length names <= 64 then Just names
+      else Nothing
+  _ -> Nothing
+
+isUnsafeUnionFn :: NeutralExpr -> Boolean
+isUnsafeUnionFn (NeutralExpr syn) = case syn of
+  Typed _ inner -> isUnsafeUnionFn inner
+  TypeApp inner _ -> isUnsafeUnionFn inner
+  Var (Qualified (Just (ModuleName "Record.Unsafe.Union")) (Ident "unsafeUnionFn")) -> true
+  _ -> false
+
+maxExprLevel :: NeutralExpr -> Int
+maxExprLevel (NeutralExpr expr) =
+  let
+    childMax = foldl (\acc e -> max acc (maxExprLevel e)) 0 expr
+  in
+    case expr of
+      Local _ (Level n) -> max n childMax
+      Abs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
+      UncurriedAbs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
+      UncurriedEffectAbs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
+      Let _ (Level n) _ _ -> max n childMax
+      LetRec (Level n) _ _ -> max n childMax
+      EffectBind _ (Level n) _ _ -> max n childMax
+      _ -> childMax
+
+codegenModule
+  :: CodegenOptions -> CtorMetaMap -> FnArityMap -> Set ModuleName -> BackendModule -> CodegenResult
+codegenModule options prevCtors prevArities verifiedContracts modOriginal =
   let
     mod = modOriginal
       { bindings = map (\g -> g { bindings = map (map normalizeExpr) g.bindings })
@@ -202,11 +421,14 @@ codegenModule options prevCtors modOriginal =
         (\bs { bindings } -> foldr (flip Map.insert 1 <<< fst) bs bindings)
         (foldr (flip Map.insert 1) Map.empty foreignIdents)
         mod.bindings
-    env = CodegenEnv
+    env0 = CodegenEnv
       { bound: topLevelBound
       , currentModule: mod.name
       , foreignIdents
       , ctorMeta
+      , globalConvs: prevArities
+      , localConvs: Map.empty
+      , verifiedContracts
       , names: Map.empty
       , options
       }
@@ -214,10 +436,24 @@ codegenModule options prevCtors modOriginal =
     dataTypes :: Array (Tuple ProperName DataTypeMeta)
     dataTypes = Map.toUnfoldable mod.dataTypes
     ctors = map (uncurry (codegenCtorForType options)) dataTypes
-    decls = mod.bindings >>= codegenTopLevelBindingGroup env
+    built =
+      foldl
+        ( \acc grp ->
+            let
+              res = codegenTopLevelBindingGroup acc.env grp
+            in
+              { env: res.env
+              , decls: acc.decls <> res.stmts
+              , workers: acc.workers <> res.workers
+              , arities: Map.union res.arities acc.arities
+              }
+        )
+        { env: env0, decls: [], workers: [], arities: Map.empty }
+        mod.bindings
+    decls = JsPass.optimizeDecls built.decls
     usage = collectStmtsUsage (ctors <> decls)
     localExportSet =
-      Set.fromFoldable (map (fst) (mod.bindings >>= _.bindings))
+      Set.fromFoldable (map fst (mod.bindings >>= _.bindings))
     reExportsArr =
       Array.mapMaybe
         ( \(ReExport reMod reIdent) ->
@@ -233,21 +469,34 @@ codegenModule options prevCtors modOriginal =
         ( Array.fromFoldable
             (Set.delete mod.name (Set.union usage.deps reExportDeps))
         )
+    isPublicWorker = case _ of
+      JsSuffixedIdent id _ -> not (Set.member id options.privateNames)
+      JsUserIdent id -> not (Set.member id options.privateNames)
+      JsGenIdent _ -> true
     localExports =
       map (asCtorIdent <<< fst) dataTypes
-        <> map (JsUserIdent <<< fst) (mod.bindings >>= _.bindings)
+        <> map JsUserIdent
+          ( Array.filter (\id -> not (Set.member id options.privateNames))
+              (map fst (mod.bindings >>= _.bindings))
+          )
+        <> Array.filter isPublicWorker built.workers
+    publicArities = Map.filterKeys (\(Qualified _ id) -> not (Set.member id options.privateNames))
+      built.arities
     foreignExports = Array.fromFoldable foreignIdents
   in
-    { name: mod.name
-    , imports
-    , hasForeign: not (Map.isEmpty mod.foreign)
-    , usesRuntime: not (Set.isEmpty usage.runtimeHelpers)
-    , runtimeHelpers: usage.runtimeHelpers
-    , ctors
-    , decls
-    , localExports
-    , foreignExports
-    , reExports: reExportsArr
+    { jsModule:
+        { name: mod.name
+        , imports
+        , hasForeign: not (Map.isEmpty mod.foreign)
+        , usesRuntime: not (Set.isEmpty usage.runtimeHelpers)
+        , runtimeHelpers: usage.runtimeHelpers
+        , ctors
+        , decls
+        , localExports
+        , foreignExports
+        , reExports: reExportsArr
+        }
+    , arities: publicArities
     }
 
 toTcoBinding :: Ident -> TcoExpr -> Maybe TcoBinding
@@ -359,7 +608,15 @@ renameTopLevel ident (CodegenEnv env) =
   fromMaybe (Tuple ident RefStrict) (Map.lookup (CodegenTopLevel ident) env.names)
 
 pureMode :: BlockMode
-pureMode = { effect: false, return: Return, tco: false, tcoScope: List.Nil, tcoJoins: Set.empty }
+pureMode =
+  { effect: false
+  , return: Return
+  , tco: false
+  , directTco: false
+  , tcoScope: List.Nil
+  , tcoJoins: Set.empty
+  , effectTco: Nothing
+  }
 
 effectMode :: BlockMode
 effectMode = pureMode { effect = true }
@@ -374,11 +631,33 @@ pushTcoJoin :: LocalRef -> BlockMode -> BlockMode
 pushTcoJoin ref mode = mode { tcoJoins = Set.insert ref mode.tcoJoins }
 
 noTco :: BlockMode -> BlockMode
-noTco = _ { tco = false, tcoScope = List.Nil, tcoJoins = Set.empty }
+noTco = _
+  { tco = false, directTco = false, tcoScope = List.Nil, tcoJoins = Set.empty, effectTco = Nothing }
 
-codegenTopLevelBindingGroup :: CodegenEnv -> BackendBindingGroup Ident NeutralExpr -> Array JsStmt
-codegenTopLevelBindingGroup env@(CodegenEnv { currentModule }) { bindings, recursive }
-  | recursive, Just bindings' <- NonEmptyArray.fromArray bindings =
+hasInnerTcoJoin :: NonEmptyArray TcoRef -> TcoExpr -> Boolean
+hasInnerTcoJoin targetRefs = go
+  where
+  go (TcoExpr (TcoAnalysis { role }) expr) =
+    let
+      joinsHere = case expr of
+        Let _ _ _ _ -> Array.any (\r -> NonEmptyArray.elem r targetRefs) role.joins
+        LetRec _ _ _ -> Array.any (\r -> NonEmptyArray.elem r targetRefs) role.joins
+        _ -> false
+    in
+      joinsHere || any go expr
+
+type TopLevelGroupResult =
+  { env :: CodegenEnv
+  , stmts :: Array JsStmt
+  , workers :: Array JsIdent
+  , arities :: FnArityMap
+  }
+
+codegenTopLevelBindingGroup
+  :: CodegenEnv -> BackendBindingGroup Ident NeutralExpr -> TopLevelGroupResult
+codegenTopLevelBindingGroup env@(CodegenEnv { currentModule }) { bindings, recursive } =
+  case recursive, NonEmptyArray.fromArray bindings of
+    true, Just bindings' ->
       let
         tcoGroup = Tco.topLevelTcoEnvGroup currentModule bindings'
         bindings'' = map (Tco.analyze tcoGroup) <$> bindings'
@@ -391,24 +670,96 @@ codegenTopLevelBindingGroup env@(CodegenEnv { currentModule }) { bindings, recur
               tcoNames = _.name <$> tco
               tcoIdent = asTcoMutualIdent tcoNames
               tcoRefs = Tuple tcoIdent (TcoTopLevel <<< Qualified (Just currentModule) <$> tcoNames)
-              mode = pushTcoScope tcoRefs pureMode
+              tcoRefArr = snd tcoRefs
+              isDirect = not (any (hasInnerTcoJoin tcoRefArr <<< _.body) tco)
+              mode = (pushTcoScope tcoRefs pureMode) { directTco = isDirect }
               env' = foldr boundTopLevel env tcoNames
-            in
-              codegenTcoMutualLoopBindings mode (boundTopLevel tcoIdent env') tcoIdent
+              tcoArr = NonEmptyArray.toArray tco
+              envWithWorkers = foldl registerTopPureTco env' tcoArr
+              newWorkers = Array.mapMaybe
+                ( \b ->
+                    if NonEmptyArray.length b.arguments >= 2 then Just (asUncurriedIdent b.name)
+                    else Nothing
+                )
+                tcoArr
+              newArities = foldl
+                ( \m b ->
+                    let
+                      n = NonEmptyArray.length b.arguments
+                    in
+                      if n >= 2 then
+                        Map.insert (Qualified (Just currentModule) b.name) (FnPureUncurried n) m
+                      else m
+                )
+                Map.empty
+                tcoArr
+              stmts = codegenTcoMutualLoopBindings true mode (boundTopLevel tcoIdent envWithWorkers)
+                tcoIdent
                 (NonEmptyArray.zip tcoNames tco)
+            in
+              { env: envWithWorkers, stmts, workers: newWorkers, arities: newArities }
           Nothing ->
             let
               group = CodegenTopLevel <<< fst <$> bindings
               lazyBindings = NonEmptyArray.partition (isLazyBinding currentModule group) bindings''
-              env' = foldr (lazyTopLevel <<< fst) env lazyBindings.no
-            in
-              fold
-                [ codegenBindings env' lazyBindings.yes
-                , codegenLazyBindings env' lazyBindings.no
+              envLazy = foldr (lazyTopLevel <<< fst) env lazyBindings.no
+              isSingleRec = Array.length lazyBindings.yes == 1 && Array.null lazyBindings.no
+              classified = map (\(Tuple id e) -> { ident: id, expr: e, conv: classifyFn envLazy e })
+                lazyBindings.yes
+              envReg = foldl registerTopClassified envLazy classified
+              newWorkers = Array.mapMaybe (\c -> workerIdentFor c.ident <$> c.conv) classified
+              newArities = foldl
+                ( \m c -> case c.conv of
+                    Just conv -> Map.insert (Qualified (Just currentModule) c.ident) conv m
+                    Nothing -> m
+                )
+                Map.empty
+                classified
+              strictStmts = classified >>= \c ->
+                codegenTopClassifiedBinding isSingleRec envReg c.ident c.expr c.conv
+              stmts = fold
+                [ strictStmts
+                , codegenLazyBindings envReg lazyBindings.no
                 , codegenLazyInits (fst <$> lazyBindings.no)
                 ]
-  | otherwise =
-      codegenBindings env (map (Tco.analyze []) <$> bindings)
+              envOut = foldl registerTopClassified env classified
+            in
+              { env: envOut, stmts, workers: newWorkers, arities: newArities }
+    _, _ ->
+      foldl
+        ( \acc (Tuple ident expr) ->
+            let
+              tcoExpr = Tco.analyze [] expr
+              conv = classifyFn acc.env tcoExpr
+              stmts' = codegenTopClassifiedBinding false acc.env ident tcoExpr conv
+              env' = case conv of
+                Just c -> registerTopWorker ident c acc.env
+                Nothing -> acc.env
+              workers' = case conv of
+                Just c -> Array.snoc acc.workers (workerIdentFor ident c)
+                Nothing -> acc.workers
+              arities' = case conv of
+                Just c -> Map.insert (Qualified (Just currentModule) ident) c acc.arities
+                Nothing -> acc.arities
+            in
+              { env: env'
+              , stmts: acc.stmts <> stmts'
+              , workers: workers'
+              , arities: arities'
+              }
+        )
+        { env, stmts: [], workers: [], arities: Map.empty }
+        bindings
+  where
+  registerTopPureTco e b =
+    let
+      n = NonEmptyArray.length b.arguments
+    in
+      if n >= 2 then registerTopWorker b.name (FnPureUncurried n) e else e
+
+  registerTopClassified e c = case c.conv of
+    Just conv -> registerTopWorker c.ident conv e
+    Nothing -> e
 
 codegenExpr :: CodegenEnv -> TcoExpr -> JsExpr
 codegenExpr env@(CodegenEnv { currentModule, foreignIdents }) tcoExpr@(TcoExpr _ expr) =
@@ -429,20 +780,26 @@ codegenExpr env@(CodegenEnv { currentModule, foreignIdents }) tcoExpr@(TcoExpr _
     Lit lit ->
       codegenLit env lit
     App a bs ->
-      case a of
-        TcoExpr _ (Var qual)
-          | Just expr' <- inlineApp env qual (InlineApp (NonEmptyArray.toArray bs)) ->
-              expr'
-        _ ->
-          foldl
-            ( \hd -> case _ of
-                TcoExpr _ PrimUndefined ->
-                  JsCall hd []
-                arg ->
-                  JsCall hd [ JsArrayVal (codegenExpr env arg) ]
-            )
-            (codegenExpr env a)
-            bs
+      let
+        bsArr = NonEmptyArray.toArray bs
+      in
+        case a of
+          TcoExpr _ (Var qual)
+            | Just expr' <- inlineApp env qual (InlineApp bsArr) ->
+                expr'
+            | Just expr' <- ArrayLoops.tryInlineContractApp (mkLoopCtx env) qual bsArr ->
+                expr'
+          _ ->
+            case lookupPureWorker env a of
+              Just { expr: workerExpr, arity } | Array.length bsArr >= arity ->
+                let
+                  firstN = Array.take arity bsArr
+                  rest = Array.drop arity bsArr
+                  baseCall = JsCall workerExpr (JsArrayVal <<< codegenExpr env <$> firstN)
+                in
+                  foldl (applyCurriedArg env) baseCall rest
+              _ ->
+                foldl (applyCurriedArg env) (codegenExpr env a) bsArr
     TypeApp a _ ->
       codegenExpr env a
     Abs idents body ->
@@ -461,6 +818,8 @@ codegenExpr env@(CodegenEnv { currentModule, foreignIdents }) tcoExpr@(TcoExpr _
       case a of
         TcoExpr _ (Var qual)
           | Just expr' <- inlineApp env qual (InlineApp bs) ->
+              expr'
+          | Just expr' <- ArrayLoops.tryInlineContractUncurriedApp (mkLoopCtx env) qual bs ->
               expr'
         _ ->
           JsCall (codegenExpr env a) (JsArrayVal <<< codegenExpr env <$> bs)
@@ -546,30 +905,80 @@ codegenBlockStatements = go []
               if isTcoJoin mode.tcoScope analysis.role then
                 let
                   mode' = pushTcoScope (Tuple tcoIdent tcoRefs) mode
-                  stmts = codegenTcoMutualLoopBindings mode' env'' tcoIdent
+                  stmts = codegenTcoMutualLoopBindings false mode' env'' tcoIdent
                     (NonEmptyArray.zip tcoNames tco)
                 in
                   go (acc <> stmts) (foldr pushTcoJoin mode locals) env'' body
               else
                 let
-                  mode' = pushTcoScope (Tuple tcoIdent tcoRefs) (noTco mode)
-                  stmts = codegenTcoMutualLoopBindings mode' env'' tcoIdent
-                    (NonEmptyArray.zip tcoNames tco)
+                  isDirect = not (any (hasInnerTcoJoin tcoRefs <<< _.body) tco)
+                  mode' = (pushTcoScope (Tuple tcoIdent tcoRefs) (noTco mode))
+                    { directTco = isDirect }
                 in
-                  go (acc <> stmts) mode env'' body
+                  case NonEmptyArray.toArray (NonEmptyArray.zip tcoNames tco) of
+                    [ Tuple singleIdent singleTco ]
+                      | n <- NonEmptyArray.length singleTco.arguments
+                      , n >= 2 ->
+                          let
+                            ref = CodegenLocal (Just singleTco.name) lvl
+                            tcoRef = TcoLocal (Just singleTco.name) lvl
+                            satOnly = onlySaturatedCalls tcoRef n (tcoAnalysisOf body)
+                            workerId =
+                              if satOnly then JsUserIdent singleIdent
+                              else asUncurriedIdent singleIdent
+                            envBody = registerLocalWorker ref workerId (FnPureUncurried n) env''
+                            workerStmt = codegenTcoWorkerStmt workerId mode' env'' singleIdent
+                              singleTco
+                            stmts =
+                              if satOnly then [ workerStmt ]
+                              else
+                                [ workerStmt
+                                , codegenCurriedWrapperStmt singleIdent workerId n env''
+                                ]
+                          in
+                            go (acc <> stmts) mode envBody body
+                    _ ->
+                      let
+                        stmts = codegenTcoMutualLoopBindings false mode' env'' tcoIdent
+                          (NonEmptyArray.zip tcoNames tco)
+                      in
+                        go (acc <> stmts) mode env'' body
         | otherwise ->
             let
               group = NonEmptyArray.toArray (flip CodegenLocal lvl <<< Just <<< fst <$> bindings)
               lazyBindings = NonEmptyArray.partition (isLazyBinding currentModule group) bindings
               result1 = freshBindingGroup RefLazy lvl env lazyBindings.no
               result2 = freshBindingGroup RefStrict lvl result1.accum lazyBindings.yes
+              origYes = lazyBindings.yes
+              isSingleRec = Array.length origYes == 1 && Array.null lazyBindings.no
+              classifiedYes = Array.zipWith
+                ( \(Tuple origId _) (Tuple freshId e) ->
+                    { origId, freshId, expr: e, conv: classifyFn result2.accum e }
+                )
+                origYes
+                result2.value
+              envWithWorkers = foldl
+                ( \e c -> case c.conv of
+                    Just conv ->
+                      registerLocalWorker (CodegenLocal (Just c.origId) lvl)
+                        (workerIdentFor c.freshId conv)
+                        conv
+                        e
+                    Nothing -> e
+                )
+                result2.accum
+                classifiedYes
+              strictStmts = classifiedYes >>= \c ->
+                codegenLocalRecClassifiedBinding isSingleRec lvl envWithWorkers c.origId c.freshId
+                  c.expr
+                  c.conv
               stmts = fold
-                [ codegenBindings result2.accum result2.value
-                , codegenLazyBindings result2.accum result1.value
+                [ strictStmts
+                , codegenLazyBindings envWithWorkers result1.value
                 , codegenLazyInits (fst <$> result1.value)
                 ]
             in
-              go (acc <> stmts) mode (foldr strictCodegenRef result2.accum group) body
+              go (acc <> stmts) mode (foldr strictCodegenRef envWithWorkers group) body
       Let ident lvl binding body
         | Just tco <- toTcoJoin mode.tcoScope analysis.role binding ->
             let
@@ -577,6 +986,9 @@ codegenBlockStatements = go []
               stmt = codegenTcoJoinBinding mode env tcoIdent tco
             in
               go (Array.snoc acc stmt) (pushTcoJoin (Tuple ident lvl) mode) env' body
+        | TcoExpr _ (Local ident2 lvl2) <- body
+        , ident == ident2 && lvl == lvl2 ->
+            go acc mode env binding
         | mode.effect
         , TcoExpr a1 (EffectBind ident2 lvl2 (TcoExpr _ (Local ident3 lvl3)) next) <- body
         , ident == ident3 && lvl == lvl3
@@ -585,9 +997,35 @@ codegenBlockStatements = go []
         | otherwise ->
             let
               Tuple ident' env' = freshName RefStrict ident lvl env
-              stmt = jsConst (JsUserIdent ident') (codegenExpr env binding)
+              ref = CodegenLocal ident lvl
             in
-              go (Array.snoc acc stmt) mode env' body
+              case classifyFn env binding of
+                Just conv@(FnPureUncurried n)
+                  | TcoExpr _ (Abs args absBody) <- binding ->
+                      let
+                        satOnly = onlySaturatedCalls (TcoLocal ident lvl) n (tcoAnalysisOf body)
+                        workerId = if satOnly then JsUserIdent ident' else asUncurriedIdent ident'
+                        workerStmt = codegenPureWorkerStmt workerId env args absBody
+                        stmts =
+                          if satOnly then [ workerStmt ]
+                          else [ workerStmt, codegenCurriedWrapperStmt ident' workerId n env ]
+                        env'' = registerLocalWorker ref workerId conv env'
+                      in
+                        go (acc <> stmts) mode env'' body
+                Just conv@(FnEffectDirect n)
+                  | TcoExpr _ (Abs args absBody) <- binding ->
+                      let
+                        workerId = asEffectIdent ident'
+                        workerStmt = codegenEffectWorkerStmt Nothing workerId env args absBody
+                        wrapperStmt = codegenEffectWrapperStmt ident' workerId n env binding absBody
+                        env'' = registerLocalWorker ref workerId conv env'
+                      in
+                        go (acc <> [ workerStmt, wrapperStmt ]) mode env'' body
+                _ ->
+                  let
+                    stmt = jsConst (JsUserIdent ident') (codegenExpr env binding)
+                  in
+                    go (Array.snoc acc stmt) mode env' body
       Branch bs def ->
         acc <> codegenBlockBranches mode env bs def
       EffectBind ident lvl (TcoExpr _ (PrimEffect (EffectRefNew val))) body
@@ -604,9 +1042,22 @@ codegenBlockStatements = go []
             case eff of
               TcoExpr _ (Branch bs def) ->
                 let
-                  stmts = codegenBlockBranches (mode { return = Discard }) env bs def
+                  stmts = codegenBlockBranches (mode { return = Discard, effectTco = Nothing }) env
+                    bs
+                    def
                 in
                   go (acc <> stmts) mode env body
+              TcoExpr _
+                ( UncurriedEffectApp
+                    ( TcoExpr _
+                        (Var (Qualified (Just (ModuleName "Data.Array.ST")) (Ident "pokeImpl")))
+                    )
+                    [ ix, val, arr ]
+                ) ->
+                let
+                  Tuple pokeStmts env' = codegenDiscardedPoke env ix val arr
+                in
+                  go (acc <> pokeStmts) mode env' body
               _ ->
                 go (Array.snoc acc (JsExprStmt (codegenBindEffect env eff))) mode env body
       EffectBind ident lvl eff body
@@ -618,16 +1069,26 @@ codegenBlockStatements = go []
               go (Array.snoc acc stmt) mode env' body
       EffectPure expr'
         | mode.effect ->
-            acc <> codegenBlockReturn (mode { effect = false }) env expr'
+            acc <> codegenBlockReturn (mode { effect = false, effectTco = Nothing }) env expr'
       EffectDefer expr'
         | mode.effect ->
             go acc mode env expr'
       App (TcoExpr _ (Local ident lvl)) bs
+        | mode.effect && mode.return == Return
+        , Just etco <- mode.effectTco
+        , TcoLocal ident lvl == etco.ref
+        , NonEmptyArray.length bs == etco.arity ->
+            acc <> codegenEffectTcoJump env etco.ident (NonEmptyArray.toArray bs)
         | Just tco <- Tco.popTcoScope (TcoLocal ident lvl) mode.tcoScope ->
             acc <> codegenTcoJump mode tco (codegenExpr env <$> NonEmptyArray.toArray bs)
         | Set.member (Tuple ident lvl) mode.tcoJoins ->
             acc <> codegenTcoJoin mode (codegenExpr env tcoExpr)
       App (TcoExpr _ (Var qual)) bs
+        | mode.effect && mode.return == Return
+        , Just etco <- mode.effectTco
+        , TcoTopLevel qual == etco.ref
+        , NonEmptyArray.length bs == etco.arity ->
+            acc <> codegenEffectTcoJump env etco.ident (NonEmptyArray.toArray bs)
         | Just tco <- Tco.popTcoScope (TcoTopLevel qual) mode.tcoScope ->
             acc <> codegenTcoJump mode tco (codegenExpr env <$> NonEmptyArray.toArray bs)
       UncurriedApp (TcoExpr _ (Local ident lvl)) _
@@ -641,11 +1102,6 @@ codegenBlockStatements = go []
 markUnboxed :: CodegenRef -> Ident -> CodegenEnv -> CodegenEnv
 markUnboxed ref ident (CodegenEnv env) =
   CodegenEnv env { names = Map.insert ref (Tuple ident RefUnboxed) env.names }
-
-codegenBindings :: CodegenEnv -> Array (Tuple Ident TcoExpr) -> Array JsStmt
-codegenBindings env@(CodegenEnv { options }) =
-  map
-    (\(Tuple ident expr) -> jsConst (JsUserIdent ident) (maybePure options (codegenExpr env expr)))
 
 maybePure :: CodegenOptions -> JsExpr -> JsExpr
 maybePure opts expr =
@@ -673,6 +1129,8 @@ codegenLazyInits =
 
 codegenBlockReturn :: BlockMode -> CodegenEnv -> TcoExpr -> Array JsStmt
 codegenBlockReturn mode env tcoExpr
+  | mode.directTco =
+      [ JsReturn (Just (codegenExpr env tcoExpr)) ]
   | Just tco <- Tco.unwindTcoScope mode.tcoScope =
       codegenTcoReturn mode tco (codegenExpr env tcoExpr)
   | mode.effect =
@@ -683,11 +1141,23 @@ codegenBlockReturn mode env tcoExpr
           Continue -> [ JsExprStmt expr, JsContinue ]
           Discard -> [ JsExprStmt expr ]
           Return -> [ JsReturn (Just expr) ]
+          UntilBreak -> case expr of
+            JsBool true -> [ JsBreak ]
+            JsBool false -> [ JsContinue ]
+            _ -> [ JsIf expr [ JsBreak ] [], JsContinue ]
+          TailRecMStep stateId ->
+            codegenTailRecMStepFallback env stateId expr
   | otherwise =
       case mode.return of
         Continue -> [ JsContinue ]
         Discard -> []
         Return -> [ JsReturn (Just (codegenExpr env tcoExpr)) ]
+        UntilBreak -> case codegenExpr env tcoExpr of
+          JsBool true -> [ JsBreak ]
+          JsBool false -> [ JsContinue ]
+          expr -> [ JsIf expr [ JsBreak ] [], JsContinue ]
+        TailRecMStep stateId ->
+          codegenTailRecMStepPure env stateId tcoExpr
 
 codegenBlockBranches
   :: BlockMode -> CodegenEnv -> NonEmptyArray (Pair TcoExpr) -> TcoExpr -> Array JsStmt
@@ -711,8 +1181,14 @@ codegenBindEffect :: CodegenEnv -> TcoExpr -> JsExpr
 codegenBindEffect env tcoExpr@(TcoExpr _ expr) = case expr of
   PrimEffect a ->
     codegenPrimEffect env a
+  EffectPure a ->
+    codegenExpr env a
   Branch _ _ ->
     JsCall (JsArrow [] (codegenBlockStatements effectMode env tcoExpr)) []
+  App a bs
+    | Just { expr: workerExpr, arity } <- lookupEffectWorker env a
+    , NonEmptyArray.length bs == arity ->
+        JsCall workerExpr (JsArrayVal <<< codegenExpr env <$> NonEmptyArray.toArray bs)
   UncurriedEffectApp a bs ->
     case a of
       TcoExpr _ (Var qual)
@@ -750,54 +1226,108 @@ codegenTcoJoinBinding mode env tcoIdent tco =
       )
 
 codegenTcoMutualLoopBindings
-  :: BlockMode -> CodegenEnv -> Ident -> NonEmptyArray (Tuple Ident TcoBinding) -> Array JsStmt
-codegenTcoMutualLoopBindings mode env tcoIdent bindings = case NonEmptyArray.toArray bindings of
-  [ Tuple ident tco ] ->
-    [ codegenTcoLoopBinding mode env ident tco ]
-  bindings' ->
-    let
-      maxArgs = maximum (NonEmptyArray.length <<< _.arguments <<< snd <$> bindings)
-      argIdents = flip asTcoArgIdent tcoIdent <$> NonEmptyArray.range 0 (maxArgs - 1)
-      branchIdent = asTcoBranchIdent tcoIdent
-      dispatcher =
-        Tuple (JsUserIdent tcoIdent) $
-          codegenMutualTcoFunction tcoIdent (NonEmptyArray.cons branchIdent argIdents)
-            ( mapWithIndex
-                ( \ix (Tuple _ tco) ->
-                    let
-                      { value: argNames, accum: env' } = freshNames RefStrict env tco.arguments
-                      cond = JsBinary JsEq (JsVar (Qualified Nothing branchIdent)) (JsInt ix)
-                      head =
-                        JsConst $ NonEmptyArray.zipWith
-                          (\arg var -> Tuple (JsUserIdent var) (JsVar (Qualified Nothing arg)))
-                          argIdents
-                          argNames
-                      body = codegenBlockStatements (mode { tco = true }) env' tco.body
-                    in
-                      JsIf cond (Array.cons head body) []
-                )
-                bindings'
+  :: Boolean
+  -> BlockMode
+  -> CodegenEnv
+  -> Ident
+  -> NonEmptyArray (Tuple Ident TcoBinding)
+  -> Array JsStmt
+codegenTcoMutualLoopBindings emitWorkers mode env tcoIdent bindings =
+  case NonEmptyArray.toArray bindings of
+    [ Tuple ident tco ] ->
+      let
+        n = NonEmptyArray.length tco.arguments
+      in
+        if emitWorkers && n >= 2 then
+          let
+            workerId = asUncurriedIdent ident
+          in
+            [ codegenTcoWorkerStmt workerId mode env ident tco
+            , codegenCurriedWrapperStmt ident workerId n env
+            ]
+        else
+          [ codegenTcoLoopBinding mode env ident tco ]
+    bindings' ->
+      let
+        maxArgs = maximum (NonEmptyArray.length <<< _.arguments <<< snd <$> bindings)
+        argIdents = flip asTcoArgIdent tcoIdent <$> NonEmptyArray.range 0 (maxArgs - 1)
+        branchIdent = asTcoBranchIdent tcoIdent
+        dispatcher =
+          Tuple (JsUserIdent tcoIdent) $
+            codegenMutualTcoFunction mode.directTco tcoIdent
+              (NonEmptyArray.cons branchIdent argIdents)
+              ( mapWithIndex
+                  ( \ix (Tuple _ tco) ->
+                      let
+                        { value: argNames, accum: env' } = freshNames RefStrict env tco.arguments
+                        cond = JsBinary JsEq (JsVar (Qualified Nothing branchIdent)) (JsInt ix)
+                        head =
+                          JsConst $ NonEmptyArray.zipWith
+                            (\arg var -> Tuple (JsUserIdent var) (JsVar (Qualified Nothing arg)))
+                            argIdents
+                            argNames
+                        body = codegenBlockStatements (mode { tco = true }) env' tco.body
+                      in
+                        JsIf cond (Array.cons head body) []
+                  )
+                  bindings'
+              )
+        wrappers =
+          mapWithIndex
+            ( \ix (Tuple ident { arguments: args }) ->
+                let
+                  { value: idents } = freshNames RefStrict env args
+                in
+                  Tuple (JsUserIdent ident) $
+                    jsCurriedFunction (JsUserIdent <$> NonEmptyArray.toArray idents)
+                      [ JsReturn $ Just $
+                          JsCall (JsVar (Qualified Nothing (JsUserIdent tcoIdent)))
+                            ( Array.cons (JsArrayVal (JsInt ix))
+                                ( JsArrayVal <<< JsVar <<< Qualified Nothing <<< JsUserIdent <$>
+                                    NonEmptyArray.toArray idents
+                                )
+                            )
+                      ]
             )
-      wrappers =
-        mapWithIndex
-          ( \ix (Tuple ident { arguments: args }) ->
-              let
-                { value: idents } = freshNames RefStrict env args
-              in
-                Tuple (JsUserIdent ident) $
-                  jsCurriedFunction (JsUserIdent <$> NonEmptyArray.toArray idents)
-                    [ JsReturn $ Just $
-                        JsCall (JsVar (Qualified Nothing (JsUserIdent tcoIdent)))
-                          ( Array.cons (JsArrayVal (JsInt ix))
-                              ( JsArrayVal <<< JsVar <<< Qualified Nothing <<< JsUserIdent <$>
-                                  NonEmptyArray.toArray idents
-                              )
-                          )
-                    ]
-          )
-          bindings'
-    in
-      [ JsConst (NonEmptyArray.cons' dispatcher wrappers) ]
+            bindings'
+        workerStmts =
+          if not emitWorkers then []
+          else
+            Array.catMaybes $ mapWithIndex
+              ( \ix (Tuple ident { arguments: args }) ->
+                  if NonEmptyArray.length args < 2 then Nothing
+                  else
+                    let
+                      { value: idents } = freshNames RefStrict env args
+                      params = JsUserIdent <$> NonEmptyArray.toArray idents
+                    in
+                      Just $ jsConst (asUncurriedIdent ident) $
+                        JsArrow params
+                          [ JsReturn $ Just $
+                              JsCall (JsVar (Qualified Nothing (JsUserIdent tcoIdent)))
+                                ( Array.cons (JsArrayVal (JsInt ix))
+                                    (JsArrayVal <<< JsVar <<< Qualified Nothing <$> params)
+                                )
+                          ]
+              )
+              bindings'
+      in
+        Array.cons (JsConst (NonEmptyArray.cons' dispatcher wrappers)) workerStmts
+
+codegenTcoWorkerStmt :: JsIdent -> BlockMode -> CodegenEnv -> Ident -> TcoBinding -> JsStmt
+codegenTcoWorkerStmt workerId mode env tcoIdent tco =
+  let
+    { value: argNames, accum: env' } = freshNames RefStrict env tco.arguments
+    argIdents = mapWithIndex (Tuple <<< flip asTcoArgIdent tcoIdent) argNames
+    head = JsConst
+      ((\(Tuple arg var) -> Tuple (JsUserIdent var) (JsVar (Qualified Nothing arg))) <$> argIdents)
+    argJsIdents = fst <$> argIdents
+  in
+    jsConst workerId $
+      JsArrow (asTcoCopyIdent <$> NonEmptyArray.toArray argJsIdents)
+        ( codegenTcoFunctionBody mode.directTco tcoIdent argJsIdents
+            (Array.cons head (codegenBlockStatements (mode { tco = true }) env' tco.body))
+        )
 
 codegenTcoLoopBinding :: BlockMode -> CodegenEnv -> Ident -> TcoBinding -> JsStmt
 codegenTcoLoopBinding mode env tcoIdent tco =
@@ -808,30 +1338,35 @@ codegenTcoLoopBinding mode env tcoIdent tco =
       ((\(Tuple arg var) -> Tuple (JsUserIdent var) (JsVar (Qualified Nothing arg))) <$> argIdents)
   in
     jsConst (JsUserIdent tcoIdent) $
-      codegenTcoFunction tcoIdent (fst <$> argIdents)
+      codegenTcoFunction mode.directTco tcoIdent (fst <$> argIdents)
         (Array.cons head (codegenBlockStatements (mode { tco = true }) env' tco.body))
 
-codegenMutualTcoFunction :: Ident -> NonEmptyArray JsIdent -> Array JsStmt -> JsExpr
-codegenMutualTcoFunction tcoIdent args body =
+codegenMutualTcoFunction :: Boolean -> Ident -> NonEmptyArray JsIdent -> Array JsStmt -> JsExpr
+codegenMutualTcoFunction directTco tcoIdent args body =
   JsArrow (asTcoCopyIdent <$> NonEmptyArray.toArray args)
-    (codegenTcoFunctionBody tcoIdent args body)
+    (codegenTcoFunctionBody directTco tcoIdent args body)
 
-codegenTcoFunction :: Ident -> NonEmptyArray JsIdent -> Array JsStmt -> JsExpr
-codegenTcoFunction tcoIdent args body =
+codegenTcoFunction :: Boolean -> Ident -> NonEmptyArray JsIdent -> Array JsStmt -> JsExpr
+codegenTcoFunction directTco tcoIdent args body =
   jsCurriedFunction (asTcoCopyIdent <$> NonEmptyArray.toArray args)
-    (codegenTcoFunctionBody tcoIdent args body)
+    (codegenTcoFunctionBody directTco tcoIdent args body)
 
-codegenTcoFunctionBody :: Ident -> NonEmptyArray JsIdent -> Array JsStmt -> Array JsStmt
-codegenTcoFunctionBody tcoIdent args body =
-  [ JsLet
-      ( NonEmptyArray.appendArray bindings
-          [ Tuple (asTcoLoopIdent tcoIdent) (Just (JsBool true))
-          , Tuple (asTcoReturnIdent tcoIdent) Nothing
-          ]
-      )
-  , JsWhile (JsVar (Qualified Nothing (asTcoLoopIdent tcoIdent))) body
-  , JsReturn (Just (JsVar (Qualified Nothing (asTcoReturnIdent tcoIdent))))
-  ]
+codegenTcoFunctionBody :: Boolean -> Ident -> NonEmptyArray JsIdent -> Array JsStmt -> Array JsStmt
+codegenTcoFunctionBody directTco tcoIdent args body =
+  if directTco then
+    [ JsLet bindings
+    , JsWhile (JsBool true) body
+    ]
+  else
+    [ JsLet
+        ( NonEmptyArray.appendArray bindings
+            [ Tuple (asTcoLoopIdent tcoIdent) (Just (JsBool true))
+            , Tuple (asTcoReturnIdent tcoIdent) Nothing
+            ]
+        )
+    , JsWhile (JsVar (Qualified Nothing (asTcoLoopIdent tcoIdent))) body
+    , JsReturn (Just (JsVar (Qualified Nothing (asTcoReturnIdent tcoIdent))))
+    ]
   where
   bindings = (\arg -> Tuple arg (Just (JsVar (Qualified Nothing (asTcoCopyIdent arg))))) <$> args
 
@@ -955,8 +1490,8 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
         OpIntBitZeroFillShiftRight -> JsBinary JsZshr e1 e2
         OpIntBitXor -> JsBinary JsBitXor e1 e2
         OpIntNum num -> case num of
-          OpDivide -> JsRuntimeCall RN.intDivHelper [ e1, e2 ]
-          OpMod -> JsRuntimeCall RN.intModHelper [ e1, e2 ]
+          OpDivide -> codegenIntDiv e1 b e2
+          OpMod -> codegenIntMod e1 b e2
           _ -> JsBinary JsBitOr (JsBinary (numOp num) e1 e2) (JsInt 0)
         OpIntOrd ord -> JsBinary (ordOp ord) e1 e2
         OpNumberNum num -> JsBinary (numOp num) e1 e2
@@ -1013,7 +1548,7 @@ codegenCtorForType opts name meta =
 inlineApp :: CodegenEnv -> Qualified Ident -> InlineSpine TcoExpr -> Maybe JsExpr
 inlineApp env (Qualified (Just (ModuleName mn)) (Ident fn)) spine = case mn, fn, spine of
   "Control.Monad.ST.Internal", "run", InlineApp [ eff ] ->
-    Just (JsCall (codegenExpr env eff) [])
+    Just (codegenBindEffect env eff)
   "Control.Monad.ST.Internal", "for", InlineApp [ lo, hi, TcoExpr _ (Abs args body) ] ->
     inlineForRange env lo hi args body
   "Effect", "forE", InlineApp [ lo, hi, TcoExpr _ (Abs args body) ] ->
@@ -1030,16 +1565,38 @@ inlineApp env (Qualified (Just (ModuleName mn)) (Ident fn)) spine = case mn, fn,
     Just $ JsArrow []
       [ JsWhile (JsCall (codegenExpr env cond) []) (codegenBlockStatements effectLoopMode env body)
       ]
+  "Effect", "untilE", InlineApp [ body ] ->
+    Just $ JsArrow []
+      [ JsWhile (JsBool true) (codegenBlockStatements (effectMode { return = UntilBreak }) env body)
+      ]
+  "$purjs", "tailRecMEffect", InlineApp [ fnExpr, initExpr ] ->
+    Just (inlineTailRecMEffect env fnExpr initExpr)
   "Effect.Unsafe", "unsafePerformEffect", InlineApp [ eff ] ->
-    Just (JsCall (codegenExpr env eff) [])
+    Just (codegenBindEffect env eff)
   "Data.Array.ST", "new", InlineApp [] ->
     Just (JsArrow [] [ JsReturn (Just (JsArray [])) ])
+  "Data.Array.ST", "lengthImpl", InlineEffectApp [ a ] ->
+    Just (JsProp (codegenExpr env a) "length")
+  "Data.Array.ST", "cloneImpl", InlineEffectApp [ a ] ->
+    Just (JsCall (JsProp (codegenExpr env a) "slice") [])
   "Data.Array.ST", "freezeImpl", InlineEffectApp [ a ] ->
     Just (JsCall (JsProp (codegenExpr env a) "slice") [])
   "Data.Array.ST", "thawImpl", InlineEffectApp [ a ] ->
     Just (JsCall (JsProp (codegenExpr env a) "slice") [])
+  "Data.Array.ST", "unsafeFreezeImpl", InlineEffectApp [ a ] ->
+    Just (codegenExpr env a)
   "Data.Array.ST", "unsafeThawImpl", InlineEffectApp [ TcoExpr _ (Lit (LitArray arr)) ] ->
     Just (JsArray (JsArrayVal <<< codegenExpr env <$> arr))
+  "Data.Array.ST", "unsafeThawImpl", InlineEffectApp [ a ] ->
+    Just (codegenExpr env a)
+  "Data.Array.ST", "peekImpl", InlineEffectApp [ just, nothing, ix, arr ] ->
+    Just (inlineArraySTPeek env just nothing ix arr)
+  "Data.Array.ST", "pokeImpl", InlineEffectApp [ ix, val, arr ] ->
+    Just (inlineArraySTPoke env ix val arr)
+  "Data.Array.ST", "popImpl", InlineEffectApp [ just, nothing, arr ] ->
+    Just (inlineArraySTPopShift env "pop" just nothing arr)
+  "Data.Array.ST", "shiftImpl", InlineEffectApp [ just, nothing, arr ] ->
+    Just (inlineArraySTPopShift env "shift" just nothing arr)
   "Data.Array.ST", "pushImpl", InlineEffectApp [ val, arr ] ->
     Just (JsCall (JsProp (codegenExpr env arr) "push") [ JsArrayVal (codegenExpr env val) ])
   "Data.Array.ST", "pushAll", InlineApp [ vals, arr ] ->
@@ -1062,7 +1619,7 @@ inlineApp env (Qualified (Just (ModuleName mn)) (Ident fn)) spine = case mn, fn,
           [ JsArrayVal (codegenExpr env obj), JsArrayVal (codegenExpr env k) ]
       )
   "Foreign.Object", "runST", InlineApp [ eff ] ->
-    Just (JsCall (codegenExpr env eff) [])
+    Just (codegenBindEffect env eff)
   "Foreign.Object.ST", "new", InlineApp [] ->
     Just (JsArrow [] [ JsReturn (Just (JsObject [])) ])
   "Foreign.Object.ST", "delete", InlineApp [ TcoExpr _ (Lit (LitString k)), obj ] ->
@@ -1269,3 +1826,488 @@ canUnboxRef :: TcoRef -> TcoAnalysis -> Boolean
 canUnboxRef ref (TcoAnalysis { usages }) = case Map.lookup ref usages of
   Just (TcoUsage { total, readWrite }) -> total == readWrite
   Nothing -> false
+
+-- | Fast exact Euclidean integer division when divisor is a known positive constant.
+-- | Power-of-two divisors lower directly to arithmetic shift (`x >> k`), which matches
+-- | Euclidean floor division across the entire signed 32-bit Int range including MIN_INT.
+codegenIntDiv :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
+codegenIntDiv e1 rhsTco e2 = case rhsTco of
+  TcoExpr _ (Lit (LitInt c))
+    | c == 0 -> JsInt 0
+    | c == 1 -> e1
+    | Just shift <- powerOfTwoShift c -> JsBinary JsShr e1 (JsInt shift)
+    | c > 0 ->
+        JsBinary JsBitOr
+          (JsCall (JsProp (JsGlobal "Math") "floor") [ JsArrayVal (JsBinary JsDiv e1 (JsInt c)) ])
+          (JsInt 0)
+  _ -> JsRuntimeCall RN.intDivHelper [ e1, e2 ]
+
+-- | Fast exact Euclidean integer modulo when divisor is a known positive constant.
+-- | Power-of-two divisors lower directly to bitmask (`x & (c - 1)`), exact for all 32-bit Ints.
+codegenIntMod :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
+codegenIntMod e1 rhsTco e2 = case rhsTco of
+  TcoExpr _ (Lit (LitInt c))
+    | c == 0 || c == 1 -> JsInt 0
+    | Just _ <- powerOfTwoShift c -> JsBinary JsBitAnd e1 (JsInt (c - 1))
+    | c > 0 ->
+        JsBinary JsBitOr
+          (JsBinary JsRem (JsBinary JsAdd (JsBinary JsRem e1 (JsInt c)) (JsInt c)) (JsInt c))
+          (JsInt 0)
+  _ -> JsRuntimeCall RN.intModHelper [ e1, e2 ]
+
+powerOfTwoShift :: Int -> Maybe Int
+powerOfTwoShift c =
+  if c > 1 && Bits.and c (c - 1) == 0 then Just (go 0 c)
+  else Nothing
+  where
+  go acc n
+    | n <= 1 = acc
+    | otherwise = go (acc + 1) (Bits.zshr n 1)
+
+isSimpleTco :: TcoExpr -> Boolean
+isSimpleTco (TcoExpr _ syn) = case syn of
+  Local _ _ -> true
+  Lit (LitInt _) -> true
+  _ -> false
+
+wrapJustCall :: CodegenEnv -> TcoExpr -> JsExpr -> JsExpr
+wrapJustCall env justTco valExpr = case justTco of
+  TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just"))) ->
+    codegenCtor env (ModuleName "Data.Maybe") SumType (ProperName "Maybe") (Ident "Just")
+      [ valExpr ]
+  _ ->
+    JsCall (codegenExpr env justTco) [ JsArrayVal valExpr ]
+
+codegenDiscardedPoke
+  :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> Tuple (Array JsStmt) CodegenEnv
+codegenDiscardedPoke env ixTco valTco arrTco =
+  let
+    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
+    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
+    cond = JsBinary JsAnd
+      (JsBinary JsGte ixSetup.expr (JsInt 0))
+      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
+    assignStmt = JsExprStmt
+      (JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco))
+  in
+    Tuple (ixSetup.stmts <> arrSetup.stmts <> [ JsIf cond [ assignStmt ] [] ]) env2
+
+inlineArraySTPeek :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
+inlineArraySTPeek env justTco nothingTco ixTco arrTco =
+  let
+    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
+    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
+    cond = JsBinary JsAnd
+      (JsBinary JsGte ixSetup.expr (JsInt 0))
+      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
+    res = JsTernary cond (wrapJustCall env2 justTco (JsIndex arrSetup.expr ixSetup.expr))
+      (codegenExpr env2 nothingTco)
+  in
+    if Array.null ixSetup.stmts && Array.null arrSetup.stmts then res
+    else JsCall (JsArrow [] (ixSetup.stmts <> arrSetup.stmts <> [ JsReturn (Just res) ])) []
+
+inlineArraySTPoke :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
+inlineArraySTPoke env ixTco valTco arrTco =
+  let
+    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
+    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
+    cond = JsBinary JsAnd
+      (JsBinary JsGte ixSetup.expr (JsInt 0))
+      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
+    body = JsIf cond
+      [ JsExprStmt (JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco))
+      , JsReturn (Just (JsBool true))
+      ]
+      [ JsReturn (Just (JsBool false)) ]
+  in
+    if Array.null ixSetup.stmts && Array.null arrSetup.stmts then
+      JsTernary cond
+        ( JsSeq
+            [ JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco), JsBool true ]
+        )
+        (JsBool false)
+    else
+      JsCall (JsArrow [] (ixSetup.stmts <> arrSetup.stmts <> [ body ])) []
+
+inlineArraySTPopShift :: CodegenEnv -> String -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
+inlineArraySTPopShift env method justTco nothingTco arrTco =
+  let
+    Tuple arrSetup env1 = bindIfComplex env "arr" arrTco
+    cond = JsBinary JsGt (JsProp arrSetup.expr "length") (JsInt 0)
+    res = JsTernary cond
+      (wrapJustCall env1 justTco (JsCall (JsProp arrSetup.expr method) []))
+      (codegenExpr env1 nothingTco)
+  in
+    if Array.null arrSetup.stmts then res
+    else JsCall (JsArrow [] (arrSetup.stmts <> [ JsReturn (Just res) ])) []
+
+bindIfComplex
+  :: CodegenEnv -> String -> TcoExpr -> Tuple { stmts :: Array JsStmt, expr :: JsExpr } CodegenEnv
+bindIfComplex env base tcoExpr
+  | isSimpleTco tcoExpr =
+      Tuple { stmts: [], expr: codegenExpr env tcoExpr } env
+  | otherwise =
+      let
+        Tuple tmpIdent env' = genFresh base env
+      in
+        Tuple
+          { stmts: [ jsConst tmpIdent (codegenExpr env tcoExpr) ]
+          , expr: JsVar (Qualified Nothing tmpIdent)
+          }
+          env'
+
+asUncurriedIdent :: Ident -> JsIdent
+asUncurriedIdent ident = JsSuffixedIdent ident "u"
+
+asEffectIdent :: Ident -> JsIdent
+asEffectIdent ident = JsSuffixedIdent ident "e"
+
+workerIdentFor :: Ident -> FnConv -> JsIdent
+workerIdentFor ident = case _ of
+  FnPureUncurried _ -> asUncurriedIdent ident
+  FnEffectDirect _ -> asEffectIdent ident
+
+registerTopWorker :: Ident -> FnConv -> CodegenEnv -> CodegenEnv
+registerTopWorker ident conv (CodegenEnv env) =
+  CodegenEnv env
+    { localConvs = Map.insert (CodegenTopLevel ident)
+        { worker: workerIdentFor ident conv, conv }
+        env.localConvs
+    }
+
+registerLocalWorker :: CodegenRef -> JsIdent -> FnConv -> CodegenEnv -> CodegenEnv
+registerLocalWorker ref worker conv (CodegenEnv env) =
+  CodegenEnv env { localConvs = Map.insert ref { worker, conv } env.localConvs }
+
+applyCurriedArg :: CodegenEnv -> JsExpr -> TcoExpr -> JsExpr
+applyCurriedArg env hd = case _ of
+  TcoExpr _ PrimUndefined -> JsCall hd []
+  arg -> JsCall hd [ JsArrayVal (codegenExpr env arg) ]
+
+lookupPureWorker :: CodegenEnv -> TcoExpr -> Maybe { expr :: JsExpr, arity :: Int }
+lookupPureWorker (CodegenEnv env) = case _ of
+  TcoExpr _ (Local ident lvl) ->
+    case Map.lookup (CodegenLocal ident lvl) env.localConvs of
+      Just { worker, conv: FnPureUncurried arity } ->
+        Just { expr: JsVar (Qualified Nothing worker), arity }
+      _ -> Nothing
+  TcoExpr _ (Var qual@(Qualified (Just mn) ident))
+    | mn == env.currentModule ->
+        if Set.member ident env.foreignIdents then Nothing
+        else case Map.lookup (CodegenTopLevel ident) env.localConvs of
+          Just { worker, conv: FnPureUncurried arity } ->
+            Just { expr: JsVar (Qualified Nothing worker), arity }
+          _ -> Nothing
+    | otherwise ->
+        case Map.lookup qual env.globalConvs of
+          Just (FnPureUncurried arity) ->
+            Just { expr: JsVar (Qualified (Just mn) (asUncurriedIdent ident)), arity }
+          _ -> Nothing
+  _ -> Nothing
+
+lookupEffectWorker :: CodegenEnv -> TcoExpr -> Maybe { expr :: JsExpr, arity :: Int }
+lookupEffectWorker (CodegenEnv env) = case _ of
+  TcoExpr _ (Local ident lvl) ->
+    case Map.lookup (CodegenLocal ident lvl) env.localConvs of
+      Just { worker, conv: FnEffectDirect arity } ->
+        Just { expr: JsVar (Qualified Nothing worker), arity }
+      _ -> Nothing
+  TcoExpr _ (Var qual@(Qualified (Just mn) ident))
+    | mn == env.currentModule ->
+        if Set.member ident env.foreignIdents then Nothing
+        else case Map.lookup (CodegenTopLevel ident) env.localConvs of
+          Just { worker, conv: FnEffectDirect arity } ->
+            Just { expr: JsVar (Qualified Nothing worker), arity }
+          _ -> Nothing
+    | otherwise ->
+        case Map.lookup qual env.globalConvs of
+          Just (FnEffectDirect arity) ->
+            Just { expr: JsVar (Qualified (Just mn) (asEffectIdent ident)), arity }
+          _ -> Nothing
+  _ -> Nothing
+
+classifyFn :: CodegenEnv -> TcoExpr -> Maybe FnConv
+classifyFn env = case _ of
+  TcoExpr _ (Abs args body) ->
+    let
+      n = NonEmptyArray.length args
+    in
+      if isEffectBody env body then Just (FnEffectDirect n)
+      else if n >= 2 then Just (FnPureUncurried n)
+      else Nothing
+  _ -> Nothing
+
+isEffectBody :: CodegenEnv -> TcoExpr -> Boolean
+isEffectBody env = go
+  where
+  go (TcoExpr _ syn) = case syn of
+    EffectBind _ _ _ _ -> true
+    EffectPure _ -> true
+    EffectDefer _ -> true
+    PrimEffect _ -> true
+    UncurriedEffectApp _ _ -> true
+    Let _ _ _ body -> go body
+    LetRec _ _ body -> go body
+    Branch bs def -> any (\(Pair _ rhs) -> go rhs) bs || go def
+    App fn args ->
+      case lookupEffectWorker env fn of
+        Just { arity } -> NonEmptyArray.length args == arity
+        Nothing -> false
+    _ -> false
+
+-- | True when evaluating the body up to its Effect/ST action performs no
+-- | staged pure `Let` computations, so the curried wrapper can simply emit
+-- | `() => worker(args...)` without altering partial-application staging.
+isDirectlyEffectful :: TcoExpr -> Boolean
+isDirectlyEffectful (TcoExpr _ syn) = case syn of
+  EffectBind _ _ _ _ -> true
+  EffectPure _ -> true
+  EffectDefer _ -> true
+  PrimEffect _ -> true
+  UncurriedEffectApp _ _ -> true
+  Branch bs def -> all (\(Pair _ rhs) -> isDirectlyEffectful rhs) bs && isDirectlyEffectful def
+  Fail _ -> true
+  _ -> false
+
+hasEffectSelfTailCall :: TcoRef -> Int -> TcoExpr -> Boolean
+hasEffectSelfTailCall target arity = go
+  where
+  go (TcoExpr _ syn) = case syn of
+    Branch bs def -> any (\(Pair _ rhs) -> go rhs) bs || go def
+    Let _ _ _ next -> go next
+    LetRec _ _ next -> go next
+    EffectBind _ _ _ next -> go next
+    EffectDefer inner -> go inner
+    App (TcoExpr _ (Local id lvl)) bs ->
+      TcoLocal id lvl == target && NonEmptyArray.length bs == arity
+    App (TcoExpr _ (Var qual)) bs ->
+      TcoTopLevel qual == target && NonEmptyArray.length bs == arity
+    _ -> false
+
+onlySaturatedCalls :: TcoRef -> Int -> TcoAnalysis -> Boolean
+onlySaturatedCalls ref arity (TcoAnalysis { usages }) = case Map.lookup ref usages of
+  Nothing -> true
+  Just (TcoUsage { total, call, arities }) ->
+    total == call && all (\a -> a >= arity) arities
+
+codegenTopClassifiedBinding
+  :: Boolean -> CodegenEnv -> Ident -> TcoExpr -> Maybe FnConv -> Array JsStmt
+codegenTopClassifiedBinding isSingleRec env@(CodegenEnv { currentModule, options }) ident expr conv =
+  case conv, expr of
+    Just (FnPureUncurried n), TcoExpr _ (Abs args body) ->
+      let
+        workerId = asUncurriedIdent ident
+      in
+        [ codegenPureWorkerStmt workerId env args body
+        , codegenCurriedWrapperStmt ident workerId n env
+        ]
+    Just (FnEffectDirect n), TcoExpr _ (Abs args body) ->
+      let
+        workerId = asEffectIdent ident
+        targetRef = TcoTopLevel (Qualified (Just currentModule) ident)
+        mbEffTco =
+          if isSingleRec && hasEffectSelfTailCall targetRef n body then
+            Just { ref: targetRef, ident, arity: n }
+          else Nothing
+      in
+        [ codegenEffectWorkerStmt mbEffTco workerId env args body
+        , codegenEffectWrapperStmt ident workerId n env expr body
+        ]
+    _, _ ->
+      [ jsConst (JsUserIdent ident) (maybePure options (codegenExpr env expr)) ]
+
+codegenLocalRecClassifiedBinding
+  :: Boolean -> Level -> CodegenEnv -> Ident -> Ident -> TcoExpr -> Maybe FnConv -> Array JsStmt
+codegenLocalRecClassifiedBinding
+  isSingleRec
+  lvl
+  env@(CodegenEnv { options })
+  origId
+  freshId
+  expr
+  conv =
+  case conv, expr of
+    Just (FnPureUncurried n), TcoExpr _ (Abs args body) ->
+      let
+        workerId = asUncurriedIdent freshId
+      in
+        [ codegenPureWorkerStmt workerId env args body
+        , codegenCurriedWrapperStmt freshId workerId n env
+        ]
+    Just (FnEffectDirect n), TcoExpr _ (Abs args body) ->
+      let
+        workerId = asEffectIdent freshId
+        targetRef = TcoLocal (Just origId) lvl
+        mbEffTco =
+          if isSingleRec && hasEffectSelfTailCall targetRef n body then
+            Just { ref: targetRef, ident: freshId, arity: n }
+          else Nothing
+      in
+        [ codegenEffectWorkerStmt mbEffTco workerId env args body
+        , codegenEffectWrapperStmt freshId workerId n env expr body
+        ]
+    _, _ ->
+      [ jsConst (JsUserIdent freshId) (maybePure options (codegenExpr env expr)) ]
+
+codegenPureWorkerStmt
+  :: JsIdent
+  -> CodegenEnv
+  -> NonEmptyArray (Tuple (Maybe Ident) Level)
+  -> TcoExpr
+  -> JsStmt
+codegenPureWorkerStmt workerId env args body =
+  let
+    result = freshNames RefStrict env args
+  in
+    jsConst workerId $
+      JsArrow (JsUserIdent <$> NonEmptyArray.toArray result.value)
+        (codegenBlockStatements pureMode result.accum body)
+
+codegenCurriedWrapperStmt :: Ident -> JsIdent -> Int -> CodegenEnv -> JsStmt
+codegenCurriedWrapperStmt ident workerId arity _ =
+  let
+    params = map (\ix -> JsGenIdent ("$a" <> show ix)) (Array.range 0 (arity - 1))
+    call = JsCall (JsVar (Qualified Nothing workerId))
+      (map (JsArrayVal <<< JsVar <<< Qualified Nothing) params)
+  in
+    jsConst (JsUserIdent ident) (jsCurriedFunction params [ JsReturn (Just call) ])
+
+codegenEffectWorkerStmt
+  :: Maybe EffectTcoTarget
+  -> JsIdent
+  -> CodegenEnv
+  -> NonEmptyArray (Tuple (Maybe Ident) Level)
+  -> TcoExpr
+  -> JsStmt
+codegenEffectWorkerStmt mbEffTco workerId env args body = case mbEffTco of
+  Nothing ->
+    let
+      result = freshNames RefStrict env args
+    in
+      jsConst workerId $
+        JsArrow (JsUserIdent <$> NonEmptyArray.toArray result.value)
+          (codegenBlockStatements effectMode result.accum body)
+  Just etco ->
+    let
+      { value: argNames, accum: env' } = freshNames RefStrict env args
+      argIdents = mapWithIndex (Tuple <<< flip asTcoArgIdent etco.ident) argNames
+      head = JsConst
+        ( (\(Tuple arg var) -> Tuple (JsUserIdent var) (JsVar (Qualified Nothing arg))) <$>
+            argIdents
+        )
+      argJsIdents = fst <$> argIdents
+      bindings = (\arg -> Tuple arg (Just (JsVar (Qualified Nothing (asTcoCopyIdent arg))))) <$>
+        argJsIdents
+      loopMode = effectMode { effectTco = Just etco }
+      loopBody = Array.cons head (codegenBlockStatements loopMode env' body)
+    in
+      jsConst workerId $
+        JsArrow (asTcoCopyIdent <$> NonEmptyArray.toArray argJsIdents)
+          [ JsLet bindings
+          , JsWhile (JsBool true) loopBody
+          ]
+
+codegenEffectWrapperStmt
+  :: Ident -> JsIdent -> Int -> CodegenEnv -> TcoExpr -> TcoExpr -> JsStmt
+codegenEffectWrapperStmt ident workerId arity env fullExpr body =
+  if isDirectlyEffectful body then
+    let
+      params = map (\ix -> JsGenIdent ("$a" <> show ix)) (Array.range 0 (arity - 1))
+      call = JsCall (JsVar (Qualified Nothing workerId))
+        (map (JsArrayVal <<< JsVar <<< Qualified Nothing) params)
+      thunk = JsArrow [] [ JsReturn (Just call) ]
+    in
+      jsConst (JsUserIdent ident) (jsCurriedFunction params [ JsReturn (Just thunk) ])
+  else
+    jsConst (JsUserIdent ident) (codegenExpr env fullExpr)
+
+codegenEffectTcoJump :: CodegenEnv -> Ident -> Array TcoExpr -> Array JsStmt
+codegenEffectTcoJump env tcoIdent args =
+  Array.snoc
+    (mapWithIndex (\ix e -> jsAssignStmt (asTcoArgIdent ix tcoIdent) (codegenExpr env e)) args)
+    JsContinue
+
+inlineTailRecMEffect :: CodegenEnv -> TcoExpr -> TcoExpr -> JsExpr
+inlineTailRecMEffect env fnExpr initExpr =
+  let
+    Tuple stateId env1 = genFresh "trm" env
+    initLet = JsLet (NonEmptyArray.singleton (Tuple stateId (Just (codegenExpr env initExpr))))
+    stateVar = JsVar (Qualified Nothing stateId)
+  in
+    case fnExpr of
+      TcoExpr _ (Abs args body) | [ Tuple ident lvl ] <- NonEmptyArray.toArray args ->
+        let
+          Tuple paramId env2 = freshName RefStrict ident lvl env1
+          paramBind = jsConst (JsUserIdent paramId) stateVar
+          loopBody = Array.cons paramBind
+            (codegenBlockStatements (effectMode { return = TailRecMStep stateId }) env2 body)
+        in
+          JsArrow [] [ initLet, JsWhile (JsBool true) loopBody ]
+      _ ->
+        let
+          Tuple fnId env2 = genFresh "trmFn" env1
+          fnBind = jsConst fnId (codegenExpr env fnExpr)
+          stepExpr = JsCall (JsCall (JsVar (Qualified Nothing fnId)) [ JsArrayVal stateVar ]) []
+          loopBody = codegenTailRecMStepFallback env2 stateId stepExpr
+        in
+          JsArrow [] [ fnBind, initLet, JsWhile (JsBool true) loopBody ]
+
+codegenTailRecMStepPure :: CodegenEnv -> JsIdent -> TcoExpr -> Array JsStmt
+codegenTailRecMStepPure env stateId tcoExpr = case tcoExpr of
+  TcoExpr _
+    ( CtorSaturated (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Loop")) _ _ _
+        [ Tuple _ next ]
+    ) ->
+    [ jsAssignStmt stateId (codegenExpr env next), JsContinue ]
+  TcoExpr _
+    ( CtorSaturated (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Done")) _ _ _
+        [ Tuple _ res ]
+    ) ->
+    [ JsReturn (Just (codegenExpr env res)) ]
+  _ ->
+    codegenTailRecMStepFallback env stateId (codegenExpr env tcoExpr)
+
+codegenTailRecMStepFallback :: CodegenEnv -> JsIdent -> JsExpr -> Array JsStmt
+codegenTailRecMStepFallback env@(CodegenEnv { ctorMeta }) stateId stepExpr =
+  let
+    Tuple stepId _ = genFresh "step" env
+    stepVar = JsVar (Qualified Nothing stepId)
+    loopTag = maybe 0 _.tag
+      (Map.lookup (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Loop")) ctorMeta)
+  in
+    [ jsConst stepId stepExpr
+    , JsIf (JsBinary JsEq (JsProp stepVar "tag") (JsInt loopTag))
+        [ jsAssignStmt stateId (JsProp stepVar "_1"), JsContinue ]
+        []
+    , JsReturn (Just (JsProp stepVar "_1"))
+    ]
+
+mkLoopCtx :: CodegenEnv -> ArrayLoops.LoopCtx CodegenEnv
+mkLoopCtx env@(CodegenEnv { currentModule, verifiedContracts }) =
+  { env
+  , hasContract: \mn -> Set.member (ModuleName mn) verifiedContracts
+  , genFresh
+  , freshName: freshName RefStrict
+  , codegenExpr
+  , codegenBlockPure: codegenBlockStatements pureMode
+  , codegenBindEffect
+  , lookupPureWorker
+  , lookupEffectWorker
+  , ctorJust: \e val -> codegenCtor e (ModuleName "Data.Maybe") SumType (ProperName "Maybe")
+      (Ident "Just")
+      [ val ]
+  , ctorNothing:
+      JsVar
+        ( Qualified
+            ( if currentModule == ModuleName "Data.Maybe" then Nothing
+              else Just (ModuleName "Data.Maybe")
+            )
+            (JsUserIdent (Ident "Nothing"))
+        )
+  , ctorRight: \e val -> codegenCtor e (ModuleName "Data.Either") SumType (ProperName "Either")
+      (Ident "Right")
+      [ val ]
+  , ctorTuple: \e a b -> codegenCtor e (ModuleName "Data.Tuple") ProductType (ProperName "Tuple")
+      (Ident "Tuple")
+      [ a, b ]
+  }

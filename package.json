@@ -48,7 +48,7 @@
     "clean": "node tools/build/clean.mjs",
     "format": "purs-tidy format-in-place 'src/**/*.purs' && prettier --no-error-on-unmatched-pattern --write 'src/**/*.js' 'tests/**/*.mjs' 'examples/**/*.mjs' 'tools/**/*.mjs' '*.json' 'spago.yaml'",
     "format:check": "purs-tidy check 'src/**/*.purs' && prettier --no-error-on-unmatched-pattern --check 'src/**/*.js' 'tests/**/*.mjs' 'examples/**/*.mjs' 'tools/**/*.mjs' '*.json' 'spago.yaml'",
-    "test:codegen": "node --test --test-concurrency=1 tests/codegen/**/*.mjs",
+    "test:codegen": "node --test --test-concurrency=1 'tests/codegen/**/*.mjs'",
     "prepare": "npm run build"
   },
   "devDependencies": {
