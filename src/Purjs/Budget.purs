@@ -25,8 +25,13 @@ module Purjs.Budget
   , stateFuel
   , successorNodes
   , typeMemoCapacity
+  , watchPollIntervalMs
   , workerLimit
   ) where
+
+-- | Polling interval in milliseconds for foreground `--watch` mode.
+watchPollIntervalMs :: Int
+watchPollIntervalMs = 150
 
 -- | Initial capacity for per-module Mu -> PBO type pointer memoization.
 typeMemoCapacity :: Int

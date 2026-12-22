@@ -38,15 +38,22 @@ selectTargetMains mbMain modules = case mbMain of
           modules
       )
 
-selectModules :: Array String -> List (Module Ann) -> List (Module Ann)
-selectModules targetMains modules
+selectModules :: Map String (Array String) -> Array String -> List (Module Ann) -> List (Module Ann)
+selectModules extraDeps targetMains modules
   | Array.null targetMains = modules
   | otherwise =
       let
         depMap :: Map String (Array String)
         depMap = foldl
           ( \acc (Module m) ->
-              Map.insert (unwrap m.name) (map (unwrap <<< importName) m.imports) acc
+              let
+                mn = unwrap m.name
+                psDeps = map (unwrap <<< importName) m.imports
+                ffiDeps = case Map.lookup mn extraDeps of
+                  Nothing -> []
+                  Just xs -> xs
+              in
+                Map.insert mn (psDeps <> ffiDeps) acc
           )
           Map.empty
           modules

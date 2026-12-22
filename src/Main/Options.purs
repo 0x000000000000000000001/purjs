@@ -32,10 +32,15 @@ derive instance Eq EmissionMode
 type Options =
   { mainModule :: Maybe String
   , outputDir :: String
+  , explicitOutputDir :: Boolean
   , ffiDirs :: Array String
   , devMode :: Boolean
   , releaseFlag :: Boolean
   , emission :: EmissionMode
+  , sourceMaps :: Boolean
+  , watch :: Boolean
+  , jobs :: Maybe Int
+  , profileBuild :: Boolean
   , spagoMode :: Boolean
   , spagoTest :: Boolean
   , spagoPackage :: Maybe String
@@ -56,10 +61,15 @@ defaultOptions :: Options
 defaultOptions =
   { mainModule: Nothing
   , outputDir: "output"
+  , explicitOutputDir: false
   , ffiDirs: []
   , devMode: false
   , releaseFlag: false
   , emission: EmitModular
+  , sourceMaps: false
+  , watch: false
+  , jobs: Nothing
+  , profileBuild: false
   , spagoMode: false
   , spagoTest: false
   , spagoPackage: Nothing
@@ -96,6 +106,9 @@ parseOptions args = do
     Left "--verbose and --quiet are mutually exclusive"
   when (parsed.rewriteLimit <= 0) $
     Left "--rewrite-limit must be a positive integer"
+  case parsed.jobs of
+    Just j | j <= 0 || j > 64 -> Left "--jobs must be an integer between 1 and 64"
+    _ -> pure unit
   pure parsed
   where
   len = Array.length args
@@ -109,7 +122,7 @@ parseOptions args = do
           "--main" -> needVal flag (i + 1) \v ->
             go (i + 2) (acc { mainModule = Just v })
           "--output" -> needVal flag (i + 1) \v ->
-            go (i + 2) (acc { outputDir = v })
+            go (i + 2) (acc { outputDir = v, explicitOutputDir = true })
           "--ffi" -> needVal flag (i + 1) \v ->
             go (i + 2) (acc { ffiDirs = Array.snoc acc.ffiDirs v })
           "--dev" ->
@@ -120,6 +133,16 @@ parseOptions args = do
             go (i + 1) (acc { emission = EmitModularAndBundle })
           "--bundle-only" ->
             go (i + 1) (acc { emission = EmitBundleOnly })
+          "--source-maps" ->
+            go (i + 1) (acc { sourceMaps = true })
+          "--watch" ->
+            go (i + 1) (acc { watch = true })
+          "--jobs" -> needVal flag (i + 1) \v ->
+            case Int.fromString v of
+              Just n -> go (i + 2) (acc { jobs = Just n })
+              Nothing -> Left ("Invalid integer for --jobs: " <> v)
+          "--profile-build" ->
+            go (i + 1) (acc { profileBuild = true })
           "--spago" ->
             go (i + 1) (acc { spagoMode = true })
           "--spago-test" ->
@@ -183,8 +206,12 @@ usageText = String.joinWith "\n"
   , "  --output <dir>          Output directory (default: output)"
   , "  --bundle                Emit both modular ESM files and single-file main.bundle.mjs"
   , "  --bundle-only           Emit only single-file output/<Main>/main.bundle.mjs"
+  , "  --source-maps           Emit Source Map v3 files (index.js.map) for modular outputs"
   , "  --dev                   Fast development profile (skips heavy cross-module passes)"
   , "  --release               Optimized release profile (default)"
+  , "  --watch                 Watch .purs and .js files and rebuild on changes (foreground)"
+  , "  --jobs <int>            Number of parallel compiler worker threads (default: P-cores)"
+  , "  --profile-build         Emit JSON per-phase build profile timings on stderr"
   , "  --ffi <dir>             Additional directory searched for <Module>.js FFI files"
   , "  --spago                 Discover sources from spago.yaml / spago.lock via embedded mu"
   , "  --spago-test            Include test/**/*.purs and test dependencies"

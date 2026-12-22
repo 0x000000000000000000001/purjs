@@ -6,6 +6,7 @@
 -- | inlining where PBO eliminates intermediate Generic/Record/Ref allocations.
 module Purjs.CodeGen.Directives
   ( loadPurjsDirectives
+  , purjsDirectivesHash
   ) where
 
 import Prelude
@@ -14,10 +15,14 @@ import Data.Foldable (foldl)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Effect.Aff (Aff)
+import Purjs.Build.CacheBin (sha256Utf8)
 import PureScript.Backend.Optimizer.App (loadDirectives)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 import PureScript.Backend.Optimizer.Directives (parseDirectiveFile)
 import PureScript.Backend.Optimizer.Semantics (EvalRef(..), InlineDirectiveMap)
+
+purjsDirectivesHash :: String
+purjsDirectivesHash = sha256Utf8 ("purjs-directives-v1\n" <> purjsOverrideDirectives)
 
 loadPurjsDirectives :: Aff InlineDirectiveMap
 loadPurjsDirectives = do

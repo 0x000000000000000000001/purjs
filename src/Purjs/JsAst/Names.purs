@@ -25,7 +25,7 @@ import Data.String.CodeUnits as SCU
 
 escapeModuleIdent :: String -> String
 escapeModuleIdent mn =
-  String.joinWith "_" (map escapeIdent (String.split (String.Pattern ".") mn))
+  "$m$" <> String.joinWith "_" (map escapeIdent (String.split (String.Pattern ".") mn))
 
 escapeIdent :: String -> String
 escapeIdent str
@@ -103,7 +103,7 @@ escapeString str =
         _
           | code == 8 -> "\\b"
           | code == 12 -> "\\f"
-          | code < 32 || code == 0x2028 || code == 0x2029 ->
+          | code < 32 || code == 0x2028 || code == 0x2029 || (code >= 0xD800 && code <= 0xDFFF) ->
               "\\u" <> padHex4 (toStringAs hexadecimal code)
           | otherwise -> SCU.singleton c
 

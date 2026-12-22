@@ -122,7 +122,11 @@ convQualified wrap (Mu.Qualified mbMod name) =
 convAnn :: (Mu.CoreFnType -> Pbo.ExprType) -> Pbo.ModuleName -> Mu.Ann -> Pbo.Ann
 convAnn convType curMod ann =
   Pbo.Ann
-    { span: Pbo.emptySpan
+    { span:
+        { path: ann.sourceSpan.name
+        , start: ann.sourceSpan.start
+        , end: ann.sourceSpan.end
+        }
     , meta: map convMeta ann.meta
     , type: map convType ann.typ
     , sourceUsage: ann.usage >>= convUsage curMod

@@ -49,6 +49,10 @@
     "format": "purs-tidy format-in-place 'src/**/*.purs' && prettier --no-error-on-unmatched-pattern --write 'src/**/*.js' 'tests/**/*.mjs' 'examples/**/*.mjs' 'tools/**/*.mjs' '*.json' 'spago.yaml'",
     "format:check": "purs-tidy check 'src/**/*.purs' && prettier --no-error-on-unmatched-pattern --check 'src/**/*.js' 'tests/**/*.mjs' 'examples/**/*.mjs' 'tools/**/*.mjs' '*.json' 'spago.yaml'",
     "test:codegen": "node --test --test-concurrency=1 'tests/codegen/**/*.mjs'",
+    "test:golden": "node tests/golden/run.mjs",
+    "golden:update": "node tests/golden/run.mjs --update",
+    "test:libraries": "node tools/test/run-library-tests.mjs",
+    "test:passing": "node tools/test/run-passing.mjs --mode both --runtime both",
     "prepare": "npm run build"
   },
   "devDependencies": {

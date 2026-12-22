@@ -99,6 +99,7 @@ import PureScript.Backend.Optimizer.Syntax
 type CodegenOptions =
   { intTags :: Boolean
   , pureAnnotations :: Boolean
+  , devMode :: Boolean
   , privateNames :: Set Ident
   }
 
@@ -106,6 +107,7 @@ defaultCodegenOptions :: CodegenOptions
 defaultCodegenOptions =
   { intTags: true
   , pureAnnotations: true
+  , devMode: false
   , privateNames: Set.empty
   }
 
@@ -220,9 +222,28 @@ type BlockMode =
 -- | 2. Erase `Typed` and `TypeApp` wrappers so `inlineApp` and TCO analysis
 -- |    always see the true call spine and lambda arities.
 -- | 3. Flatten nested `Abs` and `App` spines exposed by type erasure.
-normalizeExpr :: NeutralExpr -> NeutralExpr
-normalizeExpr root = snd (go (maxExprLevel root + 1) root)
+normalizeExpr :: Boolean -> NeutralExpr -> NeutralExpr
+normalizeExpr devMode root =
+  if devMode then goDev root
+  else snd (go (maxExprLevel root + 1) root)
   where
+  goDev :: NeutralExpr -> NeutralExpr
+  goDev (NeutralExpr expr) = case expr of
+    Typed _ inner -> goDev inner
+    TypeApp inner _ -> goDev inner
+    Abs args1 body -> case goDev body of
+      NeutralExpr (Abs args2 inner) -> NeutralExpr (Abs (args1 <> args2) inner)
+      body' -> NeutralExpr (Abs args1 body')
+    App fn args1 ->
+      let
+        fn' = goDev fn
+        args1' = map goDev args1
+      in
+        case fn' of
+          NeutralExpr (App fn0 args0) -> NeutralExpr (App fn0 (args0 <> args1'))
+          _ -> NeutralExpr (App fn' args1')
+    _ -> NeutralExpr (map goDev expr)
+
   go :: Int -> NeutralExpr -> Tuple Int NeutralExpr
   go nextLvl (NeutralExpr expr) = case expr of
     Typed ty inner ->
@@ -411,7 +432,7 @@ codegenModule
 codegenModule options prevCtors prevArities verifiedContracts modOriginal =
   let
     mod = modOriginal
-      { bindings = map (\g -> g { bindings = map (map normalizeExpr) g.bindings })
+      { bindings = map (\g -> g { bindings = map (map (normalizeExpr options.devMode)) g.bindings })
           modOriginal.bindings
       }
     ctorMeta = Map.union (extractModuleCtors mod) prevCtors
@@ -450,19 +471,23 @@ codegenModule options prevCtors prevArities verifiedContracts modOriginal =
         )
         { env: env0, decls: [], workers: [], arities: Map.empty }
         mod.bindings
-    decls = JsPass.optimizeDecls built.decls
+    decls = if options.devMode then built.decls else JsPass.optimizeDecls built.decls
     usage = collectStmtsUsage (ctors <> decls)
     localExportSet =
       Set.fromFoldable (map fst (mod.bindings >>= _.bindings))
     reExportsArr =
-      Array.mapMaybe
-        ( \(ReExport reMod reIdent) ->
-            if Set.member reIdent localExportSet || Set.member reIdent foreignIdents then
-              Nothing
-            else
-              Just { mod: reMod, ident: reIdent }
-        )
-        (Array.fromFoldable mod.reExports)
+      ( foldl
+          ( \acc (ReExport reMod reIdent) ->
+              if Set.member reIdent acc.seen then
+                acc
+              else
+                { seen: Set.insert reIdent acc.seen
+                , items: Array.snoc acc.items { mod: reMod, ident: reIdent }
+                }
+          )
+          { seen: Set.union localExportSet foreignIdents, items: [] }
+          (Array.fromFoldable mod.reExports)
+      ).items
     reExportDeps = Set.fromFoldable (map _.mod reExportsArr)
     imports =
       Array.sort
@@ -787,7 +812,8 @@ codegenExpr env@(CodegenEnv { currentModule, foreignIdents }) tcoExpr@(TcoExpr _
           TcoExpr _ (Var qual)
             | Just expr' <- inlineApp env qual (InlineApp bsArr) ->
                 expr'
-            | Just expr' <- ArrayLoops.tryInlineContractApp (mkLoopCtx env) qual bsArr ->
+            | not (case env of CodegenEnv e -> e.options.devMode)
+            , Just expr' <- ArrayLoops.tryInlineContractApp (mkLoopCtx env) qual bsArr ->
                 expr'
           _ ->
             case lookupPureWorker env a of

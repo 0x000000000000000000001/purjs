@@ -1,0 +1,6 @@
+tests/golden/expected/
+tests/passing/
+output/
+bin/
+node_modules/
+.spago/

@@ -211,11 +211,12 @@
 ### 5.2 Workflows GitHub Actions (`.github/workflows/`)
 - [ ] `.github/workflows/check.yml` (bloquant sur `main` et PR) :
   - Job `check` (matrice Node `22`, `24` + contrôle Bun) : `check:commit`, `check:toolchain`, `format:check`, `check:conventions`, `check:source-map`, `check:docs`, `check:shell`, `build`, `test:golden`, `test:codegen`, `test:smoke`, e2e exemples, `test:coverage` (non bloquant).
-  - Job `native-build` (`ubuntu-24.04`) : build `bin/purjs-native` depuis `purust` épinglé, vérification parité JS == Native, smoke + e2e exemples, upload artifact `purjs-native-linux-amd64`.
-  - Job `passing-fixtures` (4 shards parallèles) : 319+ fixtures en Release (modulaire + bundle) et `--dev` modulaire (Node + passe Bun).
+  - Job `native-build` (`ubuntu-24.04`) : build `bin/purjs-native` depuis `purust` épinglé, vérification parité JS == Native, smoke + e2e exemples, émission et upload de `purjs-native-linux-amd64` + son `SHA256SUMS` (vérifié dans les jobs aval), plus vérification `git status --porcelain --untracked-files=all` propre après tests.
+  - Job `passing-fixtures` (4 shards parallèles) : vérification checksum du binaire candidat, 319+ fixtures en Release (modulaire + bundle) et `--dev` modulaire (Node + passe Bun), plus vérification arbre git propre.
   - Job `library-tests` : suites de tests des paquets Registry officiels en modulaire + bundle.
-  - Job `benchmark-guard` : garde-fou 2 couches sur `polypurs` épinglé (148/148 oracles + sentinelles + plafonds calibrés).
+  - Job `benchmark-guard` : garde-fou 2 couches sur `polypurs` épinglé (148/148 oracles + sentinelles + plafonds calibrés, avec A/B same-runner contre le dernier artifact `main` en best-effort si rapide).
   - Job `nix` : `nix flake check`, `nix build .#default`, `nix develop`.
+  - *(Post-`v1.0.0` / `v1.1` : durcissement supply-chain façon `gopurs` : SBOM + inventaire de dépendances signé, comparaison multi-builders des tarballs npm, tests `linux-arm64` sur PR et tests unitaires dédiés aux scripts CI).*
 - [ ] `.github/workflows/release.yml` (tags `vX.Y.Z` / `-rc.N` + `workflow_dispatch`) :
   - Matrice Tier-1 : `linux-amd64` (`ubuntu-24.04`), `linux-arm64` (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-15`).
   - Build binaire natif + `SHA256SUMS` + smoke + e2e + parité JS == Native (`linux-amd64`, `darwin-arm64`).

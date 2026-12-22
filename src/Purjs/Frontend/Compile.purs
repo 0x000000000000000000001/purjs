@@ -29,6 +29,7 @@ import Effect.Console as Console
 import Effect.Exception (error)
 import Effect.Ref as Ref
 import Mu.Api as Mu
+import Purjs.Foreign.JsFiles (readForeignModuleRefsBatch)
 import Purjs.Frontend.MuBridge (muModuleToCoreFn)
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.Path (dedupPreserve)
@@ -98,8 +99,8 @@ runMuFrontendLazy config = do
     muOpts = compileOptions config paths
   runCtx <- compileWithFastScope config paths muOpts
   res <- requireCompileResult config runCtx.proj runCtx.muRes
+  targetEntries <- liftEffect (selectModuleEntries config res.moduleEntries)
   let
-    targetEntries = selectModuleEntries config res.moduleEntries
     targetSet = Set.fromFoldable (map _.name targetEntries)
     targetOrderedKeys = Array.filter (\k -> Set.member k targetSet) res.orderedKeys
     targetCompiled = Array.filter (\m -> Set.member m.modKey targetSet) res.compiled
@@ -159,7 +160,7 @@ compileOptions config paths =
       if paths.scopeKey == "" then Nothing
       else Just
         { scopeKey: paths.scopeKey
-        , select: \nodes -> pure (reachableNames paths.scopeKey nodes)
+        , select: \nodes -> reachableNamesWithForeign paths.scopeKey nodes
         }
   in
     (Mu.defaultCompileOptions config.outputDir)
@@ -192,23 +193,34 @@ compileWithFastScope config paths muOpts = do
         paths.pkgNameStr
     else pure { ok: false, files: [], packageDirs: [], censorWarnings: [] }
   if fastHit.ok then do
-    resFast <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts fastHit.files)
-    case resFast of
-      Right res -> pure
-        { proj:
-            { files: fastHit.files
-            , packageDirs: fastHit.packageDirs
-            , censorWarnings: fastHit.censorWarnings
-            }
-        , muRes: Right res
-        , usedFast: true
-        }
-      Left _ -> compileFull
+    hasForeignModRefs <- liftEffect (anyFileHasForeignRefs fastHit.files)
+    if hasForeignModRefs then compileFull
+    else do
+      resFast <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts fastHit.files)
+      case resFast of
+        Right res -> pure
+          { proj:
+              { files: fastHit.files
+              , packageDirs: fastHit.packageDirs
+              , censorWarnings: fastHit.censorWarnings
+              }
+          , muRes: Right res
+          , usedFast: true
+          }
+        Left _ -> compileFull
   else compileFull
   where
   compileFull = do
     proj <- discoverSources config
-    muRes <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts proj.files)
+    muRes0 <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts proj.files)
+    muRes <- case muRes0 of
+      Right res -> do
+        missing <- liftEffect (hasMissingForeignTargets res.moduleEntries)
+        if missing then
+          liftEffect
+            (Mu.compileFilesWithHost Host.muHost (muOpts { pruneFilter = Nothing }) proj.files)
+        else pure muRes0
+      Left _ -> pure muRes0
     pure { proj, muRes, usedFast: false }
 
 discoverSources :: FrontendConfig -> Aff SpagoProject
@@ -319,14 +331,12 @@ makeMaterializer muOpts initialCompiled = do
   pure { materializeKeys, materializeOne }
 
 selectModuleEntries
-  :: FrontendConfig -> Array Mu.ModuleManifestEntry -> Array Mu.ModuleManifestEntry
+  :: FrontendConfig -> Array Mu.ModuleManifestEntry -> Effect (Array Mu.ModuleManifestEntry)
 selectModuleEntries config entries = case config.mainModule of
-  Just mainMod | config.pruneToMain && mainMod /= "" ->
-    let
-      keep = reachableFromEntries mainMod entries
-    in
-      Array.filter (\e -> Set.member e.name keep) entries
-  _ -> entries
+  Just mainMod | config.pruneToMain && mainMod /= "" -> do
+    keep <- reachableFromEntriesWithForeign mainMod entries
+    pure (Array.filter (\e -> Set.member e.name keep) entries)
+  _ -> pure entries
 
 mergeConvertedModules
   :: Map String (Module Ann) -> Array Mu.CompiledModuleMem -> Map String (Module Ann)
@@ -336,38 +346,59 @@ mergeConvertedModules initial modules =
   in
     foldl (\acc (Tuple key value) -> Map.insert key value acc) initial pairs
 
-reachableNames
-  :: String -> Array { name :: String, path :: String, depsCsv :: String } -> Set String
-reachableNames root nodes =
-  reachableFromDepMap root $
-    foldl
+reachableNamesWithForeign
+  :: String -> Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)
+reachableNamesWithForeign root nodes = do
+  let
+    baseDepMap = foldl
       ( \acc n -> Map.insert n.name (Array.filter (_ /= "") (String.split (Pattern ",") n.depsCsv))
           acc
       )
       Map.empty
       nodes
+    pathMap = foldl (\acc n -> Map.insert n.name n.path acc) Map.empty nodes
+  reachableFromDepMapWithForeign root baseDepMap pathMap
 
-reachableFromEntries :: String -> Array Mu.ModuleManifestEntry -> Set String
-reachableFromEntries root entries =
-  reachableFromDepMap root (foldl (\acc e -> Map.insert e.name e.deps acc) Map.empty entries)
+reachableFromEntriesWithForeign
+  :: String -> Array Mu.ModuleManifestEntry -> Effect (Set String)
+reachableFromEntriesWithForeign root entries = do
+  let
+    baseDepMap = foldl (\acc e -> Map.insert e.name e.deps acc) Map.empty entries
+    pathMap = foldl (\acc e -> Map.insert e.name e.path acc) Map.empty entries
+  reachableFromDepMapWithForeign root baseDepMap pathMap
 
-reachableFromDepMap :: String -> Map String (Array String) -> Set String
-reachableFromDepMap root depMap =
-  if not (Map.member root depMap) then Map.keys depMap
-  else collectReachable depMap Set.empty (List.singleton root)
-
-collectReachable :: Map String (Array String) -> Set String -> List String -> Set String
-collectReachable depMap = go
+reachableFromDepMapWithForeign
+  :: String -> Map String (Array String) -> Map String String -> Effect (Set String)
+reachableFromDepMapWithForeign root depMap pathMap =
+  if not (Map.member root depMap) then pure (Map.keys depMap)
+  else do
+    refsByPath <- readForeignModuleRefsBatch (Array.fromFoldable (Map.values pathMap))
+    pure (go refsByPath Set.empty (List.singleton root))
   where
-  go visited = case _ of
+  go refsByPath visited = case _ of
     Nil -> visited
     Cons cur rest ->
-      if Set.member cur visited then go visited rest
+      if Set.member cur visited then go refsByPath visited rest
       else
         let
           visited' = Set.insert cur visited
-          next = case Map.lookup cur depMap of
-            Nothing -> rest
-            Just ds -> foldl (\q d -> if Set.member d visited' then q else Cons d q) rest ds
+          baseDeps = fromMaybe [] (Map.lookup cur depMap)
+          foreignDeps = case Map.lookup cur pathMap of
+            Nothing -> []
+            Just p -> fromMaybe [] (Map.lookup p refsByPath)
+          allDeps = baseDeps <> foreignDeps
+          next = foldl (\q d -> if Set.member d visited' then q else Cons d q) rest allDeps
         in
-          go visited' next
+          go refsByPath visited' next
+
+hasMissingForeignTargets :: Array Mu.ModuleManifestEntry -> Effect Boolean
+hasMissingForeignTargets entries = do
+  let known = Set.fromFoldable (map _.name entries)
+  refsByPath <- readForeignModuleRefsBatch (map _.path entries)
+  pure $ Array.any (\refs -> Array.any (\r -> not (Set.member r known)) refs)
+    (Array.fromFoldable (Map.values refsByPath))
+
+anyFileHasForeignRefs :: Array String -> Effect Boolean
+anyFileHasForeignRefs files = do
+  refsByPath <- readForeignModuleRefsBatch files
+  pure (not (Map.isEmpty refsByPath))

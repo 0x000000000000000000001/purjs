@@ -1,6 +1,7 @@
 node_modules/
 output/
 .spago/
+.passing-runner-cache/
 .psc-ide-port
 .purs-repl
 .DS_Store
