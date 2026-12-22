@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero GHC · 100% Registry &amp; npm compatible</strong>
+  <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero GHC · Just JS</strong>
 </p>
 
 ---
@@ -171,7 +171,7 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 <sub>Source table: [`b8x` JS vs Go vs PHP vs Rust](https://github.com/0x000000000000000000001/polypurs#focus-on-b8x-js-vs-go-vs-php-vs-rust-end-to-end-compilation-2711-modules-testmain)<br>Related table: [N projects cold (vs JS host)](https://github.com/0x000000000000000000001/polypurs#-to-js)</sub>
 
-## Zero library ports (100% Registry & npm compatible)
+## Zero library ports (Registry & npm compatible)
 
 Unlike native-target backends (`gopurs`, `purust`, `phpurs`), `purjs` targets JavaScript directly and requires **zero `purjs-*` library forks**:
 
