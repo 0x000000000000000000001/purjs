@@ -136,7 +136,7 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ### Runtime
 
-**3.7× faster** than `purs` JS (`92.43 ms` vs `340.71 ms`, `0.27x`), **2.4× faster** than `purs-backend-es` (Arista, `226.37 ms`), **3.1× faster** than [Iris](https://github.com/purefunctor/purescript-iris) (`285.56 ms`), and **faster than hand-written functional JS** (`115.35 ms`) across all 151 benchmarks (and ahead of hand-written imperative JS across the 148-case pure computational suite: `38.08 ms` vs `38.19 ms`).
+**Far faster** than `purs` JS, `purs-backend-es` (Arista), [Iris](https://github.com/purefunctor/purescript-iris), and **hand-written functional JS**, and **on par with hand-written imperative JS**.
 
 ![Runtime comparison across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime.svg?v=787d8cc9)
 
@@ -148,19 +148,19 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ### Compilation
 
-**13× faster** than `purs → JS` in `--dev` (`3.72 s` vs `48.21 s`, **2.6× faster** than [Iris](https://github.com/purefunctor/purescript-iris) `9.79 s`) and **4.5× faster** in release (`10.79 s`) across [`b8x`](https://github.com/0x000000000000000000001/b8x.pub) (2,711 modules, cold + 3 incremental edits).
+**Faster** than [Iris](https://github.com/purefunctor/purescript-iris) in `--dev` and **far faster** than `purs → JS` in both `--dev` and release (cold + incremental rebuilds on [`b8x`](https://github.com/0x000000000000000000001/b8x.pub)).
 
 ![End-to-end b8x compilation: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x.svg?v=ca73d528)
 
 ![End-to-end b8x compilation ratio vs purs JS: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x-ratio-js.svg?v=aca7df18)
 
-**Incremental rebuilds (combined total of 3 single-file edit scenarios: entry literal, entry structural export, and shared utility):** **40× faster** than `purs → JS` in `--dev` (`0.55 s` vs `22.29 s`, `~0.18 s` per entry edit) and faster than [Iris](https://github.com/purefunctor/purescript-iris) (`7.07 s`) in both `--dev` (`0.55 s`) and release (`6.11 s`, `~0.25 s` per entry edit).
+**Incremental rebuilds (combined total of 3 single-file edit scenarios: entry literal, entry structural export, and shared utility):** **far faster** than both [Iris](https://github.com/purefunctor/purescript-iris) and `purs → JS` in `--dev` and release.
 
 ![Incremental b8x compilation (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc.svg?v=e6e904b8)
 
 ![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=81808202)
 
-**Cold end-to-end compilation across 8 projects (`2,671` modules, `3,144` byte-identical emitted files between JS host and Rust native):** **7.5× faster** in release (`11.38 s` vs `85.28 s`) and **11.1× faster** in `--dev` (`7.65 s`).
+**Cold compilation across 8 projects (native binary vs JS host):** **far faster** in both `--dev` and release, with byte-identical output.
 
 ![Cold end-to-end compilation across 8 projects: purjs Rust native (--dev and release) vs JS host (lower is better)](docs/assets/bench-compile.svg?v=4287824a)
 
@@ -180,8 +180,8 @@ Unlike native-target backends (`gopurs`, `purust`, `phpurs`), `purjs` targets Ja
 
 PureScript offers a far stronger, explicit type system than TypeScript (higher-kinded types, type classes, row polymorphism, exhaustive ADTs, and tracked purity and effects), yet teams often stayed on TypeScript for its zero perf sacrifice and fast JS workflow. `purjs` removes that trade-off: the exact guarantees that make PureScript's type system expressive become optimization fuel for generating clean, JIT-friendly ES2022+ JavaScript.
 
-- **PureScript's type system, without the runtime tax**: 3.7× faster than `purs` JS (`0.27x`), 2.4× faster than `purs-backend-es`, ahead of hand-written functional JS across all 151 benchmarks, and ahead of hand-written imperative JS across the 148-case pure suite on V8 (Node.js) and JavaScriptCore (Bun). TAST specialization, fusion, ADT/record/`Ord` deforestation, and monomorphic object shapes give the JS JIT exactly what it likes.
-- **Snappy builds that feel like raw JS**: embedded [mu](https://github.com/0x000000000000000000001/mu) frontend, parallel workers (`--jobs`), and persistent binary early-cutoff caching deliver sub-second incremental rebuilds (`~0.18 s` `--dev` / `~0.25 s` release single-file entry edits across `b8x`'s 2,711 modules) and fast cold builds (`3.17 s` `--dev` / `4.68 s` release on `b8x` vs `25.92 s` for `purs`).
+- **PureScript's type system, without the runtime tax**: far faster than `purs` JS, `purs-backend-es`, [Iris](https://github.com/purefunctor/purescript-iris), and hand-written functional JS, and on par with hand-written imperative JS on V8 (Node.js) and JavaScriptCore (Bun). TAST specialization, fusion, ADT/record/`Ord` deforestation, and monomorphic object shapes give the JS JIT exactly what it likes.
+- **Snappy builds that feel like raw JS**: embedded [mu](https://github.com/0x000000000000000000001/mu) frontend, parallel workers (`--jobs`), and persistent binary early-cutoff caching deliver sub-second incremental rebuilds and fast cold builds across large projects.
 - **Drop-in replacement for `purs` (+ `purs-backend-es`)**: zero library ports, zero `spago.yaml` rewrites, zero GHC/`purs` installation.
 - **First-class JavaScript & web DX**: standard ES2022+ modular ESM output (compatible with Vite, esbuild, Rollup, browsers, Node.js, Bun, and Deno), `--bundle-only` single-file output, Source Maps v3 (`--source-maps`) for clean stack traces and debugger stepping, and `--watch` mode.
 - **Exact PureScript semantics**: wrapping 32-bit `Int`, IEEE-754 `Number` (`NaN`, `-0.0`, `±Infinity`), UTF-16 `String`/`Char` (including lone surrogates), lazy replayable `Effect` and `ST`, and strict evaluation order.
