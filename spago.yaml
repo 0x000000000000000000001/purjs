@@ -1,0 +1,42 @@
+package:
+  name: purjs
+  dependencies:
+    - aff
+    - argonaut-codecs
+    - argonaut-core
+    - arrays
+    - bifunctors
+    - console
+    - control
+    - effect
+    - either
+    - exceptions
+    - foldable-traversable
+    - foreign-object
+    - integers
+    - lists
+    - maybe
+    - mu
+    - newtype
+    - node-buffer
+    - node-fs
+    - node-process
+    - ordered-collections
+    - parallel
+    - partial
+    - prelude
+    - refs
+    - strings
+    - tuples
+    - backend-optimizer
+  test:
+    main: Test.Main
+    dependencies: []
+workspace:
+  packageSet:
+    registry: 77.10.1
+  extraPackages:
+    backend-optimizer:
+      path: '../purescript-backend-optimizer-purjs'
+    mu:
+      path: '../mu-purjs'

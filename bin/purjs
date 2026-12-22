@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SOURCE" ]]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  if [[ "$SOURCE" != /* ]]; then SOURCE="$DIR/$SOURCE"; fi
+done
+DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+if [[ "${PURJS_JS:-0}" == "1" ]]; then
+  exec node --stack-size=4096 --expose-gc "$DIR/purjs.js" "$@"
+fi
+
+if [[ -x "$DIR/purjs-native" ]]; then
+  exec "$DIR/purjs-native" "$@"
+fi
+
+echo "[purjs] Native compiler not found; falling back to JS host. Run npm run build:native to build it." >&2
+exec node --stack-size=4096 --expose-gc "$DIR/purjs.js" "$@"

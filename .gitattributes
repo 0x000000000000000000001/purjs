@@ -1,0 +1,16 @@
+# Show PureScript and JavaScript in GitHub's language statistics.
+* linguist-detectable=false
+*.purs linguist-detectable=true
+*.purs linguist-vendored=false
+*.js linguist-detectable=true
+*.js linguist-vendored=false
+*.mjs linguist-detectable=true
+*.mjs linguist-vendored=false
+
+# Keep generated artifacts collapsed in reviews.
+/bin/purjs.js linguist-generated=true
+/docs/compiler/source-map.md linguist-generated=true
+/docs/assets/*.svg linguist-generated=true
+/audit/**/*.json linguist-generated=true
+/audit/**/*.log linguist-generated=true
+/audit/**/generated-*.js linguist-generated=true

@@ -1,0 +1,28 @@
+purjs
+=====
+
+purjs is licensed under the MIT License. See LICENSE.
+
+This distribution contains or is derived from the following third-party
+components:
+
+- purescript-backend-optimizer, MIT.
+  Copyright (c) 2022 Arista Networks, Inc.
+
+- mu (PureScript typed CoreFn micro-compiler), MIT.
+  Copyright (c) 2026 purjs / phpurs / gopurs / purust contributors.
+
+- Design inspiration from purescript-iris (JavaScript backend & source maps),
+  MIT / BSD-3-Clause.
+
+- The PureScript compiler (used to build the JavaScript compiler host),
+  BSD-3-Clause.
+  Copyright (c) 2013-17 Phil Freeman, (c) 2014-2017 Gary Burgess, and other
+  contributors.
+
+- Rust crates linked into prebuilt native purjs binaries (MIT / Apache-2.0).
+
+- PureScript packages bundled into bin/purjs.js and the native compiler,
+  under MIT, BSD-3-Clause, and Apache-2.0 licenses.
+
+The inventory and applicable license summaries are in THIRD_PARTY_NOTICES.md.
