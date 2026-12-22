@@ -24,6 +24,10 @@
   <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero GHC · Just JS</strong>
 </p>
 
+<p align="center">
+  <sub>Written in PureScript · Compiled to a native binary by <a href="https://github.com/0x000000000000000000001/purust"><code>purust</code></a></sub>
+</p>
+
 ---
 
 `purjs` is an **autonomous native binary** (written in PureScript and compiled to Rust by [purust](https://github.com/0x000000000000000000001/purust)) embedding the [mu](https://github.com/0x000000000000000000001/mu) micro-compiler,
