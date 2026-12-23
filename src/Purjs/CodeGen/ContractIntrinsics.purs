@@ -16,6 +16,7 @@ import Data.Array.NonEmpty as NEA
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Purjs.CodeGen.ContractIntrinsics.Argonaut as Argonaut
+import Purjs.CodeGen.ContractIntrinsics.RecordBuilder as RecordBuilder
 import Purjs.CodeGen.ContractIntrinsics.Strings as Strings
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -67,6 +68,14 @@ toArgonautCtx ctx =
         Tuple { setup: h.setup, call1: h.call1 } e'
   }
 
+toBuilderCtx :: forall env. ExtraCtx env -> RecordBuilder.BuilderCtx env
+toBuilderCtx ctx =
+  { env: ctx.env
+  , genFresh: ctx.genFresh
+  , codegenExpr: ctx.codegenExpr
+  , applyPure1: ctx.applyPure1
+  }
+
 toStringsCtx :: forall env. ExtraCtx env -> Strings.StringsCtx env
 toStringsCtx ctx =
   { env: ctx.env
@@ -91,6 +100,8 @@ tryInlineExtraApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
       Strings.tryShowApp (toStringsCtx ctx) fn args
     "Data.String.CodePoints" | ctx.hasContract "Data.String.CodePoints" ->
       Strings.tryCodePointsApp (toStringsCtx ctx) fn args
+    "Record.Builder" | ctx.hasContract "Record.Builder" ->
+      RecordBuilder.tryBuilderApp (toBuilderCtx ctx) fn args
     "Data.Traversable" | ctx.hasContract "Foreign.Object" -> tryTraversableObjApp ctx fn args
     "Data.TraversableWithIndex" | ctx.hasContract "Foreign.Object" ->
       tryTraversableWithIndexObjApp ctx fn args
@@ -108,6 +119,9 @@ tryInlineExtraUncurriedApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) arg
     "Foreign.Object", "_lookup", [ noExpr, yesFn, kTco, mTco ]
       | ctx.hasContract "Foreign.Object" ->
           Just (emitObjLookup ctx noExpr yesFn kTco mTco)
+    "Record.Unsafe.Union", fnName, _
+      | ctx.hasContract "Record.Unsafe.Union" ->
+          RecordBuilder.tryUnionUncurriedApp (toBuilderCtx ctx) fnName args
     _, _, _ -> Nothing
 tryInlineExtraUncurriedApp _ _ _ = Nothing
 

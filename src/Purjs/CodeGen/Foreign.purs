@@ -12,6 +12,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
+import Purjs.CodeGen.Foreign.TailRec (tailRecSemantics)
 import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Qualified)
 import PureScript.Backend.Optimizer.Semantics
   ( BackendSemantics(..)
@@ -48,41 +49,41 @@ jsForeignSemantics = Map.union esSpecificSemantics coreForeignSemantics
 
 esSpecificSemantics :: Map (Qualified Ident) ForeignEval
 esSpecificSemantics = Map.fromFoldable
-  [ control_monad_st_internal_for
-  , control_monad_st_internal_foreach
-  , control_monad_st_internal_while
-  , control_monad_st_internal_monadRecST
-  , control_monad_rec_class_monadRecEffect
-  , data_array_indexImpl
-  , data_array_st_unsafeFreeze
-  , data_bounded_topInt
-  , data_bounded_bottomInt
-  , data_bounded_topChar
-  , data_bounded_bottomChar
-  , data_bounded_topNumber
-  , data_bounded_bottomNumber
-  , data_enum_toCharCode
-  , data_show_showCharImpl
-  , data_show_showIntImpl
-  , data_show_showNumberImpl
-  , data_show_showStringImpl
-  , data_show_showArrayImpl
-  , data_show_generic_intercalate
-  , data_unit_unit
-  , effect_forE
-  , effect_foreachE
-  , effect_untilE
-  , effect_whileE
-  , effect_ref_new
-  , effect_ref_read
-  , effect_ref_write
-  , effect_ref_modifyImpl
-  , foreign_object_copyST
-  , foreign_object_member
-  , foreign_object_st_delete
-  , foreign_object_st_poke
-  , foreign_object_st_unsafe_unsafeFreeze
-  ]
+  ( tailRecSemantics <>
+      [ control_monad_st_internal_for
+      , control_monad_st_internal_foreach
+      , control_monad_st_internal_while
+      , data_array_indexImpl
+      , data_array_st_unsafeFreeze
+      , data_bounded_topInt
+      , data_bounded_bottomInt
+      , data_bounded_topChar
+      , data_bounded_bottomChar
+      , data_bounded_topNumber
+      , data_bounded_bottomNumber
+      , data_enum_toCharCode
+      , data_show_showCharImpl
+      , data_show_showIntImpl
+      , data_show_showNumberImpl
+      , data_show_showStringImpl
+      , data_show_showArrayImpl
+      , data_show_generic_intercalate
+      , data_unit_unit
+      , effect_forE
+      , effect_foreachE
+      , effect_untilE
+      , effect_whileE
+      , effect_ref_new
+      , effect_ref_read
+      , effect_ref_write
+      , effect_ref_modifyImpl
+      , foreign_object_copyST
+      , foreign_object_member
+      , foreign_object_st_delete
+      , foreign_object_st_poke
+      , foreign_object_st_unsafe_unsafeFreeze
+      ]
+  )
 
 data_array_indexImpl :: ForeignSemantics
 data_array_indexImpl = Tuple (qualified "Data.Array" "indexImpl") go
@@ -292,40 +293,6 @@ control_monad_st_internal_foreach = Tuple (qualified "Control.Monad.ST.Internal"
 
 control_monad_st_internal_while :: ForeignSemantics
 control_monad_st_internal_while = Tuple (qualified "Control.Monad.ST.Internal" "while") whileLoop
-
-control_monad_st_internal_monadRecST :: ForeignSemantics
-control_monad_st_internal_monadRecST =
-  Tuple (qualified "Control.Monad.ST.Internal" "monadRecST") tailRecMEffect
-
-control_monad_rec_class_monadRecEffect :: ForeignSemantics
-control_monad_rec_class_monadRecEffect =
-  Tuple (qualified "Control.Monad.Rec.Class" "monadRecEffect") tailRecMEffect
-
-tailRecMEffect :: ForeignEval
-tailRecMEffect env _ = case _ of
-  [ ExternAccessor (GetProp "tailRecM") ] ->
-    Just (SemLam Nothing 0 mkTailRec)
-  [ ExternAccessor (GetProp "tailRecM"), ExternApp [ fn ] ] ->
-    Just (mkTailRec fn)
-  [ ExternAccessor (GetProp "tailRecM"), ExternApp [ fn, init ] ] ->
-    Just (evalApp env (mkTailRec fn) [ init ])
-  _ ->
-    Nothing
-  where
-  intr = NeutStop (qualified "$purjs" "tailRecMEffect")
-
-  mkTailRec = case _ of
-    SemLam ident w body ->
-      SemLam Nothing 0 \init ->
-        makeLet Nothing init \init' ->
-          SemEffectDefer $ evalApp env intr
-            [ SemLam ident w (SemEffectDefer <<< body), init' ]
-    fn ->
-      makeLet Nothing fn \fn' ->
-        SemLam Nothing 0 \init ->
-          makeLet Nothing init \init' ->
-            SemEffectDefer $ evalApp env intr
-              [ SemLam Nothing 0 (SemEffectDefer <<< evalApp env fn' <<< pure), init' ]
 
 effect_forE :: ForeignSemantics
 effect_forE = Tuple (qualified "Effect" "forE") forRangeLoop

@@ -39,6 +39,8 @@ import Data.Traversable (class Traversable, Accum, mapAccumL, traverse)
 import Data.Tuple (Tuple(..), fst, snd, uncurry)
 import Partial.Unsafe (unsafeCrashWith)
 import Purjs.CodeGen.ArrayLoops as ArrayLoops
+import Purjs.CodeGen.Normalize (normalizeGroup)
+import Purjs.CodeGen.TailRec as TailRec
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -70,7 +72,6 @@ import PureScript.Backend.Optimizer.Codegen.Tco as Tco
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup, BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( ConstructorType(..)
-  , ExprType(Record, Row)
   , Ident(..)
   , Literal(..)
   , ModuleName(..)
@@ -82,7 +83,7 @@ import PureScript.Backend.Optimizer.CoreFn
   , qualifiedModuleName
   , unQualified
   )
-import PureScript.Backend.Optimizer.Semantics (CtorMeta, DataTypeMeta, NeutralExpr(..))
+import PureScript.Backend.Optimizer.Semantics (CtorMeta, DataTypeMeta, NeutralExpr)
 import PureScript.Backend.Optimizer.Syntax
   ( BackendAccessor(..)
   , BackendEffect(..)
@@ -210,7 +211,7 @@ data ReturnMode
   | Discard
   | Continue
   | UntilBreak
-  | TailRecMStep JsIdent
+  | TailRecMStep TailRec.TailRecKind JsIdent
 
 derive instance Eq ReturnMode
 
@@ -230,227 +231,12 @@ type BlockMode =
   , effectTco :: Maybe EffectTcoTarget
   }
 
--- | Normalize a TAST NeutralExpr before TCO analysis and JS codegen:
--- | 1. Expand closed-row `Update` and `Record.Unsafe.Union.unsafeUnionFn`
--- |    into fixed-shape sorted `LitRecord` literals (preserving V8 Hidden
--- |    Classes and avoiding slow `{ ...r, k: v }` CopyDataProperties stubs),
--- |    while keeping safe fallbacks for open/polymorphic rows.
--- | 2. Erase `Typed` and `TypeApp` wrappers so `inlineApp` and TCO analysis
--- |    always see the true call spine and lambda arities.
--- | 3. Flatten nested `Abs` and `App` spines exposed by type erasure.
-normalizeExpr :: Boolean -> NeutralExpr -> NeutralExpr
-normalizeExpr devMode root =
-  if devMode then goDev root
-  else snd (go (maxExprLevel root + 1) root)
-  where
-  goDev :: NeutralExpr -> NeutralExpr
-  goDev (NeutralExpr expr) = case expr of
-    Typed _ inner -> goDev inner
-    TypeApp inner _ -> goDev inner
-    Abs args1 body -> case goDev body of
-      NeutralExpr (Abs args2 inner) -> NeutralExpr (Abs (args1 <> args2) inner)
-      body' -> NeutralExpr (Abs args1 body')
-    App fn args1 ->
-      let
-        fn' = goDev fn
-        args1' = map goDev args1
-      in
-        case fn' of
-          NeutralExpr (App fn0 args0) -> NeutralExpr (App fn0 (args0 <> args1'))
-          _ -> NeutralExpr (App fn' args1')
-    _ -> NeutralExpr (map goDev expr)
-
-  go :: Int -> NeutralExpr -> Tuple Int NeutralExpr
-  go nextLvl (NeutralExpr expr) = case expr of
-    Typed ty inner ->
-      case expandClosedUpdate nextLvl ty inner of
-        Just res -> res
-        Nothing -> go nextLvl inner
-    TypeApp inner _ ->
-      go nextLvl inner
-    UncurriedApp fn args
-      | [ l, r ] <- args
-      , isUnsafeUnionFn fn
-      , Just res <- expandClosedUnion nextLvl l r ->
-          res
-    Abs args1 body ->
-      let
-        Tuple lvl1 body' = go nextLvl body
-      in
-        case body' of
-          NeutralExpr (Abs args2 inner) -> Tuple lvl1 (NeutralExpr (Abs (args1 <> args2) inner))
-          _ -> Tuple lvl1 (NeutralExpr (Abs args1 body'))
-    App fn args1 ->
-      let
-        Tuple lvl1 fn' = go nextLvl fn
-        Tuple lvl2 args1' = goNonEmpty lvl1 args1
-      in
-        case fn' of
-          NeutralExpr (App fn0 args0) -> Tuple lvl2 (NeutralExpr (App fn0 (args0 <> args1')))
-          _ -> Tuple lvl2 (NeutralExpr (App fn' args1'))
-    _ ->
-      let
-        res = mapAccumL (\l e -> let Tuple l' e' = go l e in { accum: l', value: e' }) nextLvl expr
-      in
-        Tuple res.accum (NeutralExpr res.value)
-
-  goNonEmpty :: Int -> NonEmptyArray NeutralExpr -> Tuple Int (NonEmptyArray NeutralExpr)
-  goNonEmpty lvl xs =
-    let
-      res = mapAccumL (\l e -> let Tuple l' e' = go l e in { accum: l', value: e' }) lvl xs
-    in
-      Tuple res.accum res.value
-
-  expandClosedUpdate :: Int -> ExprType -> NeutralExpr -> Maybe (Tuple Int NeutralExpr)
-  expandClosedUpdate nextLvl outerTy inner = case peelTypedAndTypeApp outerTy inner of
-    Tuple ty (NeutralExpr (Update base props)) -> do
-      fields <- closedRecordFieldNames ty
-      let fieldSet = Set.fromFoldable fields
-      guard (all (\(Prop k _) -> Set.member k fieldSet) props)
-      let
-        Tuple lvl1 baseNorm = go nextLvl base
-        Tuple lvl2 propsNorm =
-          let
-            r = mapAccumL
-              ( \l (Prop k v) ->
-                  let
-                    Tuple l' v' = go l v
-                  in
-                    { accum: l', value: Prop k v' }
-              )
-              lvl1
-              props
-          in
-            Tuple r.accum r.value
-        updMap = foldl (\m (Prop k v) -> Map.insert k v m) Map.empty propsNorm
-        mkRecord refExpr =
-          NeutralExpr $ Lit $ LitRecord $
-            map
-              ( \k -> case Map.lookup k updMap of
-                  Just v -> Prop k v
-                  Nothing -> Prop k (NeutralExpr (Accessor refExpr (GetProp k)))
-              )
-              fields
-      case baseNorm of
-        NeutralExpr (Local _ _) ->
-          Just (Tuple lvl2 (mkRecord baseNorm))
-        _ ->
-          let
-            tmpLvl = Level lvl2
-            tmpRef = NeutralExpr (Local Nothing tmpLvl)
-          in
-            Just (Tuple (lvl2 + 1) (NeutralExpr (Let Nothing tmpLvl baseNorm (mkRecord tmpRef))))
-    _ -> Nothing
-
-  expandClosedUnion :: Int -> NeutralExpr -> NeutralExpr -> Maybe (Tuple Int NeutralExpr)
-  expandClosedUnion nextLvl l r = do
-    fieldsL <- extractClosedRecordFields l
-    fieldsR <- extractClosedRecordFields r
-    let
-      setL = Set.fromFoldable fieldsL
-      allKeys = Array.sort (Array.nub (fieldsL <> fieldsR))
-    guard (Array.length allKeys <= 64)
-    let
-      Tuple lvl1 lNorm = go nextLvl l
-      Tuple lvl2 rNorm = go lvl1 r
-      Tuple lvl3 { ref: lRef, wrap: wrapL } = bindIfNonLocal lvl2 lNorm
-      Tuple lvl4 { ref: rRef, wrap: wrapR } = bindIfNonLocal lvl3 rNorm
-      recExpr =
-        NeutralExpr $ Lit $ LitRecord $
-          map
-            ( \k ->
-                if Set.member k setL then
-                  Prop k (NeutralExpr (Accessor lRef (GetProp k)))
-                else
-                  Prop k (NeutralExpr (Accessor rRef (GetProp k)))
-            )
-            allKeys
-    Just (Tuple lvl4 (wrapL (wrapR recExpr)))
-
-  bindIfNonLocal
-    :: Int
-    -> NeutralExpr
-    -> Tuple Int { ref :: NeutralExpr, wrap :: NeutralExpr -> NeutralExpr }
-  bindIfNonLocal lvl expr = case expr of
-    NeutralExpr (Local _ _) -> Tuple lvl { ref: expr, wrap: identity }
-    _ ->
-      let
-        tmpLvl = Level lvl
-        tmpRef = NeutralExpr (Local Nothing tmpLvl)
-      in
-        Tuple (lvl + 1)
-          { ref: tmpRef
-          , wrap: \body -> NeutralExpr (Let Nothing tmpLvl expr body)
-          }
-
-peelTypedAndTypeApp :: ExprType -> NeutralExpr -> Tuple ExprType NeutralExpr
-peelTypedAndTypeApp bestTy expr@(NeutralExpr syn) = case syn of
-  Typed ty inner ->
-    let
-      nextTy = case closedRecordFieldNames ty of
-        Just _ -> ty
-        Nothing -> bestTy
-    in
-      peelTypedAndTypeApp nextTy inner
-  TypeApp inner _ ->
-    peelTypedAndTypeApp bestTy inner
-  _ ->
-    Tuple bestTy expr
-
-extractClosedRecordFields :: NeutralExpr -> Maybe (Array String)
-extractClosedRecordFields (NeutralExpr syn) = case syn of
-  Typed ty inner ->
-    case closedRecordFieldNames ty of
-      Just fs -> Just fs
-      Nothing -> extractClosedRecordFields inner
-  TypeApp inner _ -> extractClosedRecordFields inner
-  Lit (LitRecord props) ->
-    let
-      keys = Array.sort (Array.nub (map (\(Prop k _) -> k) props))
-    in
-      if Array.length keys <= 64 then Just keys else Nothing
-  _ -> Nothing
-
-closedRecordFieldNames :: ExprType -> Maybe (Array String)
-closedRecordFieldNames = case _ of
-  Record (Row fields Nothing) ->
-    let
-      names = Array.sort (Array.nub (map fst fields))
-    in
-      if Array.length names == Array.length fields && Array.length names <= 64 then Just names
-      else Nothing
-  _ -> Nothing
-
-isUnsafeUnionFn :: NeutralExpr -> Boolean
-isUnsafeUnionFn (NeutralExpr syn) = case syn of
-  Typed _ inner -> isUnsafeUnionFn inner
-  TypeApp inner _ -> isUnsafeUnionFn inner
-  Var (Qualified (Just (ModuleName "Record.Unsafe.Union")) (Ident "unsafeUnionFn")) -> true
-  _ -> false
-
-maxExprLevel :: NeutralExpr -> Int
-maxExprLevel (NeutralExpr expr) =
-  let
-    childMax = foldl (\acc e -> max acc (maxExprLevel e)) 0 expr
-  in
-    case expr of
-      Local _ (Level n) -> max n childMax
-      Abs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
-      UncurriedAbs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
-      UncurriedEffectAbs args _ -> foldl (\acc (Tuple _ (Level n)) -> max acc n) childMax args
-      Let _ (Level n) _ _ -> max n childMax
-      LetRec (Level n) _ _ -> max n childMax
-      EffectBind _ (Level n) _ _ -> max n childMax
-      _ -> childMax
-
 codegenModule
   :: CodegenOptions -> CtorMetaMap -> FnArityMap -> Set ModuleName -> BackendModule -> CodegenResult
 codegenModule options prevCtors prevArities verifiedContracts modOriginal =
   let
     mod = modOriginal
-      { bindings = map (\g -> g { bindings = map (map (normalizeExpr options.devMode)) g.bindings })
-          modOriginal.bindings
-      }
+      { bindings = map (normalizeGroup options.devMode verifiedContracts) modOriginal.bindings }
     ctorMeta = Map.union (extractModuleCtors mod) prevCtors
     foreignIdents = Map.keys mod.foreign
     topLevelBound =
@@ -1187,8 +973,8 @@ codegenBlockReturn mode env tcoExpr
             JsBool true -> [ JsBreak ]
             JsBool false -> [ JsContinue ]
             _ -> [ JsIf expr [ JsBreak ] [], JsContinue ]
-          TailRecMStep stateId ->
-            codegenTailRecMStepFallback env stateId expr
+          TailRecMStep kind stateId ->
+            TailRec.codegenStepFallback (mkTailRecCtx env) kind env stateId expr
   | otherwise =
       case mode.return of
         Continue -> [ JsContinue ]
@@ -1198,8 +984,8 @@ codegenBlockReturn mode env tcoExpr
           JsBool true -> [ JsBreak ]
           JsBool false -> [ JsContinue ]
           expr -> [ JsIf expr [ JsBreak ] [], JsContinue ]
-        TailRecMStep stateId ->
-          codegenTailRecMStepPure env stateId tcoExpr
+        TailRecMStep kind stateId ->
+          TailRec.codegenStepPure (mkTailRecCtx env) kind env stateId tcoExpr
 
 codegenBlockBranches
   :: BlockMode -> CodegenEnv -> NonEmptyArray (Pair TcoExpr) -> TcoExpr -> Array JsStmt
@@ -1505,7 +1291,7 @@ codegenName (Tuple ident refType) = case refType of
   RefLazy -> JsCall (JsVar (Qualified Nothing (asLazyIdent ident))) []
 
 codegenPrimOp :: CodegenEnv -> BackendOperator TcoExpr -> JsExpr
-codegenPrimOp env@(CodegenEnv { currentModule: envMod, options }) = case _ of
+codegenPrimOp env@(CodegenEnv { options }) = case _ of
   Op1 op a ->
     let
       expr = codegenExpr env a
@@ -1516,22 +1302,7 @@ codegenPrimOp env@(CodegenEnv { currentModule: envMod, options }) = case _ of
         OpIntNegate -> JsBinary JsBitOr (JsUnary JsNegate expr) (JsInt 0)
         OpNumberNegate -> JsUnary JsNegate expr
         OpArrayLength -> ArrayLoops.codegenArrayLength (not options.devMode) (mkLoopCtx env) a expr
-        OpIsTag qual@(Qualified mbMod tag) ->
-          case lookupCtorInfo env qual of
-            { size, tag: tagInt, nullarySingleton }
-              | size == 0 ->
-                  JsBinary JsEq expr (codegenTagInt options tag tagInt)
-              | options.intTags, Just nullId <- nullarySingleton ->
-                  let
-                    nullMod = case mbMod of
-                      Just m | m == envMod -> Nothing
-                      other -> other
-                    nullRef = JsVar (Qualified nullMod (JsUserIdent nullId))
-                  in
-                    if tag == nullId then JsBinary JsEq expr nullRef
-                    else JsBinary JsNotEq expr nullRef
-              | otherwise ->
-                  JsBinary JsEq (JsProp expr "tag") (codegenTagInt options tag tagInt)
+        OpIsTag qual -> codegenIsTag env qual expr
   Op2 op a b ->
     let
       e1 = codegenExpr env a
@@ -1672,8 +1443,8 @@ inlineApp
     Just $ JsArrow []
       [ JsWhile (JsBool true) (codegenBlockStatements (effectMode { return = UntilBreak }) env body)
       ]
-  "$purjs", "tailRecMEffect", InlineApp [ fnExpr, initExpr ] ->
-    Just (inlineTailRecMEffect env fnExpr initExpr)
+  "$purjs", intrFn, InlineApp [ fnExpr, initExpr ] ->
+    TailRec.inlineByName (mkTailRecCtx env) intrFn fnExpr initExpr
   "Effect.Unsafe", "unsafePerformEffect", InlineApp [ eff ] ->
     Just (codegenBindEffect env eff)
   "Data.Array.ST", "new", InlineApp [] ->
@@ -2330,60 +2101,54 @@ codegenEffectTcoJump env tcoIdent args =
     (mapWithIndex (\ix e -> jsAssignStmt (asTcoArgIdent ix tcoIdent) (codegenExpr env e)) args)
     JsContinue
 
-inlineTailRecMEffect :: CodegenEnv -> TcoExpr -> TcoExpr -> JsExpr
-inlineTailRecMEffect env fnExpr initExpr =
-  let
-    Tuple stateId env1 = genFresh "trm" env
-    initLet = JsLet (NonEmptyArray.singleton (Tuple stateId (Just (codegenExpr env initExpr))))
-    stateVar = JsVar (Qualified Nothing stateId)
-  in
-    case fnExpr of
-      TcoExpr _ (Abs args body) | [ Tuple ident lvl ] <- NonEmptyArray.toArray args ->
-        let
-          Tuple paramId env2 = freshName RefStrict ident lvl env1
-          paramBind = jsConst (JsUserIdent paramId) stateVar
-          loopBody = Array.cons paramBind
-            (codegenBlockStatements (effectMode { return = TailRecMStep stateId }) env2 body)
-        in
-          JsArrow [] [ initLet, JsWhile (JsBool true) loopBody ]
-      _ ->
-        let
-          Tuple fnId env2 = genFresh "trmFn" env1
-          fnBind = jsConst fnId (codegenExpr env fnExpr)
-          stepExpr = JsCall (JsCall (JsVar (Qualified Nothing fnId)) [ JsArrayVal stateVar ]) []
-          loopBody = codegenTailRecMStepFallback env2 stateId stepExpr
-        in
-          JsArrow [] [ fnBind, initLet, JsWhile (JsBool true) loopBody ]
+mkTailRecCtx :: CodegenEnv -> TailRec.TailRecCtx CodegenEnv
+mkTailRecCtx env@(CodegenEnv { currentModule }) =
+  { env
+  , genFresh
+  , freshName: freshName RefStrict
+  , codegenExpr
+  , codegenLoopBody: \kind isEff stateId e body ->
+      let
+        baseMode = if isEff then effectMode else pureMode
+      in
+        codegenBlockStatements (baseMode { return = TailRecMStep kind stateId }) e body
+  , isTagLoop: \e expr ->
+      codegenIsTag e (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Loop")) expr
+  , isTagLeft: \e expr ->
+      codegenIsTag e (Qualified (Just (ModuleName "Data.Either")) (Ident "Left")) expr
+  , isTagNothing: \e expr ->
+      codegenIsTag e (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Nothing")) expr
+  , ctorRight: \e val ->
+      codegenCtor e (ModuleName "Data.Either") SumType (ProperName "Either") (Ident "Right") [ val ]
+  , ctorJust: \e val ->
+      codegenCtor e (ModuleName "Data.Maybe") SumType (ProperName "Maybe") (Ident "Just") [ val ]
+  , ctorNothing:
+      JsVar
+        ( Qualified
+            ( if currentModule == ModuleName "Data.Maybe" then Nothing
+              else Just (ModuleName "Data.Maybe")
+            )
+            (JsUserIdent (Ident "Nothing"))
+        )
+  }
 
-codegenTailRecMStepPure :: CodegenEnv -> JsIdent -> TcoExpr -> Array JsStmt
-codegenTailRecMStepPure env stateId tcoExpr = case tcoExpr of
-  TcoExpr _
-    ( CtorSaturated (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Loop")) _ _ _
-        [ Tuple _ next ]
-    ) ->
-    [ jsAssignStmt stateId (codegenExpr env next), JsContinue ]
-  TcoExpr _
-    ( CtorSaturated (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Done")) _ _ _
-        [ Tuple _ res ]
-    ) ->
-    [ JsReturn (Just (codegenExpr env res)) ]
-  _ ->
-    codegenTailRecMStepFallback env stateId (codegenExpr env tcoExpr)
-
-codegenTailRecMStepFallback :: CodegenEnv -> JsIdent -> JsExpr -> Array JsStmt
-codegenTailRecMStepFallback env@(CodegenEnv { ctorMeta }) stateId stepExpr =
-  let
-    Tuple stepId _ = genFresh "step" env
-    stepVar = JsVar (Qualified Nothing stepId)
-    loopTag = maybe 0 _.tag
-      (Map.lookup (Qualified (Just (ModuleName "Control.Monad.Rec.Class")) (Ident "Loop")) ctorMeta)
-  in
-    [ jsConst stepId stepExpr
-    , JsIf (JsBinary JsEq (JsProp stepVar "tag") (JsInt loopTag))
-        [ jsAssignStmt stateId (JsProp stepVar "_1"), JsContinue ]
-        []
-    , JsReturn (Just (JsProp stepVar "_1"))
-    ]
+codegenIsTag :: CodegenEnv -> Qualified Ident -> JsExpr -> JsExpr
+codegenIsTag env@(CodegenEnv { currentModule: envMod, options }) qual@(Qualified mbMod tag) expr =
+  case lookupCtorInfo env qual of
+    { size, tag: tagInt, nullarySingleton }
+      | size == 0 ->
+          JsBinary JsEq expr (codegenTagInt options tag tagInt)
+      | options.intTags, Just nullId <- nullarySingleton ->
+          let
+            nullMod = case mbMod of
+              Just m | m == envMod -> Nothing
+              other -> other
+            nullRef = JsVar (Qualified nullMod (JsUserIdent nullId))
+          in
+            if tag == nullId then JsBinary JsEq expr nullRef
+            else JsBinary JsNotEq expr nullRef
+      | otherwise ->
+          JsBinary JsEq (JsProp expr "tag") (codegenTagInt options tag tagInt)
 
 mkLoopCtx :: CodegenEnv -> ArrayLoops.LoopCtx CodegenEnv
 mkLoopCtx env@(CodegenEnv { currentModule, verifiedContracts }) =

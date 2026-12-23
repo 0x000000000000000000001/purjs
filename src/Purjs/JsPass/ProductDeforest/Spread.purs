@@ -20,6 +20,7 @@ import Purjs.JsAst
   , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
+  , JsUnaryOp(..)
   )
 import Purjs.JsPass.AstUtil (isPureExpr, localRefsInExpr, substStmts)
 import Purjs.JsPass.Scope (allBoundInStmts)
@@ -56,9 +57,18 @@ dedupOverwrittenProps elems =
       Tuple _ out -> out
 
 -- | Inline `const id = { k1: e1, ... }` (including `{}`) when `id` is used
--- | exclusively as a spread `{ ...id, ... }` in pure object literals.
+-- | exclusively as a spread `{ ...id, ... }` in pure object literals, OR
+-- | eliminate `const id = { ...src }` when `id` is only read via safe own-key
+-- | field projections `id.k` and `src` is an unmutated local variable.
 matchPureObjSpreadAlias :: JsStmt -> Array JsStmt -> Maybe (Array JsStmt)
 matchPureObjSpreadAlias stmt rest = case stmt of
+  JsConst bs
+    | [ Tuple id (JsObject [ JsObjSpread src@(JsVar (Qualified Nothing srcId)) ]) ] <-
+        NonEmptyArray.toArray bs
+    , id /= srcId
+    , not (Set.member srcId (allBoundInStmts rest))
+    , onlySafeShallowReads id srcId rest ->
+        Just (substStmts id src rest)
   JsConst bs
     | [ Tuple id rhs@(JsObject elems) ] <- NonEmptyArray.toArray bs
     , Array.all isPureObjProp elems ->
@@ -75,6 +85,64 @@ matchPureObjSpreadAlias stmt rest = case stmt of
   isPureObjProp = case _ of
     JsObjProp _ e -> isPureExpr e
     JsObjSpread _ -> false
+
+onlySafeShallowReads :: JsIdent -> JsIdent -> Array JsStmt -> Boolean
+onlySafeShallowReads target srcId = Array.all checkStmt
+  where
+  checkStmt = case _ of
+    JsConst bs -> Array.all (\(Tuple _ e) -> checkExpr e) (NonEmptyArray.toArray bs)
+    JsLet bs -> Array.all (\(Tuple _ mb) -> maybe true checkExpr mb) (NonEmptyArray.toArray bs)
+    JsExprStmt e -> checkExpr e
+    JsReturn mb -> maybe true checkExpr mb
+    JsIf c t f -> checkExpr c && Array.all checkStmt t && Array.all checkStmt f
+    JsWhile c b -> checkExpr c && Array.all checkStmt b
+    JsFor r ->
+      checkExpr r.initExpr && maybe true (\(Tuple _ e) -> checkExpr e) r.endIdent
+        && checkExpr r.cond
+        && checkExpr r.step
+        && Array.all checkStmt r.body
+    JsForIn r ->
+      checkExpr r.objExpr && (r.keyIdent == target || Array.all checkStmt r.body)
+    _ -> true
+
+  checkExpr = case _ of
+    JsProp (JsVar (Qualified Nothing id)) k | id == target -> isSafeShallowKey k
+    JsVar (Qualified Nothing id) | id == target -> false
+    JsAssign (JsVar (Qualified Nothing id)) _ | id == srcId || id == target -> false
+    JsAssign (JsProp (JsVar (Qualified Nothing id)) _) _ | id == srcId || id == target -> false
+    JsAssign (JsIndex (JsVar (Qualified Nothing id)) _) _ | id == srcId || id == target -> false
+    JsAssign a b -> checkExpr a && checkExpr b
+    JsUnary JsDelete (JsProp (JsVar (Qualified Nothing id)) _) | id == srcId || id == target ->
+      false
+    JsUnary JsDelete (JsIndex (JsVar (Qualified Nothing id)) _) | id == srcId || id == target ->
+      false
+    JsUnary _ e -> checkExpr e
+    JsRuntimeCall _ args -> Array.all checkExpr args
+    JsArray elems -> Array.all checkArr elems
+    JsObject elems -> Array.all checkObj elems
+    JsProp e _ -> checkExpr e
+    JsIndex a b -> checkExpr a && checkExpr b
+    JsCall fn args -> checkExpr fn && Array.all checkArr args
+    JsNew fn args -> checkExpr fn && Array.all checkArr args
+    JsArrow ps b -> Array.elem target ps || Array.all checkStmt b
+    JsBinary _ a b -> checkExpr a && checkExpr b
+    JsTernary c t f -> checkExpr c && checkExpr t && checkExpr f
+    JsSeq es -> Array.all checkExpr es
+    JsPure e -> checkExpr e
+    JsComment _ e -> checkExpr e
+    _ -> true
+
+  checkArr = case _ of
+    JsArrayVal e -> checkExpr e
+    JsArraySpread e -> checkExpr e
+
+  checkObj = case _ of
+    JsObjSpread e -> checkExpr e
+    JsObjProp _ e -> checkExpr e
+
+  isSafeShallowKey k =
+    k /= "__proto__" && k /= "constructor" && k /= "toString" && k /= "valueOf"
+      && k /= "hasOwnProperty"
 
 countSpreadOnlyRefs :: JsIdent -> Array JsStmt -> Int
 countSpreadOnlyRefs target stmts =
