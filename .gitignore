@@ -18,6 +18,7 @@ __pycache__/
 bin/purjs.js
 bin/purjs.js.tmp
 bin/purjs-native
+bin/purjs-native-SHA256SUMS
 bin/.purjs-native.*
 /result
 /dist/

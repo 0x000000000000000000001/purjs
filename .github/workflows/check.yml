@@ -277,7 +277,9 @@ jobs:
         run: node tools/test/run-passing.mjs --bin bin/purjs-native --dev --mode modular --runtime node --jobs 2 --timeout-ms 120000 --shard ${{ matrix.shard }}/4
 
       - name: Verify working tree stays clean
-        run: test -z "$(git status --porcelain --untracked-files=all)"
+        run: |
+          rm -f bin/purjs-native-SHA256SUMS
+          test -z "$(git status --porcelain --untracked-files=all)"
 
   library-tests:
     needs: native-build
@@ -314,6 +316,7 @@ jobs:
           chmod +x bin/purjs-native
           npm ci --ignore-scripts
           node tools/test/run-library-tests.mjs --bin bin/purjs-native --runtime both
+          rm -f bin/purjs-native-SHA256SUMS
           test -z "$(git status --porcelain --untracked-files=all)"
 
   benchmark-guard:
