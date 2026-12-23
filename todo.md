@@ -171,8 +171,8 @@
 
 ### 6.3 Assets visuels et `README.md` (structure miroir exacte de `phpurs`)
 - [x] Assets de marque (`assets/purjs-logo-{badge,black,white}.png`) et schéma pipeline (`docs/assets/purjs-funnel.png`).
-- [x] 9 SVGs Neon DSO dark générés via `tools/docs/gen-readme-charts.mjs` (`bench-runtime*`, `bench-b8x*`, `bench-compile*`, `?v=<sha8>` synchronisé et vérifié par `npm run check:charts`).
-- [x] `README.md` finalisé (en-tête validé, chiffres `polypurs` 151/151 + `b8x` + 8 projets cold, guides, LSP, développement).
+- [x] 7 SVGs Neon DSO dark générés via `tools/docs/gen-readme-charts.mjs` (`bench-runtime*`, `bench-b8x*`, `bench-b8x-inc*`, `?v=<sha8>` synchronisé et vérifié par `npm run check:charts`).
+- [x] `README.md` finalisé (en-tête validé, structure sobre miroir `gopurs`/`purust`/`phpurs`, guides, LSP, développement).
 
 ---
 
@@ -189,3 +189,17 @@
 - [ ] Pousser la branche / fusionner dans `main` et vérifier la CI GitHub Actions verte.
 - [ ] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`).
 - [ ] Bootstrap npm + OIDC Trusted Publishing (`purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml`.
+
+---
+
+## Phase 8 : Post-`v1.0.0` (`v1.1+`) : Optimisation systématique des ratios (`G/JS`, `μ/JS`, `Q₂/JS`, `G/C`, `Q₄/JS`)
+
+> **Règle stricte :** après la publication de la `v1.0.0`, améliorer autant que possible l'ensemble des **ratios** (moyenne géométrique `G/JS` & `G/C`, moyenne arithmétique `μ/JS` & `μ/C`, médiane `Q₂/JS`, pire cas `Q₄/JS`) et non uniquement les temps totaux, **exclusivement par des passes générales et préservant la sémantique (zéro overfitting benchmark, tests multi-types obligatoires)**.
+
+- [ ] Auditer par famille structurelle les pires ratios `purjs / js-fficc` et `purjs / purs` sur les 151 benchmarks (sans cibler de nom de test).
+- [ ] Pousser la spécialisation récursive d'`Ord` / `Eq` et les passes collections générales (`ListFusion`, déforestation `Data.Map` / `Data.Set`, `EnumRegions` avec `Leaf`/`Nothing` unboxés, `RecordBuilder` compile-time).
+- [ ] Renforcer les passes monadiques et génériques générales (`EffectDirect` étendu aux chaînes `Effect`/`ST`, `StateFusion` / `ReaderT` / `ExceptT`, `GenericDeforest` sur `Data.Generic.Rep`, `LetRecLift`, `CallbackSpecialization`).
+- [ ] Optimisations JIT générales sur chaînes, boucles et formes d'objets (`StringCursor`, `RegexCursor` sticky `/.../y`, `HoistCafs`, `PropPromote`, `ShapeStabilize`, `SmiInt32`, `TailInline` calibré sur V8 TurboFan et JSC FTL).
+- [ ] Consolider vers `purescript-backend-optimizer` (upstream / fork partagé) les passes TAST les plus transversales (`docs/decisions/ADR-0002-tast-passes-and-pbo-upstreaming.md`).
+- [ ] Renforcements CI post-Noël (SBOM signé, qualification multi-essais, matrice PR `linux-arm64`).
+- [ ] Re-mesurer 151/151 (`polypurs`) + `b8x` compile time + vérifier `307/307` `tests/passing/`, 36 suites Registry, multi-types et non-régression `Q₄/JS` avant chaque release `v1.1.x`.
