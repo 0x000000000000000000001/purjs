@@ -127,6 +127,16 @@
   - `purjs` Release : cold **`4.68 s`**, lit **`0.25 s`**, struct **`0.24 s`**, shared **`5.62 s`** (total **`10.79 s`**, `0.22x` vs `purs` `48.21 s`, incrémental total `6.11 s` devant `iris` `7.07 s`).
 - [x] 8 projets cold (`2 671` modules, `3 144` fichiers identiques octet-pour-octet entre JS host et Rust native) : JS host `85.28 s` -> Rust Release **`11.38 s`** (`0.13x`) -> Rust `--dev` **`7.65 s`** (`0.09x`).
 
+### 3.6 Vague nocturne pré-`v1.0.0` (Wave 2b, Wave 2c & Wave 3 ratios)
+- [ ] **Fix cache incrémental `b8x` (`inc_shared_utility` `Util.Json.String`)** : ramener `purjs` Release `b8x` Total sous `iris` (`9.79 s`, cible `~6–7 s`) en éliminant la cascade d'invalidation (`155 -> 37` misses) sans sacrifier la sûreté du cache.
+- [ ] **Wave 2b (JSON / `Argonaut` / FFI contractuels SHA-256)** : intrinsics `Data.Argonaut.Core` / `Data.Int` / `Foreign.Object` (`Object.hasOwn`) + déforestation `Either` / `Array.traverse` + repli contractuel testé (`JsonDecoding` `5.74 -> 2.82 ms`, `JsonTypedAst` `45.49 -> 34.96 ms`), checkpoint natif vérifié et committé.
+- [ ] **Wave 2c (`Either` unboxing inter-procédural & fusion `Object.hasOwn`/`Maybe`/`Either`)** : compagnons internes `$r` avec retour direct non-boxé sur `Right` et classe privée `$runtime.$Left(err)` sur `Left` (réentrant, sûr face aux exceptions et aux `Either` imbriqués, ABI publique `{ tag, _1 }` intacte), tests multi-types dédiés, cible `151/151 < 67.66 ms` (devant JS impératif).
+- [ ] **Wave 3 nocturne (ratios `G/JS`, `μ/JS`, `Q₂/JS`, `G/C`, `Q₄/JS`, budget 2h30–3h30 max, 1 passe générale par cycle + checkpoint)** :
+  - Collections & `Ord`/`Eq` : spécialisation récursive `Ord`/`Eq`, `EnumRegions` (`Leaf`/`Nothing` -> `null`), `ListFusion`.
+  - Records, Generics, Monades, Closures : `RecordBuilder` compile-time, `GenericDeforest`, `EffectDirect` étendu (`traverse`/`for`/`whileE`/`forE`), `StateFusion`/`ReaderT`/`ExceptT`, `LetRecLift`.
+  - Chaînes, Regex, JIT V8/JSC : `StringCursor`, `RegexCursor` (`/y` sticky), `HoistCafs`, `PropPromote`, `ShapeStabilize`, `SmiInt32`, `TailInline`.
+- [ ] **Clôture propre obligatoire** : rebuild final `bin/purjs.js` + `bin/purjs-native`, `npm run check`, `307/307` `tests/passing/` (Node + Bun), 36 suites Registry, parité JS/Natif, `release-smoke`, re-mesures 3 processus `purjs` (`151/151` + `Extended` + `b8x`), régénération des SVG `polypurs-purjs` et des 7 SVG `purjs` + mise à jour sobre de `README.md`, commits propres sur `edge` et `edge-purjs`.
+
 ---
 
 ## Phase 4 : Intégration complète dans `polypurs` (`htdocs/polypurs-purjs`)
