@@ -509,10 +509,7 @@ replaceWithFreshM target replacement = go
     other -> traverseNonShadowed target go other
 
 isPureVal :: SimplifyEnv -> NeutralExpr -> Boolean
-isPureVal env expr = case peel expr of
-  Abs _ _ -> true
-  UncurriedAbs _ _ -> true
-  _ -> not (hasEffects expr) && not (hasLetRec expr) && go expr
+isPureVal env = go
   where
   go (NeutralExpr syntax) = case syntax of
     Var _ -> true

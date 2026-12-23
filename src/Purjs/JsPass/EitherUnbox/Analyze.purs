@@ -2,8 +2,10 @@
 -- | consistency checks for `Purjs.JsPass.EitherUnbox`.
 module Purjs.JsPass.EitherUnbox.Analyze
   ( TopFn
+  , assignUnboxedNames
   , collectTopFns
   , findEligibleFixedPoint
+  , moduleHasEitherCtor
   ) where
 
 import Prelude
@@ -11,6 +13,7 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
+import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
@@ -34,6 +37,7 @@ import Purjs.JsPass.EitherUnbox.Uses
   , collectRetAccumVars
   , isRewritableDispatch
   , matchDirectOrCurriedCall
+  , matchEitherCtor
   , peelCurriedApp
   , peelCurriedCall
   )
@@ -168,18 +172,62 @@ objExpr = case _ of
   JsObjProp _ e -> e
   JsObjSpread e -> e
 
+-- | Fast linear short-circuiting check: `EitherUnbox` can only succeed when
+-- | the module constructs at least one `Left`/`Right` object literal.
+moduleHasEitherCtor :: Array JsStmt -> Boolean
+moduleHasEitherCtor = Array.any checkStmt
+  where
+  checkStmt = case _ of
+    JsConst bs -> Array.any (\(Tuple _ e) -> checkExpr e) (NonEmptyArray.toArray bs)
+    JsLet bs -> Array.any (\(Tuple _ mb) -> maybe false checkExpr mb) (NonEmptyArray.toArray bs)
+    JsExprStmt e -> checkExpr e
+    JsReturn mb -> maybe false checkExpr mb
+    JsIf c t f -> checkExpr c || Array.any checkStmt t || Array.any checkStmt f
+    JsWhile c b -> checkExpr c || Array.any checkStmt b
+    JsFor r ->
+      checkExpr r.initExpr || maybe false (\(Tuple _ e) -> checkExpr e) r.endIdent
+        || checkExpr r.cond
+        || checkExpr r.step
+        || Array.any checkStmt r.body
+    JsForIn r -> checkExpr r.objExpr || Array.any checkStmt r.body
+    _ -> false
+
+  checkExpr e = case matchEitherCtor e of
+    Just _ -> true
+    Nothing -> case e of
+      JsArrow _ b -> Array.any checkStmt b
+      JsArray elems -> Array.any (checkExpr <<< arrExpr) elems
+      JsObject elems -> Array.any (checkExpr <<< objExpr) elems
+      JsProp x _ -> checkExpr x
+      JsIndex a b -> checkExpr a || checkExpr b
+      JsCall fn args -> checkExpr fn || Array.any (checkExpr <<< arrExpr) args
+      JsNew fn args -> checkExpr fn || Array.any (checkExpr <<< arrExpr) args
+      JsUnary _ x -> checkExpr x
+      JsBinary _ a b -> checkExpr a || checkExpr b
+      JsTernary c t f -> checkExpr c || checkExpr t || checkExpr f
+      JsAssign a b -> checkExpr a || checkExpr b
+      JsSeq es -> Array.any checkExpr es
+      JsPure x -> checkExpr x
+      JsComment _ x -> checkExpr x
+      JsRuntimeCall _ args -> Array.any checkExpr args
+      _ -> false
+
 findEligibleFixedPoint
-  :: Set JsIdent -> Map JsIdent CurriedInfo -> Array TopFn -> Map JsIdent FnInfo
-findEligibleFixedPoint allNames curried topFns =
+  :: Map JsIdent CurriedInfo -> Array TopFn -> Map JsIdent FnInfo
+findEligibleFixedPoint curried topFns =
   let
     mkInfo tf = Tuple tf.fnId
-      { unboxedId: pickUnboxedName allNames tf.fnId
+      { unboxedId: JsGenIdent ""
       , arity: Array.length tf.params
       , cbParams: tf.candCbParams
       }
     converged = iteratePrune curried topFns (Map.fromFoldable (map mkInfo topFns))
   in
     if hasAnyEitherCtor topFns converged then converged else Map.empty
+
+assignUnboxedNames :: Set JsIdent -> Map JsIdent FnInfo -> Map JsIdent FnInfo
+assignUnboxedNames allNames =
+  mapWithIndex (\fnId info -> info { unboxedId = pickUnboxedName allNames fnId })
 
 pickUnboxedName :: Set JsIdent -> JsIdent -> JsIdent
 pickUnboxedName used fnId = go 0

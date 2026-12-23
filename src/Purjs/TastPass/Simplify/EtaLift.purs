@@ -53,7 +53,16 @@ etaLiftGroups = map \g -> g
   }
 
 etaLiftBranchAbs :: NeutralExpr -> NeutralExpr
-etaLiftBranchAbs root = go 2 (maxLevel root + 1) root
+etaLiftBranchAbs root = case peelNestedAbs root of
+  Just { params, body } | isLiftableBody body ->
+    let
+      nextLvl = maxLevel root + 1
+      sLvl = Level nextLvl
+      liftedBody = stripLeadingParam sLvl body
+      lifted1 = NeutralExpr (Abs (NEA.snoc params (Tuple (Just (Ident "$st")) sLvl)) liftedBody)
+    in
+      go 1 (nextLvl + 1) lifted1
+  _ -> root
   where
   go remaining nextLvl expr
     | remaining <= 0 = expr

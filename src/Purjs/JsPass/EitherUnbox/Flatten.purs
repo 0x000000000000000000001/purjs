@@ -58,19 +58,24 @@ inlineCurriedPartialAliases curried
           | ix >= len = acc
           | otherwise = case A.index stmts ix of
               Nothing -> acc
-              Just stmt -> case matchAlias stmt (A.drop (ix + 1) stmts) of
+              Just stmt -> case matchAlias stmt (ix + 1) stmts of
                 Just rewritten -> acc <> rewriteBlock rewritten
                 Nothing -> go (ix + 1) (A.snoc acc stmt)
 
-      matchAlias stmt rest = case stmt of
+      matchAlias stmt nextIx stmts = case stmt of
         JsConst bs
           | [ Tuple id rhs ] <- NEA.toArray bs
           , Just part <- peelCurriedCall curried rhs
-          , A.length part.args < part.arity
-          , countLocalRefsStmts id rest == 1
-          , not (usedInLoopOrArrow id rest)
-          , Set.isEmpty (Set.intersection (allBoundInStmts rest) (localRefsInExpr rhs)) ->
-              Just (substStmts id rhs rest)
+          , A.length part.args < part.arity ->
+              let
+                rest = A.drop nextIx stmts
+              in
+                if
+                  countLocalRefsStmts id rest == 1
+                    && not (usedInLoopOrArrow id rest)
+                    && Set.isEmpty (Set.intersection (allBoundInStmts rest) (localRefsInExpr rhs)) then
+                  Just (substStmts id rhs rest)
+                else Nothing
         _ -> Nothing
 
 usedInLoopOrArrow :: JsIdent -> Array JsStmt -> Boolean

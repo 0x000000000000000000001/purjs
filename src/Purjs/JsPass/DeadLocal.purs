@@ -28,11 +28,18 @@ run = mapBlocksBottomUp false elimBlock
 
 elimBlock :: Array JsStmt -> Array JsStmt
 elimBlock stmts =
-  let
-    res = foldr step { used: Set.empty :: Set JsIdent, out: [] } stmts
-  in
-    Array.reverse res.out
+  if not (Array.any isDropCandidate stmts) then stmts
+  else
+    let
+      res = foldr step { used: Set.empty :: Set JsIdent, out: [] } stmts
+    in
+      Array.reverse res.out
   where
+  isDropCandidate = case _ of
+    JsConst _ -> true
+    JsExprStmt _ -> true
+    _ -> false
+
   step stmt acc = case stmt of
     JsConst bs ->
       let

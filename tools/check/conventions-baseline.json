@@ -11,7 +11,7 @@
     "src/Purjs/JsPass/AstUtil.purs": 469,
     "src/Purjs/JsPass/TcoRecordOpt.purs": 746,
     "src/Purjs/Printer.purs": 916,
-    "src/Purjs/TastPass/Simplify.purs": 539
+    "src/Purjs/TastPass/Simplify.purs": 536
   },
   "functions": {
     "src/Main/Generate.purs::generateUncached": 64,
@@ -31,7 +31,7 @@
     "src/Purjs/Foreign/Contracts.purs::sha256K": 67,
     "src/Purjs/JsAst/Names.purs::reservedNames": 124,
     "src/Purjs/JsPass/AstUtil.purs::substStmts": 79,
-    "src/Purjs/JsPass/IifeSimplify.purs::inlineTailLocalCalls": 64,
+    "src/Purjs/JsPass/IifeSimplify.purs::inlineTailLocalCalls": 62,
     "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 162,
     "src/Purjs/JsPass/TcoRecordOpt.purs::verifySafeUsage": 106,
     "src/Purjs/Printer.purs::printExpr": 102,

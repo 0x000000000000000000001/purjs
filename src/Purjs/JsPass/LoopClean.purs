@@ -30,16 +30,87 @@ import Purjs.JsPass.AstUtil
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false cleanBlock
+run = map cleanTopStmt
+  where
+  cleanTopStmt stmt
+    | not (stmtNeedsClean stmt) = stmt
+    | otherwise =
+        let
+          mutated = mutatedVarsInStmts [ stmt ]
+        in
+          case mapBlocksBottomUp false (cleanBlock mutated) [ stmt ] of
+            [ s' ] -> s'
+            _ -> stmt
 
-cleanBlock :: Array JsStmt -> Array JsStmt
-cleanBlock stmts =
+stmtNeedsClean :: JsStmt -> Boolean
+stmtNeedsClean = case _ of
+  JsIf _ _ _ -> true
+  JsWhile _ _ -> true
+  JsFor _ -> true
+  JsForIn _ -> true
+  JsConst bs -> Array.any (\(Tuple _ e) -> exprHasControlOrFail e) (NonEmptyArray.toArray bs)
+  JsLet bs -> Array.any
+    ( \(Tuple _ mb) -> case mb of
+        Just e -> exprHasControlOrFail e
+        Nothing -> false
+    )
+    (NonEmptyArray.toArray bs)
+  JsExprStmt e -> exprHasControlOrFail e
+  JsReturn (Just e) -> exprHasControlOrFail e
+  _ -> false
+  where
+  exprHasControlOrFail = case _ of
+    JsRuntimeCall "fail" [] -> true
+    JsArrow _ b -> Array.any stmtNeedsClean b || Array.length b > 1
+    JsArray es -> Array.any (exprHasControlOrFail <<< arrE) es
+    JsObject es -> Array.any (exprHasControlOrFail <<< objE) es
+    JsProp e _ -> exprHasControlOrFail e
+    JsIndex a b -> exprHasControlOrFail a || exprHasControlOrFail b
+    JsCall fn args -> exprHasControlOrFail fn || Array.any (exprHasControlOrFail <<< arrE) args
+    JsNew fn args -> exprHasControlOrFail fn || Array.any (exprHasControlOrFail <<< arrE) args
+    JsUnary _ e -> exprHasControlOrFail e
+    JsBinary _ a b -> exprHasControlOrFail a || exprHasControlOrFail b
+    JsTernary c t f -> exprHasControlOrFail c || exprHasControlOrFail t || exprHasControlOrFail f
+    JsAssign a b -> exprHasControlOrFail a || exprHasControlOrFail b
+    JsSeq es -> Array.any exprHasControlOrFail es
+    JsPure e -> exprHasControlOrFail e
+    JsComment _ e -> exprHasControlOrFail e
+    JsRuntimeCall _ args -> Array.any exprHasControlOrFail args
+    _ -> false
+
+  arrE = case _ of
+    JsArrayVal e -> e
+    JsArraySpread e -> e
+
+  objE = case _ of
+    JsObjProp _ e -> e
+    JsObjSpread e -> e
+
+cleanBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
+cleanBlock mutated stmts =
   let
-    mutated = mutatedVarsInStmts stmts
-    folded = foldKnownGuards mutated Map.empty stmts
-    pruned = trimDeadAfterTransfer folded
+    folded =
+      if Array.any needsGuardFold stmts then foldKnownGuards mutated Map.empty stmts
+      else stmts
+    pruned =
+      if Array.length folded <= 1 then folded
+      else trimDeadAfterTransfer folded
   in
-    map cleanLoopStmt pruned
+    if Array.any isLoopStmt pruned then map cleanLoopStmt pruned
+    else pruned
+  where
+  needsGuardFold = case _ of
+    JsIf _ _ _ -> true
+    JsConst bs -> case NonEmptyArray.toArray bs of
+      [ Tuple _ (JsRuntimeCall "fail" []) ] -> true
+      _ -> false
+    _ -> false
+
+  isLoopStmt = case _ of
+    JsWhile _ _ -> true
+    JsFor _ -> true
+    JsForIn _ -> true
+    _ -> false
 
 type GuardState =
   { constInts :: Map.Map JsIdent Int

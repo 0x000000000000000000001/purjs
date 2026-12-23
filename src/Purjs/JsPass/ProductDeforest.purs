@@ -58,22 +58,35 @@ rewriteBlock stmts = go 0 []
     | ix >= len = acc
     | otherwise = case Array.index stmts ix of
         Nothing -> acc
-        Just stmt ->
-          let
-            rest = Array.drop (ix + 1) stmts
-            ops =
-              { onlySafe: onlySafeFieldReads false
-              , countReads: countFieldReads
-              , rewriteReads: rewriteFieldReads false
-              }
-            mbRewritten =
-              matchPureObjSpreadAlias stmt rest
-                <|> matchTernaryRecordScalarize ops stmt rest
-                <|> tryDeforestProduct stmt rest
-          in
-            case mbRewritten of
-              Just rewritten -> acc <> rewriteBlock rewritten
-              Nothing -> go (ix + 1) (Array.snoc acc stmt)
+        Just stmt
+          | not (isCandidateConst stmt) -> go (ix + 1) (Array.snoc acc stmt)
+          | otherwise ->
+              let
+                rest = Array.drop (ix + 1) stmts
+                ops =
+                  { onlySafe: onlySafeFieldReads false
+                  , countReads: countFieldReads
+                  , rewriteReads: rewriteFieldReads false
+                  }
+                mbRewritten =
+                  matchPureObjSpreadAlias stmt rest
+                    <|> matchTernaryRecordScalarize ops stmt rest
+                    <|> tryDeforestProduct stmt rest
+              in
+                case mbRewritten of
+                  Just rewritten -> acc <> rewriteBlock rewritten
+                  Nothing -> go (ix + 1) (Array.snoc acc stmt)
+
+isCandidateConst :: JsStmt -> Boolean
+isCandidateConst = case _ of
+  JsConst bs | [ Tuple _ rhs ] <- NonEmptyArray.toArray bs -> case rhs of
+    JsObject _ -> true
+    JsTernary _ (JsObject _) _ -> true
+    JsTernary _ _ (JsObject _) -> true
+    JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args ->
+      SCU.take 1 ctorName == "$" && not (Array.null args)
+    _ -> false
+  _ -> false
 
 tryDeforestProduct :: JsStmt -> Array JsStmt -> Maybe (Array JsStmt)
 tryDeforestProduct stmt rest = case matchProductBind stmt of

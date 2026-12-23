@@ -66,19 +66,18 @@ matchPureObjSpreadAlias stmt rest = case stmt of
     | [ Tuple id (JsObject [ JsObjSpread src@(JsVar (Qualified Nothing srcId)) ]) ] <-
         NonEmptyArray.toArray bs
     , id /= srcId
-    , not (Set.member srcId (allBoundInStmts rest))
-    , onlySafeShallowReads id srcId rest ->
+    , onlySafeShallowReads id srcId rest
+    , not (Set.member srcId (allBoundInStmts rest)) ->
         Just (substStmts id src rest)
   JsConst bs
     | [ Tuple id rhs@(JsObject elems) ] <- NonEmptyArray.toArray bs
-    , Array.all isPureObjProp elems ->
+    , Array.all isPureObjProp elems
+    , countSpreadOnlyRefs id rest == 1 ->
         let
           innerBound = allBoundInStmts rest
           captured = not (Set.isEmpty (Set.intersection innerBound (localRefsInExpr rhs)))
-          cnt = countSpreadOnlyRefs id rest
         in
-          if not captured && cnt == 1 then
-            Just (substStmts id rhs rest)
+          if not captured then Just (substStmts id rhs rest)
           else Nothing
   _ -> Nothing
   where

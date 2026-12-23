@@ -71,20 +71,12 @@ foldBinary :: JsBinaryOp -> JsExpr -> JsExpr -> JsExpr
 foldBinary op a b = case op of
   JsNotEq | isNothingExpr a && isNothingExpr b -> JsBool false
   JsEq | isNothingExpr a && isNothingExpr b -> JsBool true
-  JsAdd -> foldStringAdd a b
+  JsAdd -> case a, b of
+    JsString s1, JsString s2 -> JsString (s1 <> s2)
+    JsString s1, JsBinary JsAdd (JsString s2) x -> JsBinary JsAdd (JsString (s1 <> s2)) x
+    JsBinary JsAdd x (JsString s1), JsString s2 -> JsBinary JsAdd x (JsString (s1 <> s2))
+    _, _ -> JsBinary JsAdd a b
   _ -> JsBinary op a b
-
-foldStringAdd :: JsExpr -> JsExpr -> JsExpr
-foldStringAdd a b = case a of
-  JsString s1 -> case b of
-    JsString s2 -> JsString (s1 <> s2)
-    JsBinary JsAdd (JsString "") x -> JsBinary JsAdd (JsString s1) x
-    JsBinary JsAdd (JsString s2) x -> JsBinary JsAdd (JsString (s1 <> s2)) x
-    _ -> JsBinary JsAdd a b
-  JsBinary JsAdd x (JsString s1) -> case b of
-    JsString s2 -> JsBinary JsAdd x (JsString (s1 <> s2))
-    _ -> JsBinary JsAdd a b
-  _ -> JsBinary JsAdd a b
 
 isNothingExpr :: JsExpr -> Boolean
 isNothingExpr = case _ of
@@ -117,16 +109,34 @@ stmtsToExpr stmts = case Array.uncons stmts of
   _ -> Nothing
 
 flattenBlock :: Array JsStmt -> Array JsStmt
-flattenBlock stmts =
-  let
-    initDecls = declaredInStmts stmts
-    initUsed = Set.union initDecls (Set.union (allDeclaredInStmts stmts) (localRefsInStmts stmts))
-    suffixRefs = buildSuffixRefs (map localRefsInStmt stmts)
-    res = foldlWithIndex (flattenStep suffixRefs)
-      { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
-      stmts
-  in
-    inlineTailLocalCalls res.out
+flattenBlock stmts
+  | not (hasFlattenableIife stmts) = inlineTailLocalCalls stmts
+  | otherwise =
+      let
+        initDecls = declaredInStmts stmts
+        initUsed = Set.union initDecls
+          (Set.union (allDeclaredInStmts stmts) (localRefsInStmts stmts))
+        suffixRefs = buildSuffixRefs (map localRefsInStmt stmts)
+        res = foldlWithIndex (flattenStep suffixRefs)
+          { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
+          stmts
+      in
+        inlineTailLocalCalls res.out
+
+hasFlattenableIife :: Array JsStmt -> Boolean
+hasFlattenableIife = Array.any case _ of
+  JsReturn (Just e) -> hasDirectIife e
+  JsExprStmt (JsAssign (JsVar (Qualified Nothing _)) (JsCall (JsArrow [] _) [])) -> true
+  JsExprStmt (JsCall (JsArrow [] _) []) -> true
+  JsConst bs | [ Tuple _ rhs ] <- NonEmptyArray.toArray bs -> hasDirectIife rhs
+  _ -> false
+  where
+  hasDirectIife = case _ of
+    JsCall (JsArrow [] _) [] -> true
+    JsBinary _ (JsCall (JsArrow [] _) []) _ -> true
+    JsBinary _ _ (JsCall (JsArrow [] _) []) -> true
+    JsUnary _ (JsCall (JsArrow [] _) []) -> true
+    _ -> false
 
 buildSuffixRefs :: Array (Set.Set JsIdent) -> Array (Set.Set JsIdent)
 buildSuffixRefs refs = go (Array.length refs - 1) [] Set.empty
@@ -142,8 +152,8 @@ buildSuffixRefs refs = go (Array.length refs - 1) [] Set.empty
           go (ix - 1) (Array.cons cur acc) (Set.union r cur)
 
 foldlWithIndex :: forall a b. (Int -> b -> a -> b) -> b -> Array a -> b
-foldlWithIndex f z arr =
-  (foldl (\st el -> { ix: st.ix + 1, acc: f st.ix st.acc el }) { ix: 0, acc: z } arr).acc
+foldlWithIndex f z = _.acc <<< foldl (\st el -> { ix: st.ix + 1, acc: f st.ix st.acc el })
+  { ix: 0, acc: z }
 
 type FlattenAcc =
   { decls :: Set.Set JsIdent
@@ -327,43 +337,36 @@ inlineTailLocalCalls stmts =
   bindParams decls0 used0 params argExprs body0 =
     let
       step acc (Tuple p arg) =
-        if not (Set.member p acc.decls) then
-          { decls: Set.insert p acc.decls
-          , used: Set.insert p acc.used
-          , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p arg)))
-          , body: acc.body
+        let
+          Tuple p' body' =
+            if not (Set.member p acc.decls) then Tuple p acc.body
+            else
+              let
+                fresh = pickFresh acc.used (identToString p <> "$i")
+              in
+                Tuple fresh (substStmts p (JsVar (Qualified Nothing fresh)) acc.body)
+        in
+          { decls: Set.insert p' acc.decls
+          , used: Set.insert p' acc.used
+          , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p' arg)))
+          , body: body'
           }
-        else
-          let
-            p' = pickFresh acc.used (identToString p <> "$i")
-          in
-            { decls: Set.insert p' acc.decls
-            , used: Set.insert p' acc.used
-            , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p' arg)))
-            , body: substStmts p (JsVar (Qualified Nothing p')) acc.body
-            }
       paramRes = foldl step { decls: decls0, used: used0, binds: [], body: body0 }
         (Array.zip params argExprs)
-      body' = renameCollidingDecls paramRes.decls paramRes.used paramRes.body
     in
-      paramRes.binds <> body'
+      paramRes.binds <> renameCollidingDecls paramRes.decls paramRes.used paramRes.body
 
 -- | Strip an optional trailing return from a statement-position IIFE body if
 -- | there are no early returns anywhere before the final statement.
 stripVoidReturn :: Array JsStmt -> Maybe (Array JsStmt)
 stripVoidReturn body = case Array.unsnoc body of
   Nothing -> Just []
-  Just { init, last } ->
-    if hasReturnInStmts init then Nothing
-    else case last of
-      JsReturn Nothing -> Just init
-      JsReturn (Just JsUndefined) -> Just init
-      JsReturn (Just e) ->
-        if isPureExpr e then Just init
-        else Just (Array.snoc init (JsExprStmt e))
-      _ ->
-        if hasReturnInStmts [ last ] then Nothing
-        else Just body
+  Just { init } | hasReturnInStmts init -> Nothing
+  Just { init, last: JsReturn Nothing } -> Just init
+  Just { init, last: JsReturn (Just JsUndefined) } -> Just init
+  Just { init, last: JsReturn (Just e) } ->
+    Just (if isPureExpr e then init else Array.snoc init (JsExprStmt e))
+  Just { last } -> if hasReturnInStmts [ last ] then Nothing else Just body
 
 -- | Rewrite structured tail returns in an IIFE body into assignments `lhs = expr`.
 -- | Early `if (c) { ... return a; }` followed by `tail` is rewritten into

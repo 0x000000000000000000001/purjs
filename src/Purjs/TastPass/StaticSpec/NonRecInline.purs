@@ -3,7 +3,10 @@
 -- | ultra-tiny helpers, and cross-module exported HOFs, plus same-module &
 -- | cross-module static dictionary field projection.
 module Purjs.TastPass.StaticSpec.NonRecInline
-  ( inlineModule
+  ( InlineCandidate
+  , collectCrossCandidates
+  , inlineModule
+  , inlineModulePrepared
   ) where
 
 import Prelude
@@ -66,8 +69,16 @@ type InlineState =
 
 inlineModule :: StaticDicts -> BackendModule -> { module_ :: BackendModule, changed :: Boolean }
 inlineModule dicts mod =
+  inlineModulePrepared dicts (collectCrossCandidates mod.name dicts) mod
+
+inlineModulePrepared
+  :: StaticDicts
+  -> Map (Qualified Ident) InlineCandidate
+  -> BackendModule
+  -> { module_ :: BackendModule, changed :: Boolean }
+inlineModulePrepared dicts crossCands mod =
   let
-    candidates = Map.union (collectLocalCandidates mod) (collectCrossCandidates mod.name dicts)
+    candidates = Map.union (collectLocalCandidates mod) crossCands
     branchProducers = collectBranchProducers mod
     env = { modName: mod.name, dicts, candidates, branchProducers }
   in
@@ -101,8 +112,8 @@ collectBranchProducers mod = foldl addGroup Map.empty mod.bindings
     Let _ _ _ b -> isBranchOfCallbacks b
     _ -> false
 
-buildCandidate :: Int -> NeutralExpr -> Maybe InlineCandidate
-buildCandidate maxNodes expr =
+buildCandidate :: Boolean -> Int -> NeutralExpr -> Maybe InlineCandidate
+buildCandidate allowUltraTiny maxNodes expr =
   if not (bounded maxNodes expr) then Nothing
   else
     let
@@ -118,7 +129,7 @@ buildCandidate maxNodes expr =
             ([ collectAccessedLevels fn.body ] <> map stageAccessed fn.stages)
           calledIndices = indexSet calledLvls fn.params
           dictIndices = indexSet accessedLvls fn.params
-          isUltraTiny = bounded 48 expr
+          isUltraTiny = allowUltraTiny && bounded 32 expr
         in
           if Set.isEmpty calledIndices && Set.isEmpty dictIndices && not isUltraTiny then Nothing
           else
@@ -149,7 +160,7 @@ collectLocalCandidates mod = foldl addGroup Map.empty mod.bindings
     | g.recursive = acc
     | otherwise = foldl addBinding acc g.bindings
 
-  addBinding acc (Tuple ident expr) = case buildCandidate Budget.proofNodes expr of
+  addBinding acc (Tuple ident expr) = case buildCandidate true Budget.proofNodes expr of
     Just cand -> Map.insert (Qualified (Just mod.name) ident) cand acc
     Nothing -> acc
 
@@ -160,7 +171,7 @@ collectCrossCandidates ownMod dicts =
   addEntry acc (Tuple q@(Qualified (Just m) _) _)
     | m == ownMod = acc
     | Just expr <- lookupExportedInl dicts q
-    , Just cand <- buildCandidate 96 expr =
+    , Just cand <- buildCandidate false 64 expr =
         Map.insert q cand acc
     | otherwise = acc
   addEntry acc _ = acc

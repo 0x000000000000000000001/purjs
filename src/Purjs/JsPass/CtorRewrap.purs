@@ -31,7 +31,15 @@ import Purjs.JsAst
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = rwStmts emptyFacts
+run = map rwTopStmt
+  where
+  rwTopStmt stmt
+    | not (stmtHasGuard stmt) = stmt
+    | otherwise =
+        let
+          mutated = assignedInStmts [ stmt ]
+        in
+          rwStmt { known: Map.empty, aliases: Map.empty, mutated } stmt
 
 data Path
   = PathVar JsIdent
@@ -50,10 +58,8 @@ derive instance Eq ProvenCtor
 type Facts =
   { known :: Map Path ProvenCtor
   , aliases :: Map JsIdent Path
+  , mutated :: Set JsIdent
   }
-
-emptyFacts :: Facts
-emptyFacts = { known: Map.empty, aliases: Map.empty }
 
 pathRoot :: Path -> JsIdent
 pathRoot = case _ of
@@ -61,19 +67,24 @@ pathRoot = case _ of
   PathField1 p -> pathRoot p
 
 pruneVars :: Set JsIdent -> Facts -> Facts
-pruneVars dirty f =
-  { known: Map.filterKeys (\p -> not (Set.member (pathRoot p) dirty)) f.known
-  , aliases: Map.filterWithKey
-      (\k p -> not (Set.member k dirty) && not (Set.member (pathRoot p) dirty))
-      f.aliases
-  }
+pruneVars dirty f
+  | Set.isEmpty dirty || (Map.isEmpty f.known && Map.isEmpty f.aliases) = f
+  | otherwise =
+      f
+        { known = Map.filterKeys (\p -> not (Set.member (pathRoot p) dirty)) f.known
+        , aliases = Map.filterWithKey
+            (\k p -> not (Set.member k dirty) && not (Set.member (pathRoot p) dirty))
+            f.aliases
+        }
 
 resolvePath :: Facts -> JsExpr -> Maybe Path
 resolvePath f = case _ of
-  JsVar (Qualified Nothing id) ->
-    case Map.lookup id f.aliases of
-      Just p -> Just p
-      Nothing -> Just (PathVar id)
+  JsVar (Qualified Nothing id)
+    | Set.member id f.mutated -> Nothing
+    | otherwise ->
+        case Map.lookup id f.aliases of
+          Just p -> Just p
+          Nothing -> Just (PathVar id)
   JsProp e "_1" -> PathField1 <$> resolvePath f e
   _ -> Nothing
 
@@ -83,12 +94,7 @@ pathToExpr = case _ of
   PathField1 p -> JsProp (pathToExpr p) "_1"
 
 rwStmts :: Facts -> Array JsStmt -> Array JsStmt
-rwStmts facts0 stmts =
-  let
-    dirty = assignedInStmts stmts
-    baseFacts = pruneVars dirty facts0
-  in
-    go baseFacts 0 []
+rwStmts facts0 stmts = go facts0 0 []
   where
   len = A.length stmts
 
@@ -109,7 +115,8 @@ extendAlias facts = case _ of
     let
       f1 = pruneVars (Set.singleton id) facts
     in
-      case resolvePath f1 rhs of
+      if Set.member id f1.mutated then f1
+      else case resolvePath f1 rhs of
         Just p | pathRoot p /= id -> f1 { aliases = Map.insert id p f1.aliases }
         _ -> f1
   JsConst bs ->
@@ -133,13 +140,10 @@ rwStmt facts = case _ of
     in
       JsIf cond' (rwStmts tFacts t) (rwStmts facts f)
   JsWhile c b ->
-    let
-      f' = pruneVars (assignedInStmts b) facts
-    in
-      JsWhile (rwExpr f' c) (rwStmts f' b)
+    JsWhile (rwExpr facts c) (rwStmts facts b)
   JsFor r ->
     let
-      f' = pruneVars (Set.insert r.initIdent (assignedInStmts r.body)) facts
+      f' = pruneVars (Set.singleton r.initIdent) facts
     in
       JsFor
         ( r
@@ -152,7 +156,7 @@ rwStmt facts = case _ of
         )
   JsForIn r ->
     let
-      f' = pruneVars (Set.insert r.keyIdent (assignedInStmts r.body)) facts
+      f' = pruneVars (Set.singleton r.keyIdent) facts
     in
       JsForIn (r { objExpr = rwExpr facts r.objExpr, body = rwStmts f' r.body })
   other -> other
@@ -235,6 +239,56 @@ isNothingRef :: JsExpr -> Boolean
 isNothingRef = case _ of
   JsVar (Qualified (Just (ModuleName "Data.Maybe")) (JsUserIdent (Ident "Nothing"))) -> true
   _ -> false
+
+stmtHasGuard :: JsStmt -> Boolean
+stmtHasGuard = case _ of
+  JsConst bs -> A.any (\(Tuple _ e) -> exprHasGuard e) (NEA.toArray bs)
+  JsLet bs -> A.any (\(Tuple _ mb) -> maybe false exprHasGuard mb) (NEA.toArray bs)
+  JsExprStmt e -> exprHasGuard e
+  JsReturn mb -> maybe false exprHasGuard mb
+  JsIf c t f -> isGuardCond c || exprHasGuard c || A.any stmtHasGuard t || A.any stmtHasGuard f
+  JsWhile c b -> exprHasGuard c || A.any stmtHasGuard b
+  JsFor r ->
+    exprHasGuard r.initExpr
+      || maybe false (\(Tuple _ e) -> exprHasGuard e) r.endIdent
+      || exprHasGuard r.cond
+      || exprHasGuard r.step
+      || A.any stmtHasGuard r.body
+  JsForIn r -> exprHasGuard r.objExpr || A.any stmtHasGuard r.body
+  _ -> false
+  where
+  isGuardCond = case _ of
+    JsBinary JsNotEq lhs rhs -> isNothingRef lhs || isNothingRef rhs
+    JsBinary JsEq (JsProp _ "tag") tagE -> case matchEitherTagExpr tagE of
+      Just _ -> true
+      Nothing -> false
+    _ -> false
+
+  exprHasGuard = case _ of
+    JsTernary c t f -> isGuardCond c || exprHasGuard c || exprHasGuard t || exprHasGuard f
+    JsArrow _ b -> A.any stmtHasGuard b
+    JsArray es -> A.any (exprHasGuard <<< arrE) es
+    JsObject es -> A.any (exprHasGuard <<< objE) es
+    JsProp e _ -> exprHasGuard e
+    JsIndex a b -> exprHasGuard a || exprHasGuard b
+    JsCall fn args -> exprHasGuard fn || A.any (exprHasGuard <<< arrE) args
+    JsNew fn args -> exprHasGuard fn || A.any (exprHasGuard <<< arrE) args
+    JsUnary _ e -> exprHasGuard e
+    JsBinary _ a b -> exprHasGuard a || exprHasGuard b
+    JsAssign a b -> exprHasGuard a || exprHasGuard b
+    JsSeq es -> A.any exprHasGuard es
+    JsPure e -> exprHasGuard e
+    JsComment _ e -> exprHasGuard e
+    JsRuntimeCall _ args -> A.any exprHasGuard args
+    _ -> false
+
+  arrE = case _ of
+    JsArrayVal e -> e
+    JsArraySpread e -> e
+
+  objE = case _ of
+    JsObjProp _ e -> e
+    JsObjSpread e -> e
 
 assignedInStmts :: Array JsStmt -> Set JsIdent
 assignedInStmts = foldl goStmt Set.empty

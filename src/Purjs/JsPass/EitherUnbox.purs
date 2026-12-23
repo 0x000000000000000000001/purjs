@@ -29,8 +29,10 @@ import Purjs.JsAst
 import Purjs.JsPass.AstUtil (declaredInStmts, localRefsInStmts)
 import Purjs.JsPass.EitherUnbox.Analyze
   ( TopFn
+  , assignUnboxedNames
   , collectTopFns
   , findEligibleFixedPoint
+  , moduleHasEitherCtor
   )
 import Purjs.JsPass.EitherUnbox.Flatten (inlineCurriedPartialAliases)
 import Purjs.JsPass.EitherUnbox.Rewrite (rewriteBoxedCallSites, rewriteStmts)
@@ -46,23 +48,29 @@ import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts0 =
-  let
-    curried = collectCurriedWrappers stmts0
-    stmts = inlineCurriedPartialAliases curried stmts0
-    topFns = collectTopFns stmts
-  in
-    if Array.null topFns then stmts0
-    else
+run stmts0
+  | not (moduleHasEitherCtor stmts0) = stmts0
+  | otherwise =
       let
-        allNames = Set.unions
-          [ declaredInStmts stmts, allBoundInStmts stmts, localRefsInStmts stmts ]
-        eligible0 = findEligibleFixedPoint allNames curried topFns
-        usedSet = collectInternalEitherCallTargets eligible0 curried stmts
-        eligible = Map.filterKeys (\k -> Set.member k usedSet) eligible0
+        curried = collectCurriedWrappers stmts0
+        stmts = inlineCurriedPartialAliases curried stmts0
+        topFns = collectTopFns stmts
       in
-        if Map.isEmpty eligible then stmts0
-        else emitWithUnboxed eligible curried topFns stmts
+        if Array.null topFns then stmts0
+        else
+          let
+            eligible0 = findEligibleFixedPoint curried topFns
+            usedSet = collectInternalEitherCallTargets eligible0 curried stmts
+            eligibleRaw = Map.filterKeys (\k -> Set.member k usedSet) eligible0
+          in
+            if Map.isEmpty eligibleRaw then stmts0
+            else
+              let
+                allNames = Set.unions
+                  [ declaredInStmts stmts, allBoundInStmts stmts, localRefsInStmts stmts ]
+                eligible = assignUnboxedNames allNames eligibleRaw
+              in
+                emitWithUnboxed eligible curried topFns stmts
 
 emitWithUnboxed
   :: Map JsIdent FnInfo

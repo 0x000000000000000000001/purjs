@@ -220,7 +220,7 @@ addExportedInl modName privateNames acc ident expr
   | (Map.member modName knownRegistryContracts && modName /= ModuleName "Data.Show")
       || modName == ModuleName "Effect"
       || modName == ModuleName "Control.Monad.ST.Internal" = acc
-  | bounded 96 expr
+  | bounded 64 expr
   , Set.isEmpty (freeLevels expr)
   , not (hasEffects expr)
   , not (hasLetRec expr)
@@ -238,7 +238,7 @@ addExportedInl modName privateNames acc ident expr
         accessed = Set.unions ([ collectAccessedLevels fn.body ] <> map stageAccessed fn.stages)
         hasParamUse = A.any (\(Tuple _ l) -> Set.member l called || Set.member l accessed) fn.params
       in
-        if k >= 1 && k <= 6 && (hasParamUse || bounded 48 expr) then
+        if k >= 1 && k <= 6 && hasParamUse then
           Map.insert (Qualified (Just modName) ident)
             { frames: [], props: [ Prop inlEntryKey expr ] }
             acc

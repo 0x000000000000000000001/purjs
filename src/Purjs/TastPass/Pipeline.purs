@@ -43,7 +43,7 @@ optimizeModule pureFfi pureArities crossDicts mod0 =
       if moduleNeedsPreSimplify pureFfi mGen then
         Simplify.optimize pureFfi pureArities mGen
       else mGen
-    r3 = runStaticFixpoint 6 pureFfi pureArities crossDicts m2
+    r3 = runStaticFixpoint 6 pureFfi pureArities (StaticSpec.prepareCross m2.name crossDicts) m2
       (Set.union r1.privateNames r2.privateNames)
     exportedDicts = collectExportedStaticDicts r3.privateNames r3.module_
   in
@@ -56,15 +56,15 @@ runStaticFixpoint
   :: Int
   -> PureFfiMap
   -> Map (Qualified Ident) Int
-  -> StaticDicts
+  -> StaticSpec.PreparedCross
   -> BackendModule
   -> Set Ident
   -> { module_ :: BackendModule, privateNames :: Set Ident }
-runStaticFixpoint remaining pureFfi pureArities crossDicts mod privs
+runStaticFixpoint remaining pureFfi pureArities prep mod privs
   | remaining <= 0 = { module_: mod, privateNames: privs }
   | otherwise =
       let
-        specRes = StaticSpec.optimize crossDicts mod
+        specRes = StaticSpec.optimizePrepared prep mod
         privs' = Set.union privs specRes.privateNames
       in
         if not specRes.changed then
@@ -73,4 +73,4 @@ runStaticFixpoint remaining pureFfi pureArities crossDicts mod privs
           let
             simplified = Simplify.optimize pureFfi pureArities specRes.module_
           in
-            runStaticFixpoint (remaining - 1) pureFfi pureArities crossDicts simplified privs'
+            runStaticFixpoint (remaining - 1) pureFfi pureArities prep simplified privs'

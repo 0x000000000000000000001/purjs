@@ -4,7 +4,9 @@
 -- | on loop-invariant static dictionary, dict-field, pure primitive, closed
 -- | record literal, or closed lambda parameters into private worker copies.
 module Purjs.TastPass.StaticSpec.RecSpec
-  ( specializeModule
+  ( collectCrossRecCandidates
+  , specializeModule
+  , specializeModulePrepared
   ) where
 
 import Prelude
@@ -53,8 +55,16 @@ specializeModule
   -> BackendModule
   -> { result :: Result, changed :: Boolean }
 specializeModule dicts mod =
+  specializeModulePrepared dicts (collectCrossRecCandidates mod.name dicts) mod
+
+specializeModulePrepared
+  :: StaticDicts
+  -> Map (Qualified Ident) RecCandidate
+  -> BackendModule
+  -> { result :: Result, changed :: Boolean }
+specializeModulePrepared dicts crossRecCands mod =
   let
-    recCands = Map.union (collectLocalRecCandidates mod) (collectCrossRecCandidates mod.name dicts)
+    recCands = Map.union (collectLocalRecCandidates mod) crossRecCands
   in
     if Map.isEmpty recCands then
       { result: { module_: mod, privateNames: Set.empty }, changed: false }
