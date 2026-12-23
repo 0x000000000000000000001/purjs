@@ -2,6 +2,19 @@
 
 All notable changes to `purjs` are documented in this file.
 
+## [1.0.1] - 2026-12-23
+
+- **Soundness fixes uncovered by upstream Registry suites (`bin/modtest`) and full compiler builds (`phpurs`, `gopurs`, `b8x`):**
+  - `Purjs.CodeGen.ArrayLoops.Sort`: guard non-primitive `Array.prototype.sort` when arrays contain `undefined` (ES2019 skips the comparator for `undefined` elements, fixing `arrays` `UndefinedOr` sorting while keeping primitive sorts zero-overhead).
+  - `Purjs.CodeGen.TailBool`: desugar short-circuit `&&` and `||` in recursive tail positions into branches before TCO analysis, preventing stack overflows on long recursive equality/predicate chains (`lists`, `catenable-lists`) in both Release and `--dev`.
+  - `Purjs.TastPass.StaticSpec`: prevent `peelStagedFn` from merging `UncurriedAbs` (`Fn2`..`Fn10`) into curried staged lambdas during cross-module inlining (`parsing`).
+  - `Purjs.JsAst.Names` (`isCtorHelperName`), `ProductDeforest`, `MaybeDeforest`, `TcoRecordOpt`: restrict `$Ctor` helper recognition to `ProperName` helpers (`$Upper...`) so hoisted lowercase callbacks (`$tf`) are never mistaken for constructors (`phpurs`).
+  - `Purjs.JsPass.TcoRecordOpt` (`Shape`): guard loop-exit value reconstruction on opaque ADT/sum-type parameters (`Maybe`, `List`, heterogeneous tagged sums) so entry constructors like `Nothing` or `Nil` are never reconstructed from back-edge shapes (`gopurs`, `Data.List`).
+- **Upstream Registry test harness (`bin/modtest`) & CI:**
+  - Added `bin/modtest` (`tools/test/modtest-runner.mjs` + `tools/test/modtest-manifest.json`), running 40 complete upstream PureScript Registry test suites pinned to `77.10.1` (zero `purjs-*` forks) in Release and `--dev` across Node and Bun, wired as a 4-shard `upstream-modtest` job in `.github/workflows/check.yml`.
+- **Publishing reliability:**
+  - Increased npm CDN propagation wait timeout in `.github/workflows/publish.yml` to 600 s.
+
 ## [1.0.0] - 2026-12-23
 
 - Autonomous PureScript-to-ES2022+ JavaScript compiler embedding `mu`, our TAST fork of `purescript-backend-optimizer`, and JIT-oriented ES2022+ codegen, shipping both a standalone native binary (`purjs-native`, compiled to Rust via `purust`) and a byte-identical Node.js host (`bin/purjs.js`).

@@ -116,7 +116,7 @@ generate cfg = do
             Array.mapWithIndex (\i (Module m) -> Tuple (unwrap m.name) i) modArr
           moduleInputs = Array.mapWithIndex (toModuleInput indexByName) modArr
           cacheCtx =
-            { purjsVersion: "1.0.0"
+            { purjsVersion: "1.0.1"
             , outputDir: opts.outputDir
             , emitModular
             , emitBundle
