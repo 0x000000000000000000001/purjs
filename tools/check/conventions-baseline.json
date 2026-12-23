@@ -11,7 +11,7 @@
     "src/Purjs/JsPass/AstUtil.purs": 469,
     "src/Purjs/JsPass/TcoRecordOpt.purs": 746,
     "src/Purjs/Printer.purs": 916,
-    "src/Purjs/TastPass/Simplify.purs": 555
+    "src/Purjs/TastPass/Simplify.purs": 550
   },
   "functions": {
     "src/Main/Generate.purs::generateUncached": 64,

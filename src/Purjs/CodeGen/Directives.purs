@@ -22,7 +22,7 @@ import PureScript.Backend.Optimizer.Directives (parseDirectiveFile)
 import PureScript.Backend.Optimizer.Semantics (EvalRef(..), InlineDirectiveMap)
 
 purjsDirectivesHash :: String
-purjsDirectivesHash = sha256Utf8 ("purjs-directives-v4\n" <> purjsOverrideDirectives)
+purjsDirectivesHash = sha256Utf8 ("purjs-directives-v5\n" <> purjsOverrideDirectives)
 
 loadPurjsDirectives :: Aff InlineDirectiveMap
 loadPurjsDirectives = do

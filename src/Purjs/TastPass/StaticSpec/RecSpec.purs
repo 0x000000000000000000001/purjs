@@ -1,7 +1,8 @@
 -- | Self-recursive static-parameter worker-wrapper specialization.
--- | Specializes self-recursive top-level bindings on loop-invariant static
--- | dictionary (same-module or cross-module), closed record literal, or closed
--- | lambda parameters into private worker-wrapper copies.
+-- | Specializes both same-module and cross-module self-recursive top-level
+-- | bindings (curried `Abs`/`App` and uncurried `UncurriedAbs`/`UncurriedApp`)
+-- | on loop-invariant static dictionary, dict-field, pure primitive, closed
+-- | record literal, or closed lambda parameters into private worker copies.
 module Purjs.TastPass.StaticSpec.RecSpec
   ( specializeModule
   ) where
@@ -11,7 +12,7 @@ import Prelude
 import Control.Monad.State (State, evalState, get, modify_, runState)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
-import Data.Foldable (all, any, foldl, foldr)
+import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
@@ -23,28 +24,21 @@ import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.TastPass.Common.Freshen (freshenBindersM)
 import Purjs.TastPass.Common.Names (freshPrefixFor)
-import Purjs.TastPass.Common.NeutralExpr (Binder, bounded, collectFlatApps, local, peel)
-import Purjs.TastPass.Common.Scope (freeLevels, maxLevel, replaceLevelWithExpr)
+import Purjs.TastPass.Common.NeutralExpr (Binder, bounded, collectFlatApps, peel)
+import Purjs.TastPass.Common.Scope (maxLevel, replaceLevelWithExpr)
 import Purjs.TastPass.Protocol (Result)
-import Purjs.TastPass.StaticSpec.Support
-  ( ParamStage(..)
-  , StagedFn
-  , StaticDicts
-  , hasEffects
-  , hasLetRec
-  , isStaticDictRef
-  , peelStagedFn
+import Purjs.TastPass.StaticSpec.RecAnalysis
+  ( RecCandidate
+  , analyzeRec
+  , cacheKey
+  , isPrimOrdApp
+  , isRecSpecArg
   )
+import Purjs.TastPass.StaticSpec.Support (ParamStage(..), StaticDicts, lookupExportedRec)
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup, BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName, Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName, Qualified(..))
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
-import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..))
-
-type RecCandidate =
-  { ident :: Ident
-  , fn :: StagedFn
-  , invariantIndices :: Array Int
-  }
+import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendSyntax(..))
 
 type SpecState =
   { workers :: Array (BackendBindingGroup Ident NeutralExpr)
@@ -60,7 +54,7 @@ specializeModule
   -> { result :: Result, changed :: Boolean }
 specializeModule dicts mod =
   let
-    recCands = collectRecCandidates mod
+    recCands = Map.union (collectLocalRecCandidates mod) (collectCrossRecCandidates mod.name dicts)
   in
     if Map.isEmpty recCands then
       { result: { module_: mod, privateNames: Set.empty }, changed: false }
@@ -85,87 +79,39 @@ specializeModule dicts mod =
         , changed: st1.changed
         }
 
-collectRecCandidates :: BackendModule -> Map Ident RecCandidate
-collectRecCandidates mod = foldl addGroup Map.empty mod.bindings
+collectLocalRecCandidates :: BackendModule -> Map (Qualified Ident) RecCandidate
+collectLocalRecCandidates mod = foldl addGroup Map.empty mod.bindings
   where
   addGroup acc g
     | not g.recursive = acc
-    | [ Tuple ident expr ] <- g.bindings = case analyzeRec mod.name ident expr of
-        Just cand -> Map.insert ident cand acc
-        Nothing -> acc
+    | [ Tuple ident expr ] <- g.bindings =
+        case analyzeRec Budget.inlineBody mod.name ident expr of
+          Just cand -> Map.insert (Qualified (Just mod.name) ident) cand acc
+          Nothing -> acc
     | otherwise = acc
 
-analyzeRec :: ModuleName -> Ident -> NeutralExpr -> Maybe RecCandidate
-analyzeRec modName ident expr =
-  if not (bounded Budget.inlineBody expr) || hasEffects expr || hasLetRec expr then Nothing
-  else
-    let
-      fn = peelStagedFn expr
-      k = A.length fn.params
-    in
-      if k < 2 || k > Budget.letRecLiftMaxParams then Nothing
-      else if any (stageMentionsVar modName ident) fn.stages then Nothing
-      else case collectSelfCalls modName ident k fn.body of
-        Nothing -> Nothing
-        Just calls
-          | A.null calls -> Nothing
-          | otherwise ->
-              let
-                inv = A.mapMaybe identity $
-                  A.mapWithIndex (checkInvariant calls) fn.params
-              in
-                if A.null inv then Nothing
-                else Just { ident, fn, invariantIndices: inv }
+collectCrossRecCandidates :: ModuleName -> StaticDicts -> Map (Qualified Ident) RecCandidate
+collectCrossRecCandidates ownMod dicts =
+  foldl addEntry Map.empty (Map.toUnfoldable dicts :: Array (Tuple (Qualified Ident) _))
   where
-  checkInvariant calls idx (Tuple _ lvl) =
-    if all (\callArgs -> maybeFalse (local lvl) (A.index callArgs idx)) calls then Just idx
-    else Nothing
-
-  maybeFalse p = case _ of
-    Just x -> p x
-    Nothing -> false
-
-stageMentionsVar :: ModuleName -> Ident -> ParamStage -> Boolean
-stageMentionsVar modName ident = case _ of
-  StageAbs _ -> false
-  StageLet _ val -> mentionsVar modName ident val
-
-mentionsVar :: ModuleName -> Ident -> NeutralExpr -> Boolean
-mentionsVar modName ident (NeutralExpr syntax) = case syntax of
-  Var (Qualified (Just m) i) -> m == modName && i == ident
-  other -> any (mentionsVar modName ident) other
-
-collectSelfCalls :: ModuleName -> Ident -> Int -> NeutralExpr -> Maybe (Array (Array NeutralExpr))
-collectSelfCalls modName ident arity = go
-  where
-  go expr@(NeutralExpr syntax) = case syntax of
-    Var (Qualified (Just m) i) | m == modName && i == ident -> Nothing
-    App _ _ ->
-      let
-        Tuple head args = collectFlatApps expr
-      in
-        case peel head of
-          Var (Qualified (Just m) i) | m == modName && i == ident ->
-            if A.length args < arity then Nothing
-            else do
-              nested <- A.concat <$> traverse go args
-              Just (A.cons args nested)
-          _ -> do
-            hCalls <- go head
-            aCalls <- A.concat <$> traverse go args
-            Just (hCalls <> aCalls)
-    other -> A.concat <$> traverse go (A.fromFoldable other)
+  addEntry acc (Tuple q@(Qualified (Just m) ident) _)
+    | m == ownMod = acc
+    | Just expr <- lookupExportedRec dicts q
+    , Just cand <- analyzeRec 256 m ident expr =
+        Map.insert q cand acc
+    | otherwise = acc
+  addEntry acc _ = acc
 
 rewriteGroup
   :: ModuleName
   -> String
   -> StaticDicts
-  -> Map Ident RecCandidate
+  -> Map (Qualified Ident) RecCandidate
   -> BackendBindingGroup Ident NeutralExpr
   -> State SpecState (Array (BackendBindingGroup Ident NeutralExpr))
 rewriteGroup modName prefix dicts recCands g = do
   before <- get
-  let ownNames = Set.fromFoldable (map (\(Tuple i _) -> i) g.bindings)
+  let ownNames = Set.fromFoldable (map (\(Tuple i _) -> Qualified (Just modName) i) g.bindings)
   bs <- traverse (rewriteBinding modName prefix dicts recCands ownNames) g.bindings
   after <- get
   let newWorkers = A.drop (A.length before.workers) after.workers
@@ -175,8 +121,8 @@ rewriteBinding
   :: ModuleName
   -> String
   -> StaticDicts
-  -> Map Ident RecCandidate
-  -> Set Ident
+  -> Map (Qualified Ident) RecCandidate
+  -> Set (Qualified Ident)
   -> Tuple Ident NeutralExpr
   -> State SpecState (Tuple Ident NeutralExpr)
 rewriteBinding modName prefix dicts recCands ownNames (Tuple ident expr) =
@@ -184,25 +130,34 @@ rewriteBinding modName prefix dicts recCands ownNames (Tuple ident expr) =
   else Tuple ident <$> go expr
   where
   go e@(NeutralExpr syntax) = case syntax of
-    App _ _ -> rewriteApp e
+    App _ _ -> rewriteCurriedApp e
+    UncurriedApp head rawArgs -> rewriteUncurriedApp head rawArgs
     other -> NeutralExpr <$> traverse go other
 
-  rewriteApp e = do
+  rewriteCurriedApp e = do
     let Tuple head rawArgs = collectFlatApps e
     head' <- go head
     args' <- traverse go rawArgs
     case peel head' of
-      Var (Qualified (Just m) fIdent)
-        | m == modName
-        , not (Set.member fIdent ownNames)
-        , Just cand <- Map.lookup fIdent recCands
+      Var q@(Qualified (Just _) _)
+        | not (Set.member q ownNames)
+        , Just cand <- Map.lookup q recCands
+        , not cand.isUncurried
         , A.length args' >= A.length cand.fn.params ->
             trySpecializeCall modName prefix dicts cand args' head'
-      _ -> pure (rebuildApp head' args')
+      _ -> pure (rebuildApp false head' args')
 
-  rebuildApp head' args' = case NEA.fromArray args' of
-    Just ne -> NeutralExpr (App head' ne)
-    Nothing -> head'
+  rewriteUncurriedApp head rawArgs = do
+    head' <- go head
+    args' <- traverse go rawArgs
+    case peel head' of
+      Var q@(Qualified (Just _) _)
+        | not (Set.member q ownNames)
+        , Just cand <- Map.lookup q recCands
+        , cand.isUncurried
+        , A.length args' == A.length cand.fn.params ->
+            trySpecializeCall modName prefix dicts cand args' head'
+      _ -> pure (rebuildApp true head' args')
 
 trySpecializeCall
   :: ModuleName
@@ -223,20 +178,21 @@ trySpecializeCall modName prefix dicts cand args origHead =
       cand.invariantIndices
     specMap = Map.fromFoldable specPairs
     keptIndices = A.filter (\i -> not (Map.member i specMap)) (A.range 0 (k - 1))
+    origQual = Qualified (Just cand.originMod) cand.ident
   in
-    if A.null specPairs || A.null keptIndices then pure (rebuild origHead args)
+    if A.null specPairs || A.null keptIndices then pure (rebuildApp cand.isUncurried origHead args)
     else do
       st <- get
-      let mbKey = cacheKey cand.ident specPairs
+      let mbKey = cacheKey origQual specPairs
       case mbKey >>= (\key -> Map.lookup key st.cache) of
         Just existingWorker -> do
           modify_ \s -> s { changed = true }
-          pure (callWorker modName existingWorker keptIndices k args)
+          pure (callWorker cand.isUncurried modName existingWorker keptIndices k args)
         Nothing ->
-          if st.count >= Budget.workerLimit then pure (rebuild origHead args)
+          if st.count >= Budget.workerLimit then pure (rebuildApp cand.isUncurried origHead args)
           else do
             let workerIdent = Ident (prefix <> unwrap cand.ident <> "_" <> show st.count)
-            let workerExpr = buildWorker modName cand.ident workerIdent cand.fn specMap keptIndices
+            let workerExpr = buildWorker modName cand workerIdent specMap keptIndices
             let workerGroup = { recursive: true, bindings: [ Tuple workerIdent workerExpr ] }
             modify_ \s -> s
               { workers = A.snoc s.workers workerGroup
@@ -247,71 +203,53 @@ trySpecializeCall modName prefix dicts cand args origHead =
                   Nothing -> s.cache
               , changed = true
               }
-            pure (callWorker modName workerIdent keptIndices k args)
-  where
-  rebuild h as = case NEA.fromArray as of
-    Just ne -> NeutralExpr (App h ne)
-    Nothing -> h
+            pure (callWorker cand.isUncurried modName workerIdent keptIndices k args)
 
-callWorker :: ModuleName -> Ident -> Array Int -> Int -> Array NeutralExpr -> NeutralExpr
-callWorker modName workerIdent keptIndices arity allArgs =
-  let
-    keptArgs = A.mapMaybe (A.index allArgs) keptIndices
-    extraArgs = A.drop arity allArgs
-    callArgs = keptArgs <> extraArgs
-    head = NeutralExpr (Var (Qualified (Just modName) workerIdent))
-  in
-    case NEA.fromArray callArgs of
+rebuildApp :: Boolean -> NeutralExpr -> Array NeutralExpr -> NeutralExpr
+rebuildApp isUncurried head args
+  | isUncurried = NeutralExpr (UncurriedApp head args)
+  | otherwise = case NEA.fromArray args of
       Just ne -> NeutralExpr (App head ne)
       Nothing -> head
 
-cacheKey :: Ident -> Array (Tuple Int NeutralExpr) -> Maybe String
-cacheKey fIdent pairs =
+callWorker
+  :: Boolean -> ModuleName -> Ident -> Array Int -> Int -> Array NeutralExpr -> NeutralExpr
+callWorker isUncurried modName workerIdent keptIndices arity allArgs =
   let
-    part (Tuple idx arg) = case peel arg of
-      Var (Qualified (Just m) d) -> Just (show idx <> ":" <> unwrap m <> "." <> unwrap d)
-      _ -> Nothing
+    keptArgs = A.mapMaybe (A.index allArgs) keptIndices
+    extraArgs = A.drop arity allArgs
+    head = NeutralExpr (Var (Qualified (Just modName) workerIdent))
   in
-    map (\ps -> unwrap fIdent <> "|" <> A.intercalate "," ps) (traverse part pairs)
-
-isRecSpecArg :: StaticDicts -> NeutralExpr -> Boolean
-isRecSpecArg dicts expr =
-  isStaticDictRef dicts expr
-    ||
-      ( Set.isEmpty (freeLevels expr)
-          && bounded Budget.inputNodes expr
-          && not (hasEffects expr)
-          && not (hasLetRec expr)
-          && case peel expr of
-            Lit (LitRecord _) -> true
-            Abs _ _ -> true
-            UncurriedAbs _ _ -> true
-            _ -> false
-      )
+    if isUncurried then NeutralExpr (UncurriedApp head keptArgs)
+    else rebuildApp false head (keptArgs <> extraArgs)
 
 buildWorker
   :: ModuleName
+  -> RecCandidate
   -> Ident
-  -> Ident
-  -> StagedFn
   -> Map Int NeutralExpr
   -> Array Int
   -> NeutralExpr
-buildWorker modName origIdent workerIdent fn specMap keptIndices =
+buildWorker callerMod cand workerIdent specMap keptIndices =
   let
-    arity = A.length fn.params
-    rewrittenBody = rewriteSelfCalls modName origIdent workerIdent keptIndices arity fn.body
-    stageLets = A.mapMaybe extractStageLet fn.stages
+    arity = A.length cand.fn.params
+    rewrittenBody =
+      rewriteSelfCalls cand.isUncurried cand.originMod cand.ident callerMod workerIdent keptIndices
+        arity
+        cand.fn.body
+    stageLets = A.mapMaybe extractStageLet cand.fn.stages
     withStageLets = foldr
       (\(Tuple (Tuple mbId l) v) acc -> NeutralExpr (Let mbId l v acc))
       rewrittenBody
       stageLets
     nextLvl0 = maxLevel withStageLets + 1
-    Tuple subbedBody _ = runState (applyStaticArgs fn.params specMap withStageLets) nextLvl0
-    keptParams = A.mapMaybe (A.index fn.params) keptIndices
-    wrapped = case NEA.fromArray keptParams of
-      Just ne -> NeutralExpr (Abs ne subbedBody)
-      Nothing -> subbedBody
+    Tuple subbedBody _ = runState (applyStaticArgs cand.fn.params specMap withStageLets) nextLvl0
+    keptParams = A.mapMaybe (A.index cand.fn.params) keptIndices
+    wrapped =
+      if cand.isUncurried then NeutralExpr (UncurriedAbs keptParams subbedBody)
+      else case NEA.fromArray keptParams of
+        Just ne -> NeutralExpr (Abs ne subbedBody)
+        Nothing -> subbedBody
   in
     evalState (freshenBindersM wrapped) 0
   where
@@ -327,18 +265,41 @@ applyStaticArgs params specMap body0 = foldl step (pure body0) (A.mapWithIndex T
     cur <- accM
     case Map.lookup idx specMap of
       Nothing -> pure cur
-      Just arg -> case peel arg of
-        Var _ -> pure (replaceLevelWithExpr lvl arg cur)
-        _ -> do
-          freshArg <- freshenBindersM arg
-          pure (NeutralExpr (Let mbId lvl freshArg cur))
+      Just arg | isDirectSubArg arg ->
+        pure (replaceLevelWithExpr lvl arg cur)
+      Just arg -> do
+        freshArg <- freshenBindersM arg
+        pure (NeutralExpr (Let mbId lvl freshArg cur))
+
+  isDirectSubArg arg = case peel arg of
+    Var _ -> true
+    Accessor target (GetProp _) | Var _ <- peel target -> true
+    _ -> isPrimOrdApp arg
 
 rewriteSelfCalls
-  :: ModuleName -> Ident -> Ident -> Array Int -> Int -> NeutralExpr -> NeutralExpr
-rewriteSelfCalls modName origIdent workerIdent keptIndices arity = go
+  :: Boolean
+  -> ModuleName
+  -> Ident
+  -> ModuleName
+  -> Ident
+  -> Array Int
+  -> Int
+  -> NeutralExpr
+  -> NeutralExpr
+rewriteSelfCalls isUncurried origMod origIdent callerMod workerIdent keptIndices arity = go
   where
   go expr@(NeutralExpr syntax) = case syntax of
-    App _ _ ->
+    UncurriedApp head rawArgs | isUncurried ->
+      let
+        head' = go head
+        args' = map go rawArgs
+      in
+        case peel head' of
+          Var (Qualified (Just m) i)
+            | m == origMod && i == origIdent && A.length args' == arity ->
+                callWorker true callerMod workerIdent keptIndices arity args'
+          _ -> NeutralExpr (UncurriedApp head' args')
+    App _ _ | not isUncurried ->
       let
         Tuple head rawArgs = collectFlatApps expr
         head' = go head
@@ -346,9 +307,7 @@ rewriteSelfCalls modName origIdent workerIdent keptIndices arity = go
       in
         case peel head' of
           Var (Qualified (Just m) i)
-            | m == modName && i == origIdent && A.length args' >= arity ->
-                callWorker modName workerIdent keptIndices arity args'
-          _ -> case NEA.fromArray args' of
-            Just ne -> NeutralExpr (App head' ne)
-            Nothing -> head'
+            | m == origMod && i == origIdent && A.length args' >= arity ->
+                callWorker false callerMod workerIdent keptIndices arity args'
+          _ -> rebuildApp false head' args'
     other -> NeutralExpr (map go other)

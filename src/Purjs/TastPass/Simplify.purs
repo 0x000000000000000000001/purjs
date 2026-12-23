@@ -41,12 +41,7 @@ import Purjs.TastPass.Simplify.Predicates
   , isCoreUnaryCtor
   , onlyProjectedOrTagChecked
   )
-import Purjs.TastPass.Simplify.Rules
-  ( isPartialTraverseArray
-  , mergeRecordUpdate
-  , simplifyIdentityCtorArm
-  , tryApplyPureFfi
-  )
+import Purjs.TastPass.Simplify.Rules as Rules
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
@@ -121,7 +116,7 @@ step env fuel expr@(NeutralExpr syntax)
       UncurriedApp fn args -> stepUncurriedApp env fuel expr fn args
       Accessor target acc -> stepAccessor env fuel expr target acc
       Update base props ->
-        case mergeRecordUpdate (isPureVal env) base props of
+        case Rules.mergeRecordUpdate (isPureVal env) base props of
           Just merged -> pure merged
           Nothing -> pure expr
       PrimOp op -> pure (stepPrimOp env expr op)
@@ -155,7 +150,7 @@ stepApp
   -> NEA.NonEmptyArray NeutralExpr
   -> State Int NeutralExpr
 stepApp env fuel expr fn args =
-  tryApplyPureFfi env.pureFfi (isPureVal env) fn args >>= case _ of
+  Rules.tryApplyPureFfi env.pureFfi (isPureVal env) fn args >>= case _ of
     Just rewritten -> simplifyExpr env (fuel - 1) rewritten
     Nothing -> case peel fn of
       Fail msg -> pure (NeutralExpr (Fail msg))
@@ -292,8 +287,8 @@ stepPrimOp env expr = case _ of
       , [ v ] <- NEA.toArray args
       , isPureVal env v ->
           NeutralExpr (Lit (LitBoolean (q == tag)))
-    Var q | q == tag ->
-      NeutralExpr (Lit (LitBoolean true))
+    Var q | Just b <- Rules.matchNullaryTag q tag ->
+      NeutralExpr (Lit (LitBoolean b))
     _ -> expr
   Op1 OpBooleanNot arg -> case peel arg of
     Lit (LitBoolean b) -> NeutralExpr (Lit (LitBoolean (not b)))
@@ -323,7 +318,7 @@ stepBranch env fuel _ pairs def =
       Nothing -> { kept: acc, hitTrue: Nothing }
       Just { head: Pair c b, tail } ->
         let
-          b' = simplifyIdentityCtorArm c b
+          b' = Rules.simplifyIdentityCtorArm c b
         in
           case peel c of
             Lit (LitBoolean false) -> go acc tail
@@ -421,7 +416,7 @@ stepLet env fuel ident lvl val body
   | isAtomicSub val body = do
       let subbed = replaceLevelWithExpr lvl val body
       simplifyExpr env (fuel - 1) subbed
-  | (isPartialTraverseArray val || isPurePartialApp env val)
+  | (Rules.isPartialTraverseArray val || isPurePartialApp env val)
       && countLevelCap 2 lvl body == 1
       && allUsesAreCalls lvl (freeLevels val) body = do
       subbed <- replaceWithFreshM lvl val body
@@ -447,7 +442,7 @@ stepLet env fuel ident lvl val body
         tryInlineLambda env fuel ident lvl val body
       Branch pairs def
         | NEA.length pairs <= Budget.caseOfCaseMaxArms
-        , exprSizeCap Budget.caseOfCaseMaxNodes body < Budget.caseOfCaseMaxNodes
+        , Rules.caseOfCaseFits pairs def body
         , bodyInspects lvl body -> do
             let
               commuteArm b = do

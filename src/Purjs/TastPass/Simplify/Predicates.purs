@@ -39,6 +39,7 @@ isCoreUnaryCtor = case _ of
 isCheapAtom :: NeutralExpr -> Boolean
 isCheapAtom e = case peel e of
   Var _ -> true
+  CtorSaturated _ _ _ _ [] -> true
   Local _ _ -> true
   Lit (LitInt _) -> true
   Lit (LitNumber _) -> true
@@ -50,6 +51,7 @@ isCheapAtom e = case peel e of
 isAtomicSub :: NeutralExpr -> NeutralExpr -> Boolean
 isAtomicSub val body = case peel val of
   Var _ -> true
+  CtorSaturated _ _ _ _ [] -> true
   Lit (LitInt _) -> true
   Lit (LitNumber _) -> true
   Lit (LitBoolean _) -> true

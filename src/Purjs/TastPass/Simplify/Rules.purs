@@ -8,6 +8,8 @@ module Purjs.TastPass.Simplify.Rules
   ( tryApplyPureFfi
   , mergeRecordUpdate
   , simplifyIdentityCtorArm
+  , matchNullaryTag
+  , caseOfCaseFits
   , isPartialTraverseArray
   , moduleNeedsPreSimplify
   ) where
@@ -22,9 +24,11 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..), isJust)
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
+import Purjs.Budget as Budget
 import Purjs.Foreign.PureFfi (PureFfiMap, PureFfiRule(..))
 import Purjs.TastPass.Common.Freshen (freshLevel)
 import Purjs.TastPass.Common.NeutralExpr (peel)
+import Purjs.TastPass.Common.Scope (exprSizeCap)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ident(..)
@@ -38,6 +42,9 @@ import PureScript.Backend.Optimizer.Syntax
   ( BackendAccessor(..)
   , BackendOperator(..)
   , BackendOperator1(..)
+  , BackendOperator2(..)
+  , BackendOperatorNum(..)
+  , BackendOperatorOrd(..)
   , BackendSyntax(..)
   , Pair(..)
   )
@@ -48,12 +55,92 @@ tryApplyPureFfi
   -> NeutralExpr
   -> NEA.NonEmptyArray NeutralExpr
   -> State Int (Maybe NeutralExpr)
-tryApplyPureFfi pureFfi isPure fn args
-  | Map.isEmpty pureFfi = pure Nothing
-  | Var q <- peel fn
-  , Just rule <- Map.lookup q pureFfi =
-      applyPureFfiRule isPure rule (NEA.toArray args)
-  | otherwise = pure Nothing
+tryApplyPureFfi pureFfi isPure fn args = case tryInlinePurePrim isPure fn args of
+  Just rewritten -> pure (Just rewritten)
+  Nothing ->
+    tryInlinePrimOrd isPure fn args >>= case _ of
+      Just rewritten -> pure (Just rewritten)
+      Nothing
+        | Map.isEmpty pureFfi -> pure Nothing
+        | Var q <- peel fn
+        , Just rule <- Map.lookup q pureFfi ->
+            applyPureFfiRule isPure rule (NEA.toArray args)
+        | otherwise -> pure Nothing
+
+tryInlinePrimOrd
+  :: (NeutralExpr -> Boolean)
+  -> NeutralExpr
+  -> NEA.NonEmptyArray NeutralExpr
+  -> State Int (Maybe NeutralExpr)
+tryInlinePrimOrd isPure fn args = case peel fn, NEA.toArray args of
+  Var (Qualified (Just (ModuleName "Data.Ord")) (Ident fnName)), aArr
+    | Just mkOrd <- primOrdOp fnName
+    , Just lt <- A.index aArr 0
+    , Just eq_ <- A.index aArr 1
+    , Just gt <- A.index aArr 2
+    , Just x <- A.index aArr 3
+    , Just y <- A.index aArr 4
+    , isPure lt && isPure eq_ && isPure gt -> do
+        Tuple wrapX xRef <- bindIfNonAtom x
+        Tuple wrapY yRef <- bindIfNonAtom y
+        let
+          branch = NeutralExpr
+            ( Branch
+                ( NEA.cons' (Pair (NeutralExpr (PrimOp (Op2 (mkOrd OpLt) xRef yRef))) lt)
+                    [ Pair (NeutralExpr (PrimOp (Op2 (mkOrd OpEq) xRef yRef))) eq_ ]
+                )
+                gt
+            )
+          res = wrapX (wrapY branch)
+        pure $ Just case NEA.fromArray (A.drop 5 aArr) of
+          Nothing -> res
+          Just rest -> NeutralExpr (App res rest)
+  _, _ -> pure Nothing
+  where
+  primOrdOp = case _ of
+    "ordIntImpl" -> Just OpIntOrd
+    "ordNumberImpl" -> Just OpNumberOrd
+    "ordStringImpl" -> Just OpStringOrd
+    "ordCharImpl" -> Just OpCharOrd
+    "ordBooleanImpl" -> Just OpBooleanOrd
+    _ -> Nothing
+
+  bindIfNonAtom e = case peel e of
+    Local _ _ -> pure (Tuple identity e)
+    Var _ -> pure (Tuple identity e)
+    Lit _ -> pure (Tuple identity e)
+    _ -> do
+      l <- freshLevel
+      pure (Tuple (\body -> NeutralExpr (Let Nothing l e body)) (NeutralExpr (Local Nothing l)))
+
+tryInlinePurePrim
+  :: (NeutralExpr -> Boolean) -> NeutralExpr -> NEA.NonEmptyArray NeutralExpr -> Maybe NeutralExpr
+tryInlinePurePrim isPure fn args = case peel fn, NEA.toArray args of
+  Var (Qualified (Just (ModuleName mn)) (Ident fnName)), aArr
+    | Just a <- A.index aArr 0
+    , Just b <- A.index aArr 1 ->
+        let
+          applyRest res = case NEA.fromArray (A.drop 2 aArr) of
+            Nothing -> Just res
+            Just rest -> Just (NeutralExpr (App res rest))
+        in
+          case mn, fnName of
+            "Data.Function", "const" | isPure b -> applyRest a
+            "Data.Semiring", "intAdd" -> applyRest (NeutralExpr (PrimOp (Op2 (OpIntNum OpAdd) a b)))
+            "Data.Semiring", "intMul" ->
+              applyRest (NeutralExpr (PrimOp (Op2 (OpIntNum OpMultiply) a b)))
+            "Data.Semiring", "numAdd" ->
+              applyRest (NeutralExpr (PrimOp (Op2 (OpNumberNum OpAdd) a b)))
+            "Data.Semiring", "numMul" ->
+              applyRest (NeutralExpr (PrimOp (Op2 (OpNumberNum OpMultiply) a b)))
+            "Data.Ring", "intSub" ->
+              applyRest (NeutralExpr (PrimOp (Op2 (OpIntNum OpSubtract) a b)))
+            "Data.Ring", "numSub" ->
+              applyRest (NeutralExpr (PrimOp (Op2 (OpNumberNum OpSubtract) a b)))
+            "Data.Semigroup", "concatString" ->
+              applyRest (NeutralExpr (PrimOp (Op2 OpStringAppend a b)))
+            _, _ -> Nothing
+  _, _ -> Nothing
 
 applyPureFfiRule
   :: (NeutralExpr -> Boolean) -> PureFfiRule -> Array NeutralExpr -> State Int (Maybe NeutralExpr)
@@ -139,6 +226,46 @@ mergeRecordUpdate isPure base updProps = case peel base of
         in
           Just (NeutralExpr (Lit (LitRecord (keptBase <> updProps))))
   _ -> Nothing
+
+-- | Exact tag comparison for nullary constructor `Var`s.
+matchNullaryTag :: Qualified Ident -> Qualified Ident -> Maybe Boolean
+matchNullaryTag q tag
+  | q == tag = Just true
+  | isKnownNullaryCtor q = Just false
+  | otherwise = Nothing
+
+isKnownNullaryCtor :: Qualified Ident -> Boolean
+isKnownNullaryCtor (Qualified (Just (ModuleName mn)) (Ident fn)) = case mn, fn of
+  "Data.Ordering", "LT" -> true
+  "Data.Ordering", "EQ" -> true
+  "Data.Ordering", "GT" -> true
+  "Data.Maybe", "Nothing" -> true
+  "Data.List.Types", "Nil" -> true
+  "Data.Map.Internal", "Leaf" -> true
+  _, _ -> false
+isKnownNullaryCtor _ = false
+
+-- | Size check for case-of-case commuting: when every branch arm returns a
+-- | known constructor tag, commuting selects a single outer arm per case with
+-- | zero net code duplication, so a wider size cap is safe.
+caseOfCaseFits :: NEA.NonEmptyArray (Pair NeutralExpr) -> NeutralExpr -> NeutralExpr -> Boolean
+caseOfCaseFits pairs def body =
+  let
+    cap = if allArmsKnownCtor pairs def then 256 else Budget.caseOfCaseMaxNodes
+  in
+    exprSizeCap cap body < cap
+
+allArmsKnownCtor :: NEA.NonEmptyArray (Pair NeutralExpr) -> NeutralExpr -> Boolean
+allArmsKnownCtor pairs def =
+  NEA.all (\(Pair _ b) -> armIsKnownCtor b) pairs && armIsKnownCtor def
+  where
+  armIsKnownCtor e = case peel e of
+    CtorSaturated _ _ _ _ _ -> true
+    Var q -> isKnownNullaryCtor q
+    Fail _ -> true
+    Let _ _ _ inner -> armIsKnownCtor inner
+    Branch ps d -> NEA.all (\(Pair _ b) -> armIsKnownCtor b) ps && armIsKnownCtor d
+    _ -> false
 
 -- | Under `OpIsTag q scrut` where `scrut` is a pure `Local`/`Var`, rewrite a
 -- | branch body that reconstructs `CtorSaturated q ... [scrut._0, ..., scrut._k]`

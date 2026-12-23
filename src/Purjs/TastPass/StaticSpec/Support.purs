@@ -13,9 +13,12 @@ module Purjs.TastPass.StaticSpec.Support
   , hasEffects
   , hasLetRec
   , instantiateStaged
+  , isRecDict
   , isStaticDictRef
+  , lookupExportedRec
   , lookupStaticDictProp
   , peelStagedFn
+  , recEntryKey
   ) where
 
 import Prelude
@@ -120,14 +123,50 @@ collectStaticDicts mod = foldl addGroup Map.empty mod.bindings
               Map.insert (Qualified (Just mod.name) ident) { frames, props } acc
         _ -> acc
 
--- | Extract exported, closed, private-free static record dictionaries from a
--- | finished module so downstream modules can specialize on typeclass dicts.
+-- | Reserved sentinel key inside `StaticDict` carrying an exported small
+-- | self-recursive binding for cross-module static specialization.
+recEntryKey :: String
+recEntryKey = "$__purjs_rec__"
+
+isRecDict :: StaticDict -> Boolean
+isRecDict dict = case dict.props of
+  [ Prop k _ ] -> k == recEntryKey
+  _ -> false
+
+lookupExportedRec :: StaticDicts -> Qualified Ident -> Maybe NeutralExpr
+lookupExportedRec dicts qual = case Map.lookup qual dicts of
+  Just { frames: [], props: [ Prop k expr ] } | k == recEntryKey -> Just expr
+  _ -> Nothing
+
+-- | Extract exported, closed, private-free static record dictionaries AND
+-- | small exported self-recursive bindings from a finished module so downstream
+-- | modules can specialize on typeclass dicts and higher-order recursive ops.
 collectExportedStaticDicts :: Set Ident -> BackendModule -> StaticDicts
 collectExportedStaticDicts privateNames mod = foldl addGroup Map.empty mod.bindings
   where
   addGroup acc g
-    | g.recursive = acc
+    | g.recursive = case g.bindings of
+        [ Tuple ident expr ] -> addRecBinding acc ident expr
+        _ -> acc
     | otherwise = foldl addBinding acc g.bindings
+
+  addRecBinding acc ident expr
+    | Set.member ident privateNames = acc
+    | bounded 256 expr
+    , Set.isEmpty (freeLevels expr)
+    , not (hasEffects expr)
+    , not (hasLetRec expr)
+    , not (mentionsAnyLocal mod.name privateNames expr) =
+        let
+          fn = peelStagedFn expr
+          k = A.length fn.params
+        in
+          if k >= 2 && k <= Budget.letRecLiftMaxParams then
+            Map.insert (Qualified (Just mod.name) ident)
+              { frames: [], props: [ Prop recEntryKey expr ] }
+              acc
+          else acc
+    | otherwise = acc
 
   addBinding acc (Tuple ident expr)
     | Set.member ident privateNames = acc
@@ -148,15 +187,19 @@ collectExportedStaticDicts privateNames mod = foldl addGroup Map.empty mod.bindi
 
 isStaticDictRef :: StaticDicts -> NeutralExpr -> Boolean
 isStaticDictRef dicts expr = case peel expr of
-  Var qual -> Map.member qual dicts
+  Var qual -> case Map.lookup qual dicts of
+    Just d -> not (isRecDict d)
+    Nothing -> false
   _ -> false
 
 lookupStaticDictProp :: StaticDicts -> Qualified Ident -> String -> Maybe NeutralExpr
 lookupStaticDictProp dicts qual prop = do
   dict <- Map.lookup qual dicts
-  Prop _ val <- A.find (\(Prop k _) -> k == prop) dict.props
-  let wrapped = rewrapLetFrames dict.frames val
-  if bounded Budget.inlineBody wrapped then Just wrapped else Nothing
+  if isRecDict dict then Nothing
+  else do
+    Prop _ val <- A.find (\(Prop k _) -> k == prop) dict.props
+    let wrapped = rewrapLetFrames dict.frames val
+    if bounded Budget.inlineBody wrapped then Just wrapped else Nothing
 
 collectCalledLevels :: NeutralExpr -> Set Level
 collectCalledLevels (NeutralExpr syntax) = case syntax of
