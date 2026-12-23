@@ -169,7 +169,7 @@
 ### 5.3 Installation multi-canaux
 - [x] `install.sh` (SHA-256 vérifié, `--from-file`, `PURJS_VERSION`, `PURJS_INSTALL_DIR`).
 - [x] `flake.nix`, `shell.nix`.
-- [ ] Configurer le Trusted Publisher npmjs.com pour le package `@keywinf/purjs` (avant la première publication npm).
+- [x] Configurer le Trusted Publisher npmjs.com pour le package `@keywinf/purjs` (actif et vérifié sur `v1.0.0` avec provenance Sigstore).
 
 ---
 
@@ -213,8 +213,8 @@
 - [ ] Suivi frontend `mu` : résoudre les 2 échecs typechecker `mu` rencontrés sur les tests upstream de `profunctor-lenses@v8.0.0` (subsomption rank-2 `Wander`) et `variant@v8.0.0` (`over` sur ligne ouverte), puis les ajouter au manifeste `bin/modtest`.
 
 ### 8.2 `Application Results` dans `polypurs` (`polypurs-purjs`)
-- [ ] Ajouter la colonne `purjs` dans `#### Application Results` de `polypurs-purjs/README.md` et mesurer `purjs` sur les 7 scénarios d'applications réelles (`CST` corpus, `CST` fixture, `tidy`, `tidy` 10x, `b8x` 287 tests, `gopurs` 50 packages, `phpurs` 20 projects).
-- [ ] Régénérer `docs/assets/charts/apps-go.svg` et `docs/assets/charts/apps-go-ratio-js.svg` via `bin/gen-readme-charts.mjs` dans `polypurs-purjs` (isolation worktree stricte).
+- [x] Ajouter la colonne `purjs` dans `#### Application Results` de `polypurs-purjs/README.md` et mesurer `purjs` sur les 7 scénarios d'applications réelles (`CST` corpus `35.82 ms` / `0.56x`, `CST` fixture `4.98 ms` / `0.54x`, `tidy` `8.06 ms` / `0.54x`, `tidy` 10x `249.18 ms` / `0.79x`, `b8x` 287 tests `11.58 s` / `0.99x`, `gopurs` 50 packages `146.86 s` / `0.84x`, `phpurs` 20 projects `37.71 s` / `0.79x` ; total **`196.45 s`**, `0.84x /JS`, `μ/JS = 0.72x`, `Q₂/JS = 0.79x`, `Q₄/JS = 0.99x`, `G/JS = 0.71x`, 0 régression). Corriger les 2 bugs de solidité révélés sur `phpurs` (`Names.isCtorHelperName` dans `ProductDeforest` / `MaybeDeforest` / `TcoRecordOpt`) et `gopurs` (`TcoRecordOpt.Shape` sur les paramètres ADT opaques reconstruits en sortie de boucle) avec tests de régression dédiés.
+- [x] Régénérer `docs/assets/charts/apps-go.svg` et `docs/assets/charts/apps-go-ratio-js.svg` via `bin/gen-readme-charts.mjs` dans `polypurs-purjs` (isolation worktree stricte).
 
 ### 8.3 Optimisation systématique des ratios (`G/JS`, `μ/JS`, `Q₂/JS`, `G/C`, `Q₄/JS`)
 
