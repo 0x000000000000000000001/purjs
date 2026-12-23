@@ -1,6 +1,6 @@
-# Quality record (`v0.1.0`)
+# Quality record (`v1.0.0`)
 
-This document records the automated verification gates and empirical measurements for `purjs` `v0.1.0`.
+This document records the automated verification gates and empirical measurements for `purjs` `v1.0.0`.
 
 ## Correctness verification
 

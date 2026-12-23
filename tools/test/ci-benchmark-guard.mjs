@@ -113,10 +113,15 @@ cases = all_cases()
 pathlib.Path(${JSON.stringify(path.join(srcOut, 'AppWip.purs'))}).write_text(
     generate_suite_module(cases, module_name='AppWip', mode='pure')
 )
+print(len(cases))
 `;
   const genRes = runCmd('python3', ['-B', '-c', genScript], { cwd: polypursDir, timeout: 30000 });
   if (genRes.status !== 0) {
     throw new Error(`Failed to generate AppWip.purs:\n${genRes.stderr || genRes.stdout}`);
+  }
+  const expectedCases = Number(genRes.stdout.trim().split('\n').pop());
+  if (!Number.isInteger(expectedCases) || expectedCases < 148) {
+    throw new Error(`Unexpected AppWip case count from polypurs: ${genRes.stdout.trim()}`);
   }
 
   const spagoYaml = `package:
@@ -166,7 +171,7 @@ workspace:
   if (fetched.status !== 0) {
     throw new Error(`spago fetch failed:\n${fetched.stderr || fetched.stdout}`);
   }
-  return work;
+  return { work, expectedCases };
 }
 
 function checkCodegenSentinels(outDir) {
@@ -206,7 +211,7 @@ function main() {
     `Runner calibration: ${cal.calMs.toFixed(2)} ms (M4 Pro ref ${M4_PRO_CAL_MS} ms, scale=${cal.scale.toFixed(2)}x)`,
   );
 
-  const work = prepareWorkspace(opts.polypurs);
+  const { work, expectedCases } = prepareWorkspace(opts.polypurs);
   try {
     const isJsBin = opts.bin.endsWith('.js');
     const compileMode = (label, extraArgs) => {
@@ -284,10 +289,12 @@ print(json.dumps(res))
     const totalMs = validated.times_us.reduce((a, b) => a + b, 0) / 1000;
     const capMs = Math.max(120, M4_PRO_148_BASELINE_MS * cal.scale * opts.totalMultiplier);
     console.log(
-      `Runtime (${validated.labels.length}/148 oracles PASS): total=${totalMs.toFixed(2)} ms (cap ${capMs.toFixed(0)} ms)`,
+      `Runtime (${validated.labels.length}/${expectedCases} oracles PASS): total=${totalMs.toFixed(2)} ms (cap ${capMs.toFixed(0)} ms)`,
     );
-    if (validated.labels.length !== 148) {
-      failures.push(`Layer 1 runtime: expected 148 cases, got ${validated.labels.length}`);
+    if (validated.labels.length !== expectedCases) {
+      failures.push(
+        `Layer 1 runtime: expected ${expectedCases} cases, got ${validated.labels.length}`,
+      );
     }
     if (!Number.isFinite(totalMs) || totalMs > capMs) {
       failures.push(

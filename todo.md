@@ -195,11 +195,11 @@
 - [x] **307/307 fixtures `tests/passing/`** vertes (Node + Bun) + 36 paquets du Registry officiel verts + `b8x` vert.
 - [x] Campagne officielle `polypurs` archivée (3 processus, 151/151 oracles exacts) montrant un gain net face à `purs`, `iris` et Arista `purs-backend-es` (runtime ET compilation `b8x`).
 - [x] `README.md` complet avec tous les SVGs générés et `npm run check` 100 % vert en local.
-- [ ] Basculer le dépôt `0x000000000000000000001/purjs` en **Public** (sur feu vert explicite).
+- [x] Basculer le dépôt `0x000000000000000000001/purjs` en **Public** (sur feu vert explicite).
 
 ### 7.2 Release `v1.0.0`
+- [x] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`, `bootstrap-sources.json`).
 - [ ] Pousser la branche / fusionner dans `main` et vérifier la CI GitHub Actions verte.
-- [ ] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`).
 - [ ] Bootstrap npm + OIDC Trusted Publishing (`purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml`.
 
 ---

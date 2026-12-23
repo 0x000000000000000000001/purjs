@@ -51,7 +51,7 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgsFor.${system};
-          version = "0.1.0";
+          version = "1.0.0";
 
           purjs = pkgs.mkSpagoDerivation {
             pname = "purjs";
@@ -141,7 +141,7 @@
 
           smoke = pkgs.runCommand "purjs-smoke" { } ''
             ${self.packages.${system}.default}/bin/purjs --version > version.log
-            grep -q 'purjs 0.1.0' version.log
+            grep -q 'purjs 1.0.0' version.log
             ${self.packages.${system}.default}/bin/purjs --help > help.log
             grep -q 'Usage:' help.log
             if ${self.packages.${system}.default}/bin/purjs --from-corefn --output missing-corefn 2> err.log; then

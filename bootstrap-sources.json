@@ -14,7 +14,7 @@
     "purust": {
       "version": "1.0.0",
       "url": "https://github.com/0x000000000000000000001/purust.git",
-      "rev": "030c550a5c616422d7b3fe20d3ef5fdfc80b8687"
+      "rev": "bd66c3adb56bbb83d39f763486b4efef34285a8c"
     },
     "gopurs": {
       "version": "1.6.0",
@@ -25,7 +25,7 @@
   "benchmark": {
     "polypurs": {
       "url": "https://github.com/0x000000000000000000001/polypurs.git",
-      "rev": "2c09ed6e3b5e16d70d1e3ce0fcfa43115c96eb98"
+      "rev": "a42f9e98187deefeedc2b5c3e1d9a52bd9ff5703"
     }
   }
 }
