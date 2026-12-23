@@ -26,17 +26,18 @@ import Purjs.JsPass.AstUtil
   , mapBlocksBottomUp
   , mapExprsBottomUp
   )
+import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
 run = mapBlocksBottomUp false flattenWrappedReturnIife <<< mapExprsBottomUp betaReduceExpr
 
 flattenWrappedReturnIife :: Array JsStmt -> Array JsStmt
-flattenWrappedReturnIife = A.concatMap \stmt -> case stmt of
+flattenWrappedReturnIife = map \stmt -> case stmt of
   JsReturn (Just (JsObject [ JsObjProp prop (JsCall (JsArrow [] body) []) ]))
     | Just wrapped <- wrapAllReturns (\e -> JsObject [ JsObjProp prop e ]) body ->
-        wrapped
-  other -> [ other ]
+        JsReturn (Just (JsCall (JsArrow [] wrapped) []))
+  other -> other
 
 wrapAllReturns :: (JsExpr -> JsExpr) -> Array JsStmt -> Maybe (Array JsStmt)
 wrapAllReturns wrap = go []
@@ -70,9 +71,10 @@ betaReduceExpr = case _ of
     | Just argExprs <- extractPlainArgs argElems
     , A.length params == A.length argExprs
     , Just [ JsReturn (Just retExpr) ] <- Just body
-    , A.all isSimpleAtom argExprs ->
+    , A.all isSimpleAtom argExprs
+    , Set.isEmpty (Set.intersection (Set.fromFoldable params) (allArgRefs argExprs)) ->
         -- Direct single-expression beta-reduction when arguments are atoms
-        -- and params don't collide with inner bindings.
+        -- and params don't collide with argument references (avoiding TDZ).
         JsCall (JsArrow [] (bindParamsStmts params argExprs [ JsReturn (Just retExpr) ])) []
   other -> other
 
@@ -80,7 +82,8 @@ tryFlattenNullaryReturnIife :: Array JsStmt -> Maybe (Array JsStmt)
 tryFlattenNullaryReturnIife body = case A.unsnoc body of
   Just { init, last: JsReturn (Just (JsArrow [] innerBody)) }
     | not (anyReturnIn init)
-    , Set.isEmpty (Set.intersection (declaredInStmts init) (declaredInStmts innerBody)) ->
+    , Set.isEmpty (Set.intersection (declaredInStmts init) (declaredInStmts innerBody))
+    , Set.isEmpty (Set.intersection (localRefsInStmts init) (declaredInStmts innerBody)) ->
         Just (init <> innerBody)
   _ -> Nothing
   where
@@ -99,15 +102,15 @@ tryPushArgIntoIife body argExpr = do
   else if info.argUses <= 1 || isSimpleAtom argExpr then
     let
       argFree = localRefsInExpr argExpr
-      bodyDecls = declaredInStmts body
+      bodyBound = allBoundInStmts body
       argDecls = case argExpr of
         JsArrow ps b -> Set.union (Set.fromFoldable ps) (declaredInStmts b)
         _ -> Set.empty
     in
       if
         info.argUses > 0 &&
-          ( hasCaptureCollision argFree body || not
-              (Set.isEmpty (Set.intersection bodyDecls argDecls))
+          ( not (Set.isEmpty (Set.intersection bodyBound argFree))
+              || not (Set.isEmpty (Set.intersection bodyBound argDecls))
           ) then
         Nothing
       else Just (rewriteReturns argExpr body)
@@ -116,7 +119,7 @@ tryPushArgIntoIife body argExpr = do
       argId = JsGenIdent "$iife_arg"
       argVar = JsVar (Qualified Nothing argId)
     in
-      if Set.member argId (localRefsInStmts body) then Nothing
+      if Set.member argId (Set.union (localRefsInStmts body) (allBoundInStmts body)) then Nothing
       else Just
         ( [ JsConst (NEA.singleton (Tuple argId argExpr)) ]
             <> rewriteReturns argVar body
@@ -174,15 +177,8 @@ inspectReturns = foldl step { ok: true, retCount: 0, arrowCount: 0, argUses: 0 }
             if rb.retCount > 0 then acc { ok = false } else acc
         _ -> acc
 
--- | Guard against any `const`/`let` inside `body` shadowing a free variable of `argExpr`.
-hasCaptureCollision :: Set.Set JsIdent -> Array JsStmt -> Boolean
-hasCaptureCollision argFree = A.any checkStmt
-  where
-  checkStmt = case _ of
-    JsConst bs -> A.any (\(Tuple id _) -> Set.member id argFree) (NEA.toArray bs)
-    JsLet bs -> A.any (\(Tuple id _) -> Set.member id argFree) (NEA.toArray bs)
-    JsIf _ t f -> A.any checkStmt t || A.any checkStmt f
-    _ -> false
+allArgRefs :: Array JsExpr -> Set.Set JsIdent
+allArgRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty
 
 rewriteReturns :: JsExpr -> Array JsStmt -> Array JsStmt
 rewriteReturns argExpr = A.concatMap rwStmt
@@ -198,7 +194,8 @@ rewriteReturns argExpr = A.concatMap rwStmt
           JsArrow cbParams cbBody
             | fId == p
             , Just plainCallArgs <- extractPlainArgs callArgs
-            , A.length cbParams == A.length plainCallArgs ->
+            , A.length cbParams == A.length plainCallArgs
+            , Set.isEmpty (Set.intersection (Set.fromFoldable cbParams) (allArgRefs plainCallArgs)) ->
                 bindParamsStmts cbParams plainCallArgs cbBody
           _, _ ->
             [ JsConst (NEA.singleton (Tuple p argExpr)) ] <> armBody

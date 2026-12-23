@@ -3,6 +3,8 @@
 module Purjs.JsPass.MaybeDeforest.Fields
   ( onlyFieldReads
   , countFieldReads
+  , hasTopDeclCapture
+  , hasExprCapture
   , replaceFieldReads
   , rewriteStmts
   ) where
@@ -11,20 +13,22 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (all, foldl)
+import Data.Foldable (all, any, foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
+import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsExpr(..)
-  , JsIdent(..)
+  , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsPass.AstUtil (isSimpleAtom)
+import Purjs.JsPass.AstUtil (declaredInStmts, isSimpleAtom, localRefsInExpr, localRefsInStmts)
+import Purjs.JsPass.Scope (allBoundInExpr, allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 -- | Verify every occurrence of `target` in `stmts` is strictly a `_k` field access.
@@ -91,10 +95,44 @@ parseFieldIndex = case _ of
   "_8" -> Just 7
   _ -> Nothing
 
+-- | True if any referenced field's free variables collide with top-level
+-- | declarations in `body` (which would cause JS TDZ or capture).
+hasTopDeclCapture :: JsIdent -> Array JsExpr -> Array JsStmt -> Boolean
+hasTopDeclCapture target fields body =
+  let
+    topDecls = declaredInStmts body
+    counts = countFieldReads target body
+  in
+    not (Set.isEmpty topDecls) && any
+      ( \ix -> case Map.lookup ix counts, Array.index fields ix of
+          Just cnt, Just e | cnt > 0 ->
+            not (Set.isEmpty (Set.intersection topDecls (localRefsInExpr e)))
+          _, _ -> false
+      )
+      (Array.range 0 (Array.length fields - 1))
+
+-- | True if any referenced field's free variables collide with any variable
+-- | bound inside `expr` (e.g. an inner arrow parameter or declaration).
+hasExprCapture :: JsIdent -> Array JsExpr -> JsExpr -> Boolean
+hasExprCapture target fields expr =
+  let
+    bound = allBoundInExpr expr
+    counts = countFieldReads target [ JsReturn (Just expr) ]
+  in
+    not (Set.isEmpty bound) && any
+      ( \ix -> case Map.lookup ix counts, Array.index fields ix of
+          Just cnt, Just e | cnt > 0 ->
+            not (Set.isEmpty (Set.intersection bound (localRefsInExpr e)))
+          _, _ -> false
+      )
+      (Array.range 0 (Array.length fields - 1))
+
 replaceFieldReads :: Boolean -> JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
 replaceFieldReads hoistNonLit target fields body =
   let
     counts = countFieldReads target body
+    innerBound = allBoundInStmts body
+    initUsed = Set.union innerBound (localRefsInStmts body)
     isSafeInline e = case e of
       JsInt _ -> true
       JsNumber _ -> true
@@ -111,22 +149,25 @@ replaceFieldReads hoistNonLit target fields body =
               cnt = case Map.lookup ix counts of
                 Just n -> n
                 Nothing -> 0
+              capturedInner =
+                not (Set.isEmpty (Set.intersection innerBound (localRefsInExpr fieldExpr)))
             in
               if cnt == 0 then acc
               else if
                 isSafeInline fieldExpr ||
-                  (not hoistNonLit && (cnt == 1 || isSimpleAtom fieldExpr)) then
+                  (not hoistNonLit && not capturedInner && (cnt == 1 || isSimpleAtom fieldExpr)) then
                 acc { repl = Map.insert ix fieldExpr acc.repl }
               else
                 let
-                  tmp = JsGenIdent (identToString target <> "_f" <> show (ix + 1))
+                  tmp = pickFresh acc.used (identToString target <> "_f" <> show (ix + 1))
                 in
-                  { prefix: Array.snoc acc.prefix
+                  { used: Set.insert tmp acc.used
+                  , prefix: Array.snoc acc.prefix
                       (JsConst (NonEmptyArray.singleton (Tuple tmp fieldExpr)))
                   , repl: Map.insert ix (JsVar (Qualified Nothing tmp)) acc.repl
                   }
       )
-      { prefix: [], repl: Map.empty :: Map Int JsExpr }
+      { used: initUsed, prefix: [], repl: Map.empty :: Map Int JsExpr }
       (Array.range 0 (Array.length fields - 1))
   in
     prefixAndMap.prefix <> rewriteStmts target prefixAndMap.repl body

@@ -32,6 +32,8 @@ import Purjs.JsPass.AstUtil
   )
 import Purjs.JsPass.MaybeDeforest.Fields
   ( countFieldReads
+  , hasExprCapture
+  , hasTopDeclCapture
   , onlyFieldReads
   , replaceFieldReads
   , rewriteStmts
@@ -92,7 +94,9 @@ tryRewriteTernaryChain stmts ix = do
           not
             ( onlyFieldReads tmpId [ JsReturn (Just eT) ]
                 && onlyFieldReads tmpId [ JsReturn (Just eF) ]
-            ) then Nothing
+            )
+            || hasExprCapture tmpId cT.fields eT
+            || hasExprCapture tmpId cF.fields eF then Nothing
         else do
           eT' <- inlineTernaryFields tmpId cT.fields eT
           eF' <- inlineTernaryFields tmpId cF.fields eF
@@ -139,7 +143,10 @@ tryRewriteCompoundAndIf stmts ix = do
           if tag1 == ctorT.tag then Just (Tuple cond ctorT)
           else if tag1 == ctorF.tag then Just (Tuple (negateCond cond) ctorF)
           else Nothing
-        if not (onlyFieldReads tmpId [ JsExprStmt guard2 ] && onlyFieldReads tmpId body1) then
+        if
+          not (onlyFieldReads tmpId [ JsExprStmt guard2 ] && onlyFieldReads tmpId body1)
+            || hasExprCapture tmpId ifCtor.fields guard2
+            || hasTopDeclCapture tmpId ifCtor.fields body1 then
           Nothing
         else do
           let rewritten = replaceFieldReads true tmpId ifCtor.fields [ JsIf guard2 body1 [] ]
@@ -172,7 +179,10 @@ tryRewriteTwoIfs stmts ix = do
         if tag1 == ctorT.tag && tag2 == ctorF.tag then Just (Tuple body1 body2)
         else if tag1 == ctorF.tag && tag2 == ctorT.tag then Just (Tuple body2 body1)
         else Nothing
-      if not (onlyFieldReads tmpId bodyT && onlyFieldReads tmpId bodyF) then Nothing
+      if
+        not (onlyFieldReads tmpId bodyT && onlyFieldReads tmpId bodyF)
+          || hasTopDeclCapture tmpId ctorT.fields bodyT
+          || hasTopDeclCapture tmpId ctorF.fields bodyF then Nothing
       else Just
         { nextIx: afterIdx
         , emitted:
@@ -196,7 +206,10 @@ tryRewriteSingleIf stmts ix = do
         if tag1 == ctorT.tag then Just (Tuple cond (Tuple ctorT ctorF))
         else if tag1 == ctorF.tag then Just (Tuple (negateCond cond) (Tuple ctorF ctorT))
         else Nothing
-      if not (onlyFieldReads tmpId body1 && onlyFieldReads tmpId restStmts) then Nothing
+      if
+        not (onlyFieldReads tmpId body1 && onlyFieldReads tmpId restStmts)
+          || hasTopDeclCapture tmpId ifCtor.fields body1
+          || hasTopDeclCapture tmpId fallCtor.fields restStmts then Nothing
       else do
         let
           hoistAllFall = case restStmts of

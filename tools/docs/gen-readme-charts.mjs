@@ -102,7 +102,7 @@ const CHARTS = [
     ticks: [0, 80, 160, 240, 320, 400],
     rows: [
       { label: 'JS FFI (imp.)', value: 67.66, bold: false },
-      { label: 'purjs', value: 92.43, bold: true },
+      { label: 'purjs', value: 77.38, bold: true },
       { label: 'JS FFI (FP)', value: 115.35, bold: false },
       { label: 'Arista backend-es', value: 226.37, bold: false },
       { label: 'iris', value: 285.56, bold: false },
@@ -122,7 +122,7 @@ const CHARTS = [
     ticks: [0, 2, 4, 6, 8, 10, 12, 14, 16],
     rows: [
       { label: 'JS FFI (imp.)', value: 2.7, display: '2.70x', bold: false },
-      { label: 'purjs', value: 3.69, display: '3.69x', bold: true },
+      { label: 'purjs', value: 3.09, display: '3.09x', bold: true },
       { label: 'JS FFI (FP)', value: 4.61, display: '4.61x', bold: false },
       { label: 'Arista backend-es', value: 9.04, display: '9.04x', bold: false },
       { label: 'iris', value: 11.41, display: '11.41x', bold: false },
@@ -142,7 +142,7 @@ const CHARTS = [
     ticks: [0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2],
     rows: [
       { label: 'JS FFI (imp.)', value: 0.2, display: '0.20x', bold: false },
-      { label: 'purjs', value: 0.27, display: '0.27x', bold: true },
+      { label: 'purjs', value: 0.23, display: '0.23x', bold: true },
       { label: 'JS FFI (FP)', value: 0.34, display: '0.34x', bold: false },
       { label: 'Arista backend-es', value: 0.66, display: '0.66x', bold: false },
       { label: 'iris', value: 0.84, display: '0.84x', bold: false },
@@ -160,9 +160,9 @@ const CHARTS = [
     plotLeft: 200,
     rows: [
       { label: 'PS → IR, mu', value: 2.68, bold: false },
-      { label: 'PS → JS, purjs --dev', value: 3.72, bold: true },
+      { label: 'PS → JS, purjs --dev', value: 4.37, bold: true },
       { label: 'PS → JS, iris', value: 9.79, bold: false },
-      { label: 'PS → JS, purjs', value: 10.79, bold: true },
+      { label: 'PS → JS, purjs', value: 10.96, bold: true },
       { label: 'PS → JS, purs', value: 48.21, bold: false },
     ],
   },
@@ -180,9 +180,9 @@ const CHARTS = [
     plotLeft: 200,
     rows: [
       { label: 'PS → IR, mu', value: 0.056, display: '0.056x', bold: false },
-      { label: 'PS → JS, purjs --dev', value: 0.077, display: '0.077x', bold: true },
+      { label: 'PS → JS, purjs --dev', value: 0.091, display: '0.091x', bold: true },
       { label: 'PS → JS, iris', value: 0.2, display: '0.20x', bold: false },
-      { label: 'PS → JS, purjs', value: 0.22, display: '0.22x', bold: true },
+      { label: 'PS → JS, purjs', value: 0.23, display: '0.23x', bold: true },
       { label: 'PS → JS, purs', value: 1.0, display: '1.00x', bold: false },
     ],
   },
@@ -198,8 +198,8 @@ const CHARTS = [
     plotLeft: 200,
     rows: [
       { label: 'PS → IR, mu', value: 0.35, bold: false },
-      { label: 'PS → JS, purjs --dev', value: 0.55, bold: true },
-      { label: 'PS → JS, purjs', value: 6.11, bold: true },
+      { label: 'PS → JS, purjs --dev', value: 0.63, bold: true },
+      { label: 'PS → JS, purjs', value: 6.0, bold: true },
       { label: 'PS → JS, iris', value: 7.07, bold: false },
       { label: 'PS → JS, purs', value: 22.29, bold: false },
     ],
@@ -218,7 +218,7 @@ const CHARTS = [
     plotLeft: 200,
     rows: [
       { label: 'PS → IR, mu', value: 0.016, display: '0.016x', bold: false },
-      { label: 'PS → JS, purjs --dev', value: 0.025, display: '0.025x', bold: true },
+      { label: 'PS → JS, purjs --dev', value: 0.028, display: '0.028x', bold: true },
       { label: 'PS → JS, purjs', value: 0.27, display: '0.27x', bold: true },
       { label: 'PS → JS, iris', value: 0.32, display: '0.32x', bold: false },
       { label: 'PS → JS, purs', value: 1.0, display: '1.00x', bold: false },

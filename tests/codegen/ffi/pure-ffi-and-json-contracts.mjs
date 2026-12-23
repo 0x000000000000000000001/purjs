@@ -395,6 +395,7 @@ test('Data.Argonaut.Core contract specializes JSON dispatch and falls back when 
         'import Prelude',
         'import Data.Argonaut.Core as J',
         'import Data.Either (Either(..))',
+        'import Data.Maybe (Maybe(..))',
         'import Data.Number (nan)',
         'import Effect (Effect)',
         'import Effect.Console (log)',
@@ -406,13 +407,30 @@ test('Data.Argonaut.Core contract specializes JSON dispatch and falls back when 
         'classify :: J.Json -> String',
         'classify = J.caseJson (const "null") (\\b -> "bool:" <> show b) (\\n -> "num:" <> show n) (\\s -> "str:" <> s) (\\_ -> "arr") (\\_ -> "obj")',
         '',
+        '-- Nested caseJsonObject + caseJsonString + repeated outer object lookups',
+        '-- (regression guard against IIFE flattening variable capture on $j).',
+        'decodeNestedRec :: J.Json -> Either String String',
+        'decodeNestedRec raw = do',
+        '  obj <- J.caseJsonObject (Left "not-obj") Right raw',
+        '  tVal <- case Object.lookup "title" obj of',
+        '    Nothing -> Left "missing-title"',
+        '    Just v -> Right v',
+        '  title <- J.caseJsonString (Left "bad-title") Right tVal',
+        '  vVal <- case Object.lookup "version" obj of',
+        '    Nothing -> Left "missing-version"',
+        '    Just v -> Right v',
+        '  ver <- J.caseJsonString (Left "bad-version") Right vVal',
+        '  pure (title <> ":" <> ver)',
+        '',
         'main :: Effect Unit',
         'main = do',
         '  let vals = [ J.jsonNull, J.fromBoolean true, J.fromNumber (-0.0), J.fromNumber nan, J.fromString "hi", J.fromArray [], J.fromObject Object.empty ]',
+        '  let recJson = J.fromObject (Object.insert "version" (J.fromString "2") (Object.insert "title" (J.fromString "purjs") Object.empty))',
         '  log (show (map classify vals))',
         '  log (show (map onlyStr [ J.jsonNull, J.fromString "ok", J.fromArray [] ]))',
         '  log (show [ J.isNull J.jsonNull, J.isNull (J.fromArray []), J.isObject (J.fromArray []), J.isObject (J.fromObject Object.empty) ])',
         '  log (show (J.toString (J.fromString "abc")))',
+        '  log (show (decodeNestedRec recJson))',
         '',
       ].join('\n'),
     );
@@ -432,6 +450,7 @@ test('Data.Argonaut.Core contract specializes JSON dispatch and falls back when 
     assert.equal(stdOut[1], '[(Left "not-str"),(Right "ok"),(Left "not-str")]');
     assert.equal(stdOut[2], '[true,false,false,true]');
     assert.equal(stdOut[3], '(Just "abc")');
+    assert.equal(stdOut[4], '(Right "purjs:2")');
 
     runPurjs(['--main', 'Main', '--output', 'out-patched', '--ffi', 'patched-ffi', '-q'], dir);
     const patchedOut = execFileSync(
@@ -443,5 +462,6 @@ test('Data.Argonaut.Core contract specializes JSON dispatch and falls back when 
       .split('\n');
     assert.equal(patchedOut[1], '[(Left "not-str"),(Right "patched:ok"),(Left "not-str")]');
     assert.equal(patchedOut[3], '(Just "patched:abc")');
+    assert.equal(patchedOut[4], '(Right "patched:purjs:patched:2")');
   });
 });

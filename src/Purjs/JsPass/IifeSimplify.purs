@@ -18,18 +18,16 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
-import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
   , JsExpr(..)
-  , JsIdent(..)
+  , JsIdent
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , declaredInStmts
@@ -37,11 +35,18 @@ import Purjs.JsPass.AstUtil
   , hasReturnInStmts
   , isPureExpr
   , localRefsInExpr
+  , localRefsInStmt
   , localRefsInStmts
   , mapBlocksBottomUp
   , mapExprsBottomUp
-  , substExpr
   , substStmts
+  )
+import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
+import Purjs.JsPass.Scope
+  ( allDeclaredInStmts
+  , pickFresh
+  , renameCollidingDecls
+  , renameCollidingInitAndExpr
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -71,139 +76,164 @@ flattenBlock stmts =
   let
     initDecls = declaredInStmts stmts
     initUsed = Set.union initDecls (Set.union (allDeclaredInStmts stmts) (localRefsInStmts stmts))
-    res = foldl step { decls: initDecls, used: initUsed, out: [] } stmts
+    suffixRefs = buildSuffixRefs (map localRefsInStmt stmts)
+    res = foldlWithIndex (flattenStep suffixRefs)
+      { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
+      stmts
   in
     inlineTailLocalCalls res.out
-  where
-  spliceBody acc body =
-    let
-      renamed = renameCollidingDecls acc.decls acc.used body
-      newDecls = declaredInStmts renamed
-    in
-      { decls: Set.union acc.decls newDecls
-      , used: Set.union acc.used (Set.union newDecls (allDeclaredInStmts renamed))
-      , body: renamed
-      }
 
-  step acc stmt = case stmt of
-    JsReturn (Just (JsCall (JsArrow [] body) [])) ->
-      let
-        sp = spliceBody acc body
-      in
-        { decls: sp.decls, used: sp.used, out: acc.out <> sp.body }
-    JsReturn (Just (JsBinary op (JsCall (JsArrow [] body) []) rhs))
-      | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init)
-      , isPureExpr rhs ->
-          let
-            forbidden = Set.union acc.decls (localRefsInExpr rhs)
-            used0 = Set.union acc.used (localRefsInExpr rhs)
-            res = renameCollidingInitAndExpr forbidden used0 init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union used0 (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init <> [ JsReturn (Just (JsBinary op res.expr rhs)) ]
-            }
-    JsReturn (Just (JsBinary op lhs (JsCall (JsArrow [] body) [])))
-      | op /= JsAnd && op /= JsOr
-      , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init)
-      , isPureExpr lhs ->
-          let
-            forbidden = Set.union acc.decls (localRefsInExpr lhs)
-            used0 = Set.union acc.used (localRefsInExpr lhs)
-            res = renameCollidingInitAndExpr forbidden used0 init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union used0 (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init <> [ JsReturn (Just (JsBinary op lhs res.expr)) ]
-            }
-    JsReturn (Just (JsUnary op (JsCall (JsArrow [] body) [])))
-      | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init) ->
-          let
-            res = renameCollidingInitAndExpr acc.decls acc.used init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union acc.used (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init <> [ JsReturn (Just (JsUnary op res.expr)) ]
-            }
-    JsExprStmt (JsAssign lhs@(JsVar (Qualified Nothing lhsId)) (JsCall (JsArrow [] body) [])) ->
-      case rewriteReturnsToAssign lhs body of
-        Just rewritten ->
-          let
-            allDecls = allDeclaredInStmts rewritten
-          in
-            if not (Set.member lhsId allDecls) then
-              let
-                sp = spliceBody acc rewritten
-              in
-                { decls: sp.decls, used: sp.used, out: acc.out <> sp.body }
-            else
-              acc { out = Array.snoc acc.out stmt }
-        Nothing ->
-          acc { out = Array.snoc acc.out stmt }
-    JsExprStmt (JsCall (JsArrow [] body) []) ->
-      case stripVoidReturn body of
-        Just stripped ->
-          let
-            sp = spliceBody acc stripped
-          in
-            { decls: sp.decls, used: sp.used, out: acc.out <> sp.body }
-        Nothing ->
-          acc { out = Array.snoc acc.out stmt }
-    JsConst bs
-      | [ Tuple id (JsCall (JsArrow [] body) []) ] <- NonEmptyArray.toArray bs
-      , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init) ->
-          let
-            forbidden = Set.insert id acc.decls
-            used0 = Set.insert id acc.used
-            res = renameCollidingInitAndExpr forbidden used0 init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union used0 (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init <> [ JsConst (NonEmptyArray.singleton (Tuple id res.expr)) ]
-            }
-    JsConst bs
-      | [ Tuple id (JsBinary op (JsCall (JsArrow [] body) []) rhs) ] <- NonEmptyArray.toArray bs
-      , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init)
-      , isPureExpr rhs ->
-          let
-            forbidden = Set.insert id (Set.union acc.decls (localRefsInExpr rhs))
-            used0 = Set.insert id (Set.union acc.used (localRefsInExpr rhs))
-            res = renameCollidingInitAndExpr forbidden used0 init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union used0 (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init
-                <> [ JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op res.expr rhs))) ]
-            }
-    JsConst bs
-      | [ Tuple id (JsBinary op lhs (JsCall (JsArrow [] body) [])) ] <- NonEmptyArray.toArray bs
-      , op /= JsAnd && op /= JsOr
-      , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
-      , not (hasReturnInStmts init)
-      , isPureExpr lhs ->
-          let
-            forbidden = Set.insert id (Set.union acc.decls (localRefsInExpr lhs))
-            used0 = Set.insert id (Set.union acc.used (localRefsInExpr lhs))
-            res = renameCollidingInitAndExpr forbidden used0 init retExpr
-            newDecls = declaredInStmts res.init
-          in
-            { decls: Set.union acc.decls newDecls
-            , used: Set.union used0 (allDeclaredInStmts res.init)
-            , out: acc.out <> res.init
-                <> [ JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs res.expr))) ]
-            }
-    _ ->
-      acc { out = Array.snoc acc.out stmt }
+buildSuffixRefs :: Array (Set.Set JsIdent) -> Array (Set.Set JsIdent)
+buildSuffixRefs refs = go (Array.length refs - 1) [] Set.empty
+  where
+  go ix acc cur
+    | ix < 0 = acc
+    | otherwise =
+        let
+          r = case Array.index refs ix of
+            Just s -> s
+            Nothing -> Set.empty
+        in
+          go (ix - 1) (Array.cons cur acc) (Set.union r cur)
+
+foldlWithIndex :: forall a b. (Int -> b -> a -> b) -> b -> Array a -> b
+foldlWithIndex f z arr =
+  (foldl (\st el -> { ix: st.ix + 1, acc: f st.ix st.acc el }) { ix: 0, acc: z } arr).acc
+
+type FlattenAcc =
+  { decls :: Set.Set JsIdent
+  , used :: Set.Set JsIdent
+  , prefixRefs :: Set.Set JsIdent
+  , out :: Array JsStmt
+  }
+
+spliceIntoAcc :: Set.Set JsIdent -> FlattenAcc -> Array JsStmt -> FlattenAcc
+spliceIntoAcc forbidden acc body =
+  let
+    renamed = renameCollidingDecls forbidden acc.used body
+    newDecls = declaredInStmts renamed
+    newRefs = localRefsInStmts renamed
+  in
+    { decls: Set.union acc.decls newDecls
+    , used: Set.union acc.used (Set.union newDecls (Set.union (allDeclaredInStmts renamed) newRefs))
+    , prefixRefs: Set.union acc.prefixRefs newRefs
+    , out: acc.out <> renamed
+    }
+
+spliceInitIntoAcc
+  :: Set.Set JsIdent
+  -> Set.Set JsIdent
+  -> FlattenAcc
+  -> Array JsStmt
+  -> JsExpr
+  -> (JsExpr -> JsStmt)
+  -> FlattenAcc
+spliceInitIntoAcc extraForb extraUsed acc init retExpr mkFinal =
+  let
+    res = renameCollidingInitAndExpr (Set.union extraForb acc.decls) (Set.union extraUsed acc.used)
+      init
+      retExpr
+    emitted = Array.snoc res.init (mkFinal res.expr)
+  in
+    { decls: Set.union acc.decls (declaredInStmts res.init)
+    , used: Set.union (Set.union extraUsed acc.used) (allDeclaredInStmts res.init)
+    , prefixRefs: Set.union acc.prefixRefs (localRefsInStmts emitted)
+    , out: acc.out <> emitted
+    }
+
+emitPlain :: FlattenAcc -> JsStmt -> FlattenAcc
+emitPlain acc stmt =
+  acc
+    { prefixRefs = Set.union acc.prefixRefs (localRefsInStmt stmt)
+    , out = Array.snoc acc.out stmt
+    }
+
+flattenStep :: Array (Set.Set JsIdent) -> Int -> FlattenAcc -> JsStmt -> FlattenAcc
+flattenStep suffixRefs ix acc stmt =
+  let
+    suf = case Array.index suffixRefs ix of
+      Just s -> s
+      Nothing -> Set.empty
+    otherRefs = Set.union acc.prefixRefs suf
+    baseForb = Set.union acc.decls otherRefs
+  in
+    case stmt of
+      JsReturn (Just retExpr) ->
+        flattenReturnStep otherRefs baseForb acc stmt retExpr
+      JsExprStmt (JsAssign lhs@(JsVar (Qualified Nothing lhsId)) (JsCall (JsArrow [] body) [])) ->
+        case rewriteReturnsToAssign lhs body of
+          Just rewritten | not (Set.member lhsId (allDeclaredInStmts rewritten)) ->
+            spliceIntoAcc (Set.insert lhsId baseForb) acc rewritten
+          _ -> emitPlain acc stmt
+      JsExprStmt (JsCall (JsArrow [] body) []) ->
+        case stripVoidReturn body of
+          Just stripped -> spliceIntoAcc baseForb acc stripped
+          Nothing -> emitPlain acc stmt
+      JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs ->
+        flattenConstStep otherRefs acc stmt id rhs
+      _ ->
+        emitPlain acc stmt
+
+flattenReturnStep
+  :: Set.Set JsIdent -> Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsExpr -> FlattenAcc
+flattenReturnStep otherRefs baseForb acc stmt = case _ of
+  JsCall (JsArrow [] body) [] ->
+    spliceIntoAcc baseForb acc body
+  JsBinary op (JsCall (JsArrow [] body) []) rhs
+    | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init)
+    , isPureExpr rhs ->
+        let
+          r = localRefsInExpr rhs
+        in
+          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+            (\e -> JsReturn (Just (JsBinary op e rhs)))
+  JsBinary op lhs (JsCall (JsArrow [] body) [])
+    | op /= JsAnd && op /= JsOr
+    , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init)
+    , isPureExpr lhs ->
+        let
+          r = localRefsInExpr lhs
+        in
+          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+            (\e -> JsReturn (Just (JsBinary op lhs e)))
+  JsUnary op (JsCall (JsArrow [] body) [])
+    | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init) ->
+        spliceInitIntoAcc otherRefs Set.empty acc init retExpr
+          (\e -> JsReturn (Just (JsUnary op e)))
+  _ ->
+    emitPlain acc stmt
+
+flattenConstStep :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsIdent -> JsExpr -> FlattenAcc
+flattenConstStep otherRefs acc stmt id = case _ of
+  JsCall (JsArrow [] body) []
+    | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init) ->
+        spliceInitIntoAcc (Set.insert id otherRefs) (Set.singleton id) acc init retExpr
+          (\e -> JsConst (NonEmptyArray.singleton (Tuple id e)))
+  JsBinary op (JsCall (JsArrow [] body) []) rhs
+    | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init)
+    , isPureExpr rhs ->
+        let
+          r = Set.insert id (localRefsInExpr rhs)
+        in
+          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+            (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op e rhs))))
+  JsBinary op lhs (JsCall (JsArrow [] body) [])
+    | op /= JsAnd && op /= JsOr
+    , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
+    , not (hasReturnInStmts init)
+    , isPureExpr lhs ->
+        let
+          r = Set.insert id (localRefsInExpr lhs)
+        in
+          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+            (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs e))))
+  _ ->
+    emitPlain acc stmt
 
 -- | Inline `const fn = (p1, ...) => { <non-recursive body> }; return fn(a1, ...);`
 -- | when `fn` is defined immediately before its sole tail call (typical result
@@ -224,7 +254,7 @@ inlineTailLocalCalls stmts =
             let
               prefix = Array.take (n - 2) stmts
               argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
-              outerDecls = Set.union (declaredInStmts prefix) argRefs
+              outerDecls = Set.unions [ declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
               outerUsed = Set.unions
                 [ outerDecls
                 , allDeclaredInStmts prefix
@@ -260,7 +290,7 @@ inlineTailLocalCalls stmts =
           }
         else
           let
-            p' = pickFresh acc.used p
+            p' = pickFresh acc.used (identToString p <> "$i")
           in
             { decls: Set.insert p' acc.decls
             , used: Set.insert p' acc.used
@@ -272,119 +302,6 @@ inlineTailLocalCalls stmts =
       body' = renameCollidingDecls paramRes.decls paramRes.used paramRes.body
     in
       paramRes.binds <> body'
-
-renameCollidingDecls :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
-renameCollidingDecls forbidden used0 body0 =
-  let
-    collisions = Array.fromFoldable (Set.intersection forbidden (declaredInStmts body0))
-    initUsed = Set.union used0 (Set.union (allDeclaredInStmts body0) (localRefsInStmts body0))
-  in
-    if Array.null collisions then body0
-    else
-      ( foldl
-          ( \acc oldId ->
-              let
-                newId = pickFresh acc.used oldId
-              in
-                { used: Set.insert newId acc.used
-                , body: renameTopDecl oldId newId acc.body
-                }
-          )
-          { used: initUsed, body: body0 }
-          collisions
-      ).body
-
-renameCollidingInitAndExpr
-  :: Set JsIdent
-  -> Set JsIdent
-  -> Array JsStmt
-  -> JsExpr
-  -> { init :: Array JsStmt, expr :: JsExpr }
-renameCollidingInitAndExpr forbidden used0 init0 expr0 =
-  let
-    collisions = Array.fromFoldable (Set.intersection forbidden (declaredInStmts init0))
-    initUsed = Set.unions
-      [ used0
-      , allDeclaredInStmts init0
-      , localRefsInStmts init0
-      , localRefsInExpr expr0
-      ]
-  in
-    if Array.null collisions then { init: init0, expr: expr0 }
-    else
-      let
-        res = foldl
-          ( \acc oldId ->
-              let
-                newId = pickFresh acc.used oldId
-              in
-                { used: Set.insert newId acc.used
-                , init: renameTopDecl oldId newId acc.init
-                , expr: substExpr oldId (JsVar (Qualified Nothing newId)) acc.expr
-                }
-          )
-          { used: initUsed, init: init0, expr: expr0 }
-          collisions
-      in
-        { init: res.init, expr: res.expr }
-
-pickFresh :: Set JsIdent -> JsIdent -> JsIdent
-pickFresh used base = go 0
-  where
-  prefix = identToString base <> "$i"
-  go n =
-    let
-      cand = JsGenIdent (prefix <> show n)
-    in
-      if Set.member cand used then go (n + 1) else cand
-
--- | Rename a top-level `const`/`let` binder `oldId` -> `newId` in a block and
--- | all non-shadowed references following its declaration.
-renameTopDecl :: JsIdent -> JsIdent -> Array JsStmt -> Array JsStmt
-renameTopDecl oldId newId = go 0 []
-  where
-  repl = JsVar (Qualified Nothing newId)
-
-  go ix acc stmts = case Array.index stmts ix of
-    Nothing -> acc
-    Just stmt -> case stmt of
-      JsConst bs | Array.any (\(Tuple id _) -> id == oldId) (NonEmptyArray.toArray bs) ->
-        let
-          rewritten = foldl
-            ( \a (Tuple id e) ->
-                let
-                  e' = if a.seen then substExpr oldId repl e else e
-                  id' = if id == oldId then newId else id
-                in
-                  { seen: a.seen || id == oldId, items: Array.snoc a.items (Tuple id' e') }
-            )
-            { seen: false, items: [] }
-            (NonEmptyArray.toArray bs)
-          stmt' = case NonEmptyArray.fromArray rewritten.items of
-            Just ne -> JsConst ne
-            Nothing -> stmt
-          tail' = substStmts oldId repl (Array.drop (ix + 1) stmts)
-        in
-          Array.snoc acc stmt' <> tail'
-      JsLet bs | Array.any (\(Tuple id _) -> id == oldId) (NonEmptyArray.toArray bs) ->
-        let
-          rewritten = foldl
-            ( \a (Tuple id mb) ->
-                let
-                  mb' = if a.seen then map (substExpr oldId repl) mb else mb
-                  id' = if id == oldId then newId else id
-                in
-                  { seen: a.seen || id == oldId, items: Array.snoc a.items (Tuple id' mb') }
-            )
-            { seen: false, items: [] }
-            (NonEmptyArray.toArray bs)
-          stmt' = case NonEmptyArray.fromArray rewritten.items of
-            Just ne -> JsLet ne
-            Nothing -> stmt
-          tail' = substStmts oldId repl (Array.drop (ix + 1) stmts)
-        in
-          Array.snoc acc stmt' <> tail'
-      _ -> go (ix + 1) (Array.snoc acc stmt) stmts
 
 -- | Strip an optional trailing return from a statement-position IIFE body if
 -- | there are no early returns anywhere before the final statement.
@@ -433,15 +350,3 @@ rewriteReturnsToAssign lhs stmts = case Array.uncons stmts of
           tail' <- rewriteReturnsToAssign lhs tail
           Just (Array.cons head tail')
       | otherwise -> Nothing
-
-allDeclaredInStmts :: Array JsStmt -> Set JsIdent
-allDeclaredInStmts = foldl step Set.empty
-  where
-  step acc = case _ of
-    JsConst bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
-    JsLet bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
-    JsIf _ t f -> Set.union acc (Set.union (allDeclaredInStmts t) (allDeclaredInStmts f))
-    JsWhile _ b -> Set.union acc (allDeclaredInStmts b)
-    JsFor r -> Set.union acc (Set.insert r.initIdent (allDeclaredInStmts r.body))
-    JsForIn r -> Set.union acc (Set.insert r.keyIdent (allDeclaredInStmts r.body))
-    _ -> acc

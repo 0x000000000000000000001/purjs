@@ -19,7 +19,7 @@ import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (any)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), isJust)
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Foreign.PureFfi (PureFfiMap, PureFfiRule(..))
@@ -39,6 +39,7 @@ import PureScript.Backend.Optimizer.Syntax
   , BackendOperator(..)
   , BackendOperator1(..)
   , BackendSyntax(..)
+  , Pair(..)
   )
 
 tryApplyPureFfi
@@ -143,14 +144,20 @@ mergeRecordUpdate isPure base updProps = case peel base of
 -- | branch body that reconstructs `CtorSaturated q ... [scrut._0, ..., scrut._k]`
 -- | directly back to `scrut` (eliminating redundant `Left`/`Right`/`Just` clones).
 simplifyIdentityCtorArm :: NeutralExpr -> NeutralExpr -> NeutralExpr
-simplifyIdentityCtorArm cond body = case peel cond of
+simplifyIdentityCtorArm cond body =
+  case matchIdentityCtorArm cond body of
+    Just scrut -> scrut
+    Nothing -> body
+
+matchIdentityCtorArm :: NeutralExpr -> NeutralExpr -> Maybe NeutralExpr
+matchIdentityCtorArm cond body = case peel cond of
   PrimOp (Op1 (OpIsTag tagQ) scrut)
     | isStableScrutinee (peel scrut)
     , CtorSaturated ctorQ _ _ _ fields <- peel body
     , ctorQ == tagQ
     , allFieldsProjectFrom tagQ scrut fields ->
-        scrut
-  _ -> body
+        Just scrut
+  _ -> Nothing
   where
   isStableScrutinee = case _ of
     Local _ _ -> true
@@ -183,16 +190,36 @@ isPartialTraverseArray expr = case peel expr of
   _ -> false
 
 -- | Fast O(AST) check to skip a pre-StaticSpec `Simplify` pass on modules that
--- | contain neither pure-FFI references, record updates, nor `traverseArrayImpl`.
+-- | contain none of the pre-StaticSpec rewrite triggers.
 moduleNeedsPreSimplify :: PureFfiMap -> BackendModule -> Boolean
 moduleNeedsPreSimplify pureFfi mod =
   any (\g -> any (\(Tuple _ e) -> exprHasTrigger e) g.bindings) mod.bindings
   where
   hasFfi = not (Map.isEmpty pureFfi)
 
+  isRecOrUpdate = case _ of
+    Lit (LitRecord _) -> true
+    Update _ _ -> true
+    _ -> false
+
+  isCoreUnaryCtorApp e = case peel e of
+    App fn args | [ _ ] <- NEA.toArray args, Var q <- peel fn -> case q of
+      Qualified (Just (ModuleName "Data.Either")) (Ident "Right") -> true
+      Qualified (Just (ModuleName "Data.Either")) (Ident "Left") -> true
+      Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just") -> true
+      _ -> false
+    _ -> false
+
   exprHasTrigger (NeutralExpr syn) = case syn of
     Var q | hasFfi && Map.member q pureFfi -> true
     Var (Qualified (Just (ModuleName "Data.Traversable")) (Ident "traverseArrayImpl")) -> true
-    Update _ _ -> true
-    PrimOp (Op1 (OpIsTag _) _) -> true
+    Update base _ | isRecOrUpdate (peel base) -> true
+    App fn _ | Fail _ <- peel fn -> true
+    PrimOp (Op1 (OpIsTag _) arg) | isCoreUnaryCtorApp arg -> true
+    Accessor target (GetCtorField _ _ _ _ _ 0) | isCoreUnaryCtorApp target -> true
+    Branch pairs def ->
+      NEA.any
+        (\(Pair c b) -> isJust (matchIdentityCtorArm c b) || exprHasTrigger c || exprHasTrigger b)
+        pairs
+        || exprHasTrigger def
     other -> any exprHasTrigger other

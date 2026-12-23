@@ -18,6 +18,7 @@ import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
+import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
@@ -28,7 +29,15 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsPass.AstUtil (isPureExpr, isSimpleAtom, mapBlocksBottomUp, mapExprsBottomUp)
+import Purjs.JsPass.AstUtil
+  ( isPureExpr
+  , isSimpleAtom
+  , localRefsInExpr
+  , localRefsInStmts
+  , mapBlocksBottomUp
+  , mapExprsBottomUp
+  )
+import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
@@ -82,31 +91,34 @@ rewriteBlock stmts = go 0 []
               if onlySafeFieldReads id fieldMap rest then
                 let
                   counts = countFieldReads id rest
+                  innerBound = allBoundInStmts rest
+                  initUsed = Set.union innerBound (localRefsInStmts rest)
                   prepared = foldl
                     ( \a (Tuple k e) ->
                         let
                           cnt = case Map.lookup k counts of
                             Just n -> n
                             Nothing -> 0
+                          captured =
+                            not (Set.isEmpty (Set.intersection innerBound (localRefsInExpr e)))
                         in
                           if cnt == 0 then
                             if isPureExpr e then a
                             else a { prefix = Array.snoc a.prefix (JsExprStmt e) }
-                          else if cnt == 1 && isSimpleAtom e then
-                            a { repl = Map.insert k e a.repl }
-                          else if cnt == 1 && isPureExpr e then
+                          else if not captured && cnt == 1 && isPureExpr e then
                             a { repl = Map.insert k e a.repl }
                           else
                             let
-                              tmp = JsGenIdent (identToString id <> "$p" <> show a.idx)
+                              tmp = pickFresh a.used (identToString id <> "$p" <> show a.idx)
                             in
                               { idx: a.idx + 1
+                              , used: Set.insert tmp a.used
                               , prefix: Array.snoc a.prefix
                                   (JsConst (NonEmptyArray.singleton (Tuple tmp e)))
                               , repl: Map.insert k (JsVar (Qualified Nothing tmp)) a.repl
                               }
                     )
-                    { idx: 0, prefix: [], repl: Map.empty :: Map String JsExpr }
+                    { idx: 0, used: initUsed, prefix: [], repl: Map.empty :: Map String JsExpr }
                     fieldList
                   rewrittenRest = rewriteFieldReads id prepared.repl rest
                 in

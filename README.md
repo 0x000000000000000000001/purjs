@@ -138,11 +138,11 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 **Far faster** than `purs` JS, `purs-backend-es` (Arista), [Iris](https://github.com/purefunctor/purescript-iris), and **hand-written functional JS**, and **on par with hand-written imperative JS**.
 
-![Runtime comparison across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime.svg?v=787d8cc9)
+![Runtime comparison across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime.svg?v=cc8a4bca)
 
-![Runtime comparison ratio vs C (-O3) across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime-ratio-c.svg?v=c65f8f2c)
+![Runtime comparison ratio vs C (-O3) across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime-ratio-c.svg?v=26791e19)
 
-![Runtime comparison ratio vs purs JS across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime-ratio-js.svg?v=197233e9)
+![Runtime comparison ratio vs purs JS across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime-ratio-js.svg?v=30678c6d)
 
 <sub>Source table: [151 benchmarks](https://github.com/0x000000000000000000001/polypurs#javascript)<br>Related tables: [Full-suite comparison](https://github.com/0x000000000000000000001/polypurs#c-reference) · [Extended](https://github.com/0x000000000000000000001/polypurs#extended-results) · [Applications](https://github.com/0x000000000000000000001/polypurs#application-results)</sub>
 
@@ -150,15 +150,15 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 **Faster** than [Iris](https://github.com/purefunctor/purescript-iris) in `--dev` and **far faster** than `purs → JS` in both `--dev` and release (cold + incremental rebuilds on [`b8x`](https://github.com/0x000000000000000000001/b8x.pub)).
 
-![End-to-end b8x compilation: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x.svg?v=ca73d528)
+![End-to-end b8x compilation: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x.svg?v=b9d85550)
 
-![End-to-end b8x compilation ratio vs purs JS: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x-ratio-js.svg?v=aca7df18)
+![End-to-end b8x compilation ratio vs purs JS: PS to IR (mu) and JS (purjs --dev, iris, purjs, purs) (lower is better)](docs/assets/bench-b8x-ratio-js.svg?v=13736b1f)
 
 **Incremental rebuilds (combined total of 3 single-file edit scenarios: entry literal, entry structural export, and shared utility):** **far faster** than both [Iris](https://github.com/purefunctor/purescript-iris) and `purs → JS` in `--dev` and release.
 
-![Incremental b8x compilation (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc.svg?v=e6e904b8)
+![Incremental b8x compilation (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc.svg?v=94027c41)
 
-![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=81808202)
+![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=501b42ea)
 
 <sub>Source table: [`b8x` JS vs Go vs PHP vs Rust](https://github.com/0x000000000000000000001/polypurs#focus-on-b8x-js-vs-go-vs-php-vs-rust-end-to-end-compilation-2711-modules-testmain)<br>Related table: [8 projects cold (vs JS host)](https://github.com/0x000000000000000000001/polypurs#-to-js)</sub>
 

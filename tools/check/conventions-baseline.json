@@ -10,7 +10,6 @@
     "src/Purjs/CodeGen/Foreign.purs": 429,
     "src/Purjs/Frontend/Compile.purs": 466,
     "src/Purjs/JsPass/AstUtil.purs": 471,
-    "src/Purjs/JsPass/IifeSimplify.purs": 447,
     "src/Purjs/JsPass/TcoRecordOpt.purs": 746,
     "src/Purjs/Printer.purs": 966,
     "src/Purjs/TastPass/Simplify.purs": 597
@@ -37,7 +36,6 @@
     "src/Purjs/Foreign/Contracts.purs::sha256K": 67,
     "src/Purjs/JsAst/Names.purs::reservedNames": 124,
     "src/Purjs/JsPass/AstUtil.purs::substStmts": 79,
-    "src/Purjs/JsPass/IifeSimplify.purs::flattenBlock": 138,
     "src/Purjs/JsPass/IifeSimplify.purs::inlineTailLocalCalls": 64,
     "src/Purjs/JsPass/LoopClean.purs::foldKnownGuards": 67,
     "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 162,
