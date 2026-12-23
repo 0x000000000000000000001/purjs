@@ -114,7 +114,7 @@ jobs:
       - name: End-to-end test examples/task-list-api (Node ${{ matrix.node }})
         run: node examples/task-list-api/test.mjs --bin bin/purjs.js
 
-      - name: Run 36 official Registry library suites (Node + Bun)
+      - name: Run synthetic Registry smoke suite (36 packages, Node + Bun)
         if: matrix.node == '24'
         run: node tools/test/run-library-tests.mjs --bin bin/purjs.js --runtime both
 
@@ -310,12 +310,63 @@ jobs:
           name: purjs-native-linux-amd64
           path: purjs/bin
 
-      - name: Verify candidate SHA-256 and run 36 Registry library suites (Node + Bun)
+      - name: Verify candidate SHA-256 and run synthetic Registry smoke suite (36 packages, Node + Bun)
         run: |
           (cd bin && sha256sum -c purjs-native-SHA256SUMS)
           chmod +x bin/purjs-native
           npm ci --ignore-scripts
           node tools/test/run-library-tests.mjs --bin bin/purjs-native --runtime both
+          rm -f bin/purjs-native-SHA256SUMS
+          test -z "$(git status --porcelain --untracked-files=all)"
+
+  upstream-modtest:
+    needs: native-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: purjs
+    steps:
+      - name: Checkout purjs
+        uses: actions/checkout@v4
+        with:
+          path: purjs
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: purjs/package-lock.json
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Download purjs-native candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: purjs-native-linux-amd64
+          path: purjs/bin
+
+      - name: Cache Spago and upstream Registry clones
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/spago-nodejs
+            ~/.cache/spago
+            ~/.cache/purjs-modtest
+          key: modtest-${{ runner.os }}-${{ hashFiles('purjs/tools/test/modtest-manifest.json') }}
+
+      - name: Verify candidate SHA-256 and run upstream Registry test suites shard ${{ matrix.shard }}/4 (Release + --dev, Node + Bun)
+        run: |
+          (cd bin && sha256sum -c purjs-native-SHA256SUMS)
+          chmod +x bin/purjs-native
+          npm ci --ignore-scripts
+          ./bin/modtest --bin bin/purjs-native --mode both --runtime both --shard ${{ matrix.shard }}/4
           rm -f bin/purjs-native-SHA256SUMS
           test -z "$(git status --porcelain --untracked-files=all)"
 

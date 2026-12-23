@@ -200,13 +200,25 @@
 ### 7.2 Release `v1.0.0`
 - [x] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`, `bootstrap-sources.json`).
 - [x] Pousser la branche / fusionner dans `main` et vérifier la CI GitHub Actions verte.
-- [ ] Bootstrap npm + OIDC Trusted Publishing (`@keywinf/purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml`.
+- [x] Bootstrap npm + OIDC Trusted Publishing (`@keywinf/purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml` (vérifié live : GitHub Release `v1.0.0`, `install.sh`, `@keywinf/purjs@1.0.0` avec provenance Sigstore).
 
 ---
 
-## Phase 8 : Post-`v1.0.0` (`v1.1+`) : Optimisation systématique des ratios (`G/JS`, `μ/JS`, `Q₂/JS`, `G/C`, `Q₄/JS`)
+## Phase 8 : Post-`v1.0.0` (`v1.0.1` & `v1.1+`) : Suites upstream, Application Results et optimisation des ratios
 
-> **Règle stricte :** après la publication de la `v1.0.0`, améliorer autant que possible l'ensemble des **ratios** (moyenne géométrique `G/JS` & `G/C`, moyenne arithmétique `μ/JS` & `μ/C`, médiane `Q₂/JS`, pire cas `Q₄/JS`) et non uniquement les temps totaux, **exclusivement par des passes générales et préservant la sémantique (zéro overfitting benchmark, tests multi-types obligatoires)**.
+### 8.1 Suites de tests upstream Registry (`bin/modtest`) et CI
+- [x] Créer `bin/modtest` (`tools/test/modtest-runner.mjs` + `tools/test/modtest-manifest.json`) exécutant les **vraies suites de tests upstream complètes** (`Test.Main`, QuickCheck, Spec, Aff, Parsing, Node stdlib, etc.) de 40 paquets majeurs du Registry PureScript officiel épinglés à `77.10.1` (zéro fork `purjs-*`, modes Release et `--dev`, Node et Bun).
+- [x] Intégrer `bin/modtest` dans `.github/workflows/check.yml` (`upstream-modtest`, 4 shards avec cache git/spago) et corriger les 3 bugs révélés (`ArrayLoops/Sort.purs` `undefined`, `TailBool.purs` TCO `&&`/`||`, `StaticSpec/Support.purs` `UncurriedAbs`) avec tests de régression dédiés.
+- [x] Distinguer clairement le smoke test synthétique (`tools/test/run-library-tests.mjs`) des vraies suites upstream (`bin/modtest`) dans `check.yml`, `README.md` et `docs/testing.md`.
+- [ ] Suivi frontend `mu` : résoudre les 2 échecs typechecker `mu` rencontrés sur les tests upstream de `profunctor-lenses@v8.0.0` (subsomption rank-2 `Wander`) et `variant@v8.0.0` (`over` sur ligne ouverte), puis les ajouter au manifeste `bin/modtest`.
+
+### 8.2 `Application Results` dans `polypurs` (`polypurs-purjs`)
+- [ ] Ajouter la colonne `purjs` dans `#### Application Results` de `polypurs-purjs/README.md` et mesurer `purjs` sur les 7 scénarios d'applications réelles (`CST` corpus, `CST` fixture, `tidy`, `tidy` 10x, `b8x` 287 tests, `gopurs` 50 packages, `phpurs` 20 projects).
+- [ ] Régénérer `docs/assets/charts/apps-go.svg` et `docs/assets/charts/apps-go-ratio-js.svg` via `bin/gen-readme-charts.mjs` dans `polypurs-purjs` (isolation worktree stricte).
+
+### 8.3 Optimisation systématique des ratios (`G/JS`, `μ/JS`, `Q₂/JS`, `G/C`, `Q₄/JS`)
+
+> **Règle stricte :** améliorer autant que possible l'ensemble des **ratios** (moyenne géométrique `G/JS` & `G/C`, moyenne arithmétique `μ/JS` & `μ/C`, médiane `Q₂/JS`, pire cas `Q₄/JS`) et non uniquement les temps totaux, **exclusivement par des passes générales et préservant la sémantique (zéro overfitting benchmark, tests multi-types obligatoires)**.
 
 - [ ] Auditer par famille structurelle les pires ratios `purjs / js-fficc` et `purjs / purs` sur les 151 benchmarks (sans cibler de nom de test).
 - [ ] Pousser la spécialisation récursive d'`Ord` / `Eq` et les passes collections générales (`ListFusion`, déforestation `Data.Map` / `Data.Set`, `EnumRegions` avec `Leaf`/`Nothing` unboxés, `RecordBuilder` compile-time).

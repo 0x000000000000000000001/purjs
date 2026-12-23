@@ -235,8 +235,8 @@ codegenModule
   :: CodegenOptions -> CtorMetaMap -> FnArityMap -> Set ModuleName -> BackendModule -> CodegenResult
 codegenModule options prevCtors prevArities verifiedContracts modOriginal =
   let
-    mod = modOriginal
-      { bindings = map (normalizeGroup options.devMode verifiedContracts) modOriginal.bindings }
+    norm = normalizeGroup modOriginal.name options.devMode verifiedContracts
+    mod = modOriginal { bindings = map norm modOriginal.bindings }
     ctorMeta = Map.union (extractModuleCtors mod) prevCtors
     foreignIdents = Map.keys mod.foreign
     topLevelBound =

@@ -88,8 +88,6 @@ peelStagedFn = go [] []
         arr = NEA.toArray ps
       in
         go (A.snoc stages (StageAbs arr)) (params <> arr) body
-    UncurriedAbs ps body ->
-      go (A.snoc stages (StageAbs ps)) (params <> ps) body
     Let ident lvl val body | not (hasEffects val) && not (hasLetRec val) ->
       go (A.snoc stages (StageLet (Tuple ident lvl) val)) params body
     _ -> { stages, params, body: expr }
@@ -187,7 +185,9 @@ addExportedRec modName privateNames acc ident expr
   , not (hasLetRec expr)
   , not (mentionsAnyLocal modName privateNames expr) =
       let
-        k = A.length (peelStagedFn expr).params
+        k = case peel expr of
+          UncurriedAbs ps _ -> A.length ps
+          _ -> A.length (peelStagedFn expr).params
       in
         if k >= 2 && k <= Budget.letRecLiftMaxParams then
           Map.insert (Qualified (Just modName) ident)

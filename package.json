@@ -66,6 +66,7 @@
     "golden:update": "node tests/golden/run.mjs --update",
     "test:smoke": "node tools/test/release-smoke.mjs",
     "test:libraries": "node tools/test/run-library-tests.mjs",
+    "test:modtest": "node tools/test/modtest-runner.mjs",
     "test:passing": "node tools/test/run-passing.mjs --mode both --runtime both",
     "prepare": "npm run build"
   },

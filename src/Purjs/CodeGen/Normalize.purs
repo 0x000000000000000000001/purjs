@@ -25,6 +25,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Traversable (mapAccumL)
 import Data.Tuple (Tuple(..), fst, snd)
+import Purjs.CodeGen.TailBool as TailBool
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup)
 import PureScript.Backend.Optimizer.CoreFn
   ( ExprType(ADT, Record, Row)
@@ -42,13 +43,14 @@ import PureScript.Backend.Optimizer.Syntax
   )
 
 normalizeGroup
-  :: forall a
-   . Boolean
+  :: ModuleName
+  -> Boolean
   -> Set ModuleName
-  -> BackendBindingGroup a NeutralExpr
-  -> BackendBindingGroup a NeutralExpr
-normalizeGroup devMode verifiedContracts g =
-  g { bindings = map (map (normalizeExpr devMode verifiedContracts)) g.bindings }
+  -> BackendBindingGroup Ident NeutralExpr
+  -> BackendBindingGroup Ident NeutralExpr
+normalizeGroup modName devMode verifiedContracts g =
+  TailBool.desugarGroup modName
+    (g { bindings = map (map (normalizeExpr devMode verifiedContracts)) g.bindings })
 
 normalizeExpr :: Boolean -> Set ModuleName -> NeutralExpr -> NeutralExpr
 normalizeExpr devMode verifiedContracts root =

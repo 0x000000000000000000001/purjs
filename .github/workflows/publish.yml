@@ -99,7 +99,7 @@ jobs:
       - name: Fetch registry tarball, compare bytes, and smoke test
         run: |
           mkdir -p "$RUNNER_TEMP/registry"
-          deadline=$((SECONDS + 300))
+          deadline=$((SECONDS + 600))
           until npm pack "@keywinf/purjs@${RELEASE_VERSION}" --ignore-scripts --pack-destination "$RUNNER_TEMP/registry"; do
             if [ "$SECONDS" -ge "$deadline" ]; then
               echo "Timed out waiting for @keywinf/purjs@${RELEASE_VERSION} on npm" >&2

@@ -49,12 +49,11 @@ analyzeRec nodeLimit originMod ident expr =
   if not (bounded nodeLimit expr) || hasEffects expr || hasLetRec expr then Nothing
   else
     let
-      isUncurried = case peel expr of
-        UncurriedAbs _ _ -> true
-        _ -> false
-      fn = peelStagedFn expr
+      Tuple isUncurried fn = case peel expr of
+        UncurriedAbs ps body -> Tuple true { stages: [ StageAbs ps ], params: ps, body }
+        _ -> Tuple false (peelStagedFn expr)
       k = A.length fn.params
-      validShape = if isUncurried then A.length fn.stages == 1 else true
+      validShape = true
     in
       if not validShape || k < 2 || k > Budget.letRecLiftMaxParams then Nothing
       else if any (stageMentionsVar originMod ident) fn.stages then Nothing

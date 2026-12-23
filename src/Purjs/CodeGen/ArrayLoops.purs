@@ -28,6 +28,7 @@ import Prelude
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
+import Purjs.CodeGen.ArrayLoops.Sort as ArraySort
 import Purjs.CodeGen.ContractIntrinsics as ContractIntrinsics
 import Purjs.CodeGen.ContractIntrinsics.Strings as Strings
 import Purjs.JsAst
@@ -849,129 +850,19 @@ isPrimEqFn (TcoExpr _ syn) = case syn of
     OpBooleanOrd OpEq -> true
     _ -> false
 
--- | Consumer: `Data.Array.sortBy(comp)(xs)` / `sortByImpl(comp, fromOrd, xs)`
--- | Uses ES2019+ spec-stable `Array.prototype.sort` on a fresh `.slice()` copy
--- | with a monomorphic call-site comparator, preserving purity, stability, and
--- | exact IEEE-754 `NaN` / `-0.0` semantics.
 emitSortBy :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
-emitSortBy ctx compTco xsTco =
-  let
-    Tuple xsId env1 = ctx.genFresh "xs" ctx.env
-    xsVar = JsVar (Qualified Nothing xsId)
-    Tuple cmpSetup _ = buildSortComparator ctx env1 compTco
-    sortCall = JsCall (JsProp (JsCall (JsProp xsVar "slice") []) "sort") [ JsArrayVal cmpSetup.fn ]
-    stmts =
-      [ mkConst xsId (ctx.codegenExpr ctx.env xsTco)
-      , JsIf (JsBinary JsLt (JsProp xsVar "length") (JsInt 2)) [ JsReturn (Just xsVar) ] []
-      ]
-        <> cmpSetup.setup
-        <> [ JsReturn (Just sortCall) ]
-  in
-    JsCall (JsArrow [] stmts) []
-
-data PrimCmpKind = CmpIntFast | CmpGenericPrim
-
-matchPrimOrdCompare :: TcoExpr -> Maybe PrimCmpKind
-matchPrimOrdCompare (TcoExpr _ syn) = case syn of
-  Accessor (TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Ord")) (Ident name))))
-    (GetProp "compare") ->
-    case name of
-      "ordInt" -> Just CmpIntFast
-      "ordNumber" -> Just CmpGenericPrim
-      "ordString" -> Just CmpGenericPrim
-      "ordChar" -> Just CmpGenericPrim
-      "ordBoolean" -> Just CmpGenericPrim
-      _ -> Nothing
-  App (TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Ord")) (Ident name)))) bs
-    | [ TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Ordering")) (Ident "LT")))
-      , TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Ordering")) (Ident "EQ")))
-      , TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Ordering")) (Ident "GT")))
-      ] <- NonEmptyArray.toArray bs ->
-        case name of
-          "ordIntImpl" -> Just CmpIntFast
-          "ordNumberImpl" -> Just CmpGenericPrim
-          "ordStringImpl" -> Just CmpGenericPrim
-          "ordCharImpl" -> Just CmpGenericPrim
-          "ordBooleanImpl" -> Just CmpGenericPrim
-          _ -> Nothing
-  _ -> Nothing
-
-buildSortComparator
-  :: forall env. LoopCtx env -> env -> TcoExpr -> Tuple { setup :: Array JsStmt, fn :: JsExpr } env
-buildSortComparator ctx env0 compTco = case matchPrimOrdCompare compTco of
-  Just CmpIntFast ->
-    let
-      Tuple aId env1 = ctx.genFresh "sa" env0
-      Tuple bId env2 = ctx.genFresh "sb" env1
-      aVar = JsVar (Qualified Nothing aId)
-      bVar = JsVar (Qualified Nothing bId)
-    in
-      Tuple { setup: [], fn: JsArrow [ aId, bId ] [ JsReturn (Just (JsBinary JsSub aVar bVar)) ] }
-        env2
-  Just CmpGenericPrim ->
-    let
-      Tuple aId env1 = ctx.genFresh "sa" env0
-      Tuple bId env2 = ctx.genFresh "sb" env1
-      aVar = JsVar (Qualified Nothing aId)
-      bVar = JsVar (Qualified Nothing bId)
-      body = JsTernary (JsBinary JsLt aVar bVar) (JsInt (-1))
-        (JsTernary (JsBinary JsEq aVar bVar) (JsInt 0) (JsInt 1))
-    in
-      Tuple { setup: [], fn: JsArrow [ aId, bId ] [ JsReturn (Just body) ] } env2
-  Nothing -> case compTco of
-    -- Direct comparing pattern: `(x) => (y) => ordPrim.compare(fx)(fy)`
-    TcoExpr _ (Abs args (TcoExpr _ (App fnCall callArgs)))
-      | [ Tuple p1 l1, Tuple p2 l2 ] <- NonEmptyArray.toArray args
-      , [ arg1, arg2 ] <- NonEmptyArray.toArray callArgs
-      , Just kind <- matchPrimOrdCompare fnCall ->
-          let
-            Tuple id1 env1 = ctx.freshName p1 l1 env0
-            Tuple id2 env2 = ctx.freshName p2 l2 env1
-            e1 = ctx.codegenExpr env2 arg1
-            e2 = ctx.codegenExpr env2 arg2
-          in
-            case kind of
-              CmpIntFast ->
-                Tuple
-                  { setup: []
-                  , fn: JsArrow [ JsUserIdent id1, JsUserIdent id2 ]
-                      [ JsReturn (Just (JsBinary JsSub e1 e2)) ]
-                  }
-                  env2
-              CmpGenericPrim ->
-                let
-                  Tuple lId env3 = ctx.genFresh "sl" env2
-                  Tuple rId env4 = ctx.genFresh "sr" env3
-                  lVar = JsVar (Qualified Nothing lId)
-                  rVar = JsVar (Qualified Nothing rId)
-                  cmpExpr = JsTernary (JsBinary JsLt lVar rVar) (JsInt (-1))
-                    (JsTernary (JsBinary JsEq lVar rVar) (JsInt 0) (JsInt 1))
-                in
-                  Tuple
-                    { setup: []
-                    , fn: JsArrow [ JsUserIdent id1, JsUserIdent id2 ]
-                        [ mkConst lId e1, mkConst rId e2, JsReturn (Just cmpExpr) ]
-                    }
-                    env4
-    _ ->
+emitSortBy ctx = ArraySort.emitSortBy
+  { env: ctx.env
+  , genFresh: ctx.genFresh
+  , freshName: ctx.freshName
+  , codegenExpr: ctx.codegenExpr
+  , hoistAndApply2: \env0 compTco aVar bVar ->
       let
         Tuple cbHoist env1 = hoistCb ctx env0 "cmp" compTco
-        Tuple aId env2 = ctx.genFresh "sa" env1
-        Tuple bId env3 = ctx.genFresh "sb" env2
-        Tuple cId env4 = ctx.genFresh "sc" env3
-        aVar = JsVar (Qualified Nothing aId)
-        bVar = JsVar (Qualified Nothing bId)
-        cVar = JsVar (Qualified Nothing cId)
-        applied = applyCb2 ctx env4 cbHoist.cb aVar bVar
-        ret = JsTernary (JsBinary JsEq cVar (JsInt 0)) (JsInt (-1))
-          (JsTernary (JsBinary JsEq cVar (JsInt 2)) (JsInt 0) (JsInt 1))
+        applied = applyCb2 ctx env1 cbHoist.cb aVar bVar
       in
-        Tuple
-          { setup: cbHoist.setup
-          , fn: JsArrow [ aId, bId ]
-              (applied.prefix <> [ mkConst cId applied.expr, JsReturn (Just ret) ])
-          }
-          env4
+        Tuple { setup: cbHoist.setup, prefix: applied.prefix, expr: applied.expr } applied.env
+  }
 
 -- | Consumer: `Data.Traversable.traverseArrayImpl(apply)(map)(pure)(f)(src)`
 -- | Specializes Maybe, Either, Effect/ST, Identity, and associative Const

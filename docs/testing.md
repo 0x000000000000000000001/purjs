@@ -35,7 +35,21 @@ node tools/test/run-passing.mjs --bin bin/purjs-native --mode both --runtime bot
 node tools/test/run-passing.mjs --bin bin/purjs-native --dev --mode modular --runtime node --jobs 6
 ```
 
-## 4. Official PureScript Registry library suites (`36` packages)
+## 4. Official PureScript Registry libraries: upstream suites (`bin/modtest`) and synthetic smoke
+
+### Complete upstream Registry test suites (`40` packages)
+
+```bash
+./bin/modtest --mode both --runtime both
+# Target specific packages or shard in CI:
+./bin/modtest aff spec arrays parsing --mode both --runtime both
+./bin/modtest --list
+./bin/modtest --dev --keep-going
+```
+
+Shallow-clones official upstream repositories pinned to exact package-set tags in `tools/test/modtest-manifest.json` (zero `purjs-*` forks), compiles each package's complete upstream `src/` + `test/` suite (`Test.Main`, QuickCheck, Spec, Aff, Parsing, Node stdlib, etc.) with `purjs --spago-test --main Test.Main` in Release and `--dev`, and executes them on Node.js (V8) and Bun (JSC).
+
+### Synthetic multi-library smoke suite (`36` packages)
 
 ```bash
 npm run test:libraries
@@ -43,7 +57,7 @@ npm run test:libraries
 node tools/test/run-library-tests.mjs --bin bin/purjs-native --runtime both
 ```
 
-Compiles and executes 36 official Registry packages (zero `purjs-*` forks) in Release modular, Release `--bundle-only`, and `--dev` modular modes.
+Compiles and executes a single synthetic smoke module importing 36 official Registry packages in Release modular, Release `--bundle`, and `--dev` modular modes.
 
 ## 5. Release smoke, E2E examples & JS == Native identity
 

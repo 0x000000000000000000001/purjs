@@ -1,0 +1,955 @@
+{
+  "packageSet": "77.10.1",
+  "packages": [
+    {
+      "name": "prelude",
+      "repo": "purescript/purescript-prelude",
+      "tag": "v6.0.2",
+      "main": "Test.Main",
+      "deps": [],
+      "testDeps": []
+    },
+    {
+      "name": "arrays",
+      "repo": "purescript/purescript-arrays",
+      "tag": "v7.3.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "control",
+        "foldable-traversable",
+        "functions",
+        "maybe",
+        "nonempty",
+        "partial",
+        "prelude",
+        "safe-coerce",
+        "st",
+        "tailrec",
+        "tuples",
+        "unfoldable",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "const",
+        "minibench"
+      ]
+    },
+    {
+      "name": "lists",
+      "repo": "purescript/purescript-lists",
+      "tag": "v7.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "control",
+        "foldable-traversable",
+        "lazy",
+        "maybe",
+        "newtype",
+        "nonempty",
+        "partial",
+        "prelude",
+        "tailrec",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "arrays",
+        "assert",
+        "console",
+        "minibench"
+      ]
+    },
+    {
+      "name": "strings",
+      "repo": "purescript/purescript-strings",
+      "tag": "v6.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "control",
+        "either",
+        "enums",
+        "foldable-traversable",
+        "gen",
+        "integers",
+        "maybe",
+        "newtype",
+        "nonempty",
+        "partial",
+        "prelude",
+        "tailrec",
+        "tuples",
+        "unfoldable",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "minibench"
+      ]
+    },
+    {
+      "name": "strings-extra",
+      "repo": "purescript-contrib/purescript-strings-extra",
+      "tag": "v4.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "foldable-traversable",
+        "prelude",
+        "strings",
+        "unicode"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "effect",
+        "integers",
+        "maybe"
+      ]
+    },
+    {
+      "name": "ordered-collections",
+      "repo": "purescript/purescript-ordered-collections",
+      "tag": "v3.2.0",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "foldable-traversable",
+        "gen",
+        "lists",
+        "maybe",
+        "partial",
+        "prelude",
+        "st",
+        "tailrec",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "minibench",
+        "quickcheck"
+      ]
+    },
+    {
+      "name": "foldable-traversable",
+      "repo": "purescript/purescript-foldable-traversable",
+      "tag": "v6.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "const",
+        "control",
+        "either",
+        "functors",
+        "identity",
+        "maybe",
+        "newtype",
+        "orders",
+        "prelude",
+        "tuples"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "integers",
+        "unsafe-coerce"
+      ]
+    },
+    {
+      "name": "aff",
+      "repo": "purescript-contrib/purescript-aff",
+      "tag": "v8.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "control",
+        "datetime",
+        "effect",
+        "either",
+        "exceptions",
+        "foldable-traversable",
+        "functions",
+        "maybe",
+        "newtype",
+        "parallel",
+        "prelude",
+        "refs",
+        "tailrec",
+        "transformers",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "arrays",
+        "assert",
+        "console",
+        "minibench",
+        "partial",
+        "st"
+      ]
+    },
+    {
+      "name": "avar",
+      "repo": "purescript-contrib/purescript-avar",
+      "tag": "v5.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "aff",
+        "effect",
+        "either",
+        "exceptions",
+        "functions",
+        "maybe"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "foldable-traversable",
+        "prelude",
+        "refs",
+        "transformers"
+      ]
+    },
+    {
+      "name": "spec",
+      "repo": "purescript-spec/purescript-spec",
+      "tag": "v8.1.2",
+      "main": "Test.Main",
+      "buildInfo": true,
+      "runArgs": [
+        "--example-matches",
+        "^(?!Integration tests)"
+      ],
+      "deps": [
+        "aff",
+        "ansi",
+        "arrays",
+        "avar",
+        "bifunctors",
+        "control",
+        "datetime",
+        "effect",
+        "either",
+        "exceptions",
+        "foldable-traversable",
+        "fork",
+        "identity",
+        "integers",
+        "lists",
+        "maybe",
+        "newtype",
+        "now",
+        "ordered-collections",
+        "parallel",
+        "pipes",
+        "prelude",
+        "refs",
+        "strings",
+        "tailrec",
+        "transformers",
+        "tuples"
+      ],
+      "testDeps": [
+        "console",
+        "node-buffer",
+        "node-child-process",
+        "node-event-emitter",
+        "node-fs",
+        "node-os",
+        "node-process",
+        "node-streams",
+        "spec-node"
+      ]
+    },
+    {
+      "name": "quickcheck",
+      "repo": "purescript/purescript-quickcheck",
+      "tag": "v8.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "console",
+        "control",
+        "effect",
+        "either",
+        "enums",
+        "exceptions",
+        "foldable-traversable",
+        "gen",
+        "identity",
+        "integers",
+        "lazy",
+        "lcg",
+        "lists",
+        "maybe",
+        "newtype",
+        "nonempty",
+        "numbers",
+        "partial",
+        "prelude",
+        "record",
+        "st",
+        "strings",
+        "tailrec",
+        "transformers",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert"
+      ]
+    },
+    {
+      "name": "argonaut-core",
+      "repo": "purescript-contrib/purescript-argonaut-core",
+      "tag": "v7.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "control",
+        "either",
+        "foreign-object",
+        "functions",
+        "gen",
+        "maybe",
+        "nonempty",
+        "prelude",
+        "strings",
+        "tailrec"
+      ],
+      "testDeps": [
+        "console",
+        "effect",
+        "partial",
+        "quickcheck",
+        "tuples"
+      ]
+    },
+    {
+      "name": "argonaut-codecs",
+      "repo": "purescript-contrib/purescript-argonaut-codecs",
+      "tag": "v9.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "argonaut-core",
+        "arrays",
+        "effect",
+        "foreign-object",
+        "identity",
+        "integers",
+        "maybe",
+        "nonempty",
+        "ordered-collections",
+        "prelude",
+        "record"
+      ],
+      "testDeps": [
+        "assert",
+        "bifunctors",
+        "console",
+        "either",
+        "exceptions",
+        "foldable-traversable",
+        "gen",
+        "lists",
+        "quickcheck",
+        "strings",
+        "transformers",
+        "tuples"
+      ]
+    },
+    {
+      "name": "argonaut-generic",
+      "repo": "purescript-contrib/purescript-argonaut-generic",
+      "tag": "v8.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "argonaut-codecs",
+        "argonaut-core",
+        "prelude",
+        "record"
+      ],
+      "testDeps": [
+        "arrays",
+        "assert",
+        "bifunctors",
+        "console",
+        "control",
+        "effect",
+        "either",
+        "exceptions",
+        "foreign-object",
+        "partial",
+        "strings"
+      ]
+    },
+    {
+      "name": "parsing",
+      "repo": "purescript-contrib/purescript-parsing",
+      "tag": "v11.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "control",
+        "effect",
+        "either",
+        "enums",
+        "foldable-traversable",
+        "functions",
+        "identity",
+        "integers",
+        "lazy",
+        "lists",
+        "maybe",
+        "newtype",
+        "nullable",
+        "numbers",
+        "partial",
+        "prelude",
+        "st",
+        "strings",
+        "tailrec",
+        "transformers",
+        "tuples",
+        "unfoldable",
+        "unicode",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert",
+        "bifunctors",
+        "console",
+        "node-process",
+        "nonempty"
+      ]
+    },
+    {
+      "name": "transformers",
+      "repo": "purescript/purescript-transformers",
+      "tag": "v6.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "distributive",
+        "effect",
+        "either",
+        "exceptions",
+        "foldable-traversable",
+        "identity",
+        "lazy",
+        "maybe",
+        "newtype",
+        "prelude",
+        "st",
+        "tailrec",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "arrays",
+        "console"
+      ]
+    },
+    {
+      "name": "datetime",
+      "repo": "purescript/purescript-datetime",
+      "tag": "v6.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "control",
+        "either",
+        "enums",
+        "foldable-traversable",
+        "functions",
+        "gen",
+        "integers",
+        "lists",
+        "maybe",
+        "newtype",
+        "numbers",
+        "ordered-collections",
+        "partial",
+        "prelude",
+        "tuples"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "strings"
+      ]
+    },
+    {
+      "name": "js-date",
+      "repo": "purescript-contrib/purescript-js-date",
+      "tag": "v8.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "datetime",
+        "effect",
+        "exceptions",
+        "foreign",
+        "integers",
+        "now"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "either",
+        "enums",
+        "functions",
+        "maybe",
+        "numbers",
+        "partial",
+        "prelude",
+        "transformers"
+      ]
+    },
+    {
+      "name": "js-bigints",
+      "repo": "purescript-contrib/purescript-js-bigints",
+      "tag": "v2.2.1",
+      "main": "Test.Main",
+      "deps": [
+        "integers",
+        "maybe",
+        "prelude"
+      ],
+      "testDeps": [
+        "arrays",
+        "assert",
+        "console",
+        "debug",
+        "effect",
+        "foldable-traversable",
+        "newtype",
+        "quickcheck",
+        "quickcheck-laws"
+      ]
+    },
+    {
+      "name": "numbers",
+      "repo": "purescript/purescript-numbers",
+      "tag": "v9.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "functions",
+        "maybe"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "integers",
+      "repo": "purescript/purescript-integers",
+      "tag": "v6.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "maybe",
+        "numbers",
+        "prelude"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "partial"
+      ]
+    },
+    {
+      "name": "enums",
+      "repo": "purescript/purescript-enums",
+      "tag": "v6.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "either",
+        "gen",
+        "maybe",
+        "newtype",
+        "nonempty",
+        "partial",
+        "prelude",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "unfoldable",
+      "repo": "purescript/purescript-unfoldable",
+      "tag": "v6.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "foldable-traversable",
+        "maybe",
+        "partial",
+        "prelude",
+        "tuples"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "psci-support"
+      ]
+    },
+    {
+      "name": "catenable-lists",
+      "repo": "purescript/purescript-catenable-lists",
+      "tag": "v7.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "foldable-traversable",
+        "lists",
+        "maybe",
+        "prelude",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "foreign-object",
+      "repo": "purescript/purescript-foreign-object",
+      "tag": "v4.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "arrays",
+        "foldable-traversable",
+        "functions",
+        "gen",
+        "lists",
+        "maybe",
+        "prelude",
+        "st",
+        "tailrec",
+        "tuples",
+        "typelevel-prelude",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert",
+        "minibench",
+        "ordered-collections",
+        "quickcheck"
+      ]
+    },
+    {
+      "name": "record",
+      "repo": "purescript/purescript-record",
+      "tag": "v4.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "functions",
+        "prelude",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert"
+      ]
+    },
+    {
+      "name": "st",
+      "repo": "purescript/purescript-st",
+      "tag": "v6.2.0",
+      "main": "Test.Main",
+      "deps": [
+        "partial",
+        "prelude",
+        "tailrec",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "console"
+      ]
+    },
+    {
+      "name": "refs",
+      "repo": "purescript/purescript-refs",
+      "tag": "v6.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "effect",
+        "prelude"
+      ],
+      "testDeps": [
+        "assert"
+      ]
+    },
+    {
+      "name": "tailrec",
+      "repo": "purescript/purescript-tailrec",
+      "tag": "v6.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "bifunctors",
+        "effect",
+        "either",
+        "identity",
+        "maybe",
+        "partial",
+        "prelude",
+        "refs"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "either",
+      "repo": "purescript/purescript-either",
+      "tag": "v6.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "invariant",
+        "maybe",
+        "prelude"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "effect"
+      ]
+    },
+    {
+      "name": "nullable",
+      "repo": "purescript-contrib/purescript-nullable",
+      "tag": "v6.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "effect",
+        "functions",
+        "maybe"
+      ],
+      "testDeps": [
+        "assert",
+        "prelude"
+      ]
+    },
+    {
+      "name": "parallel",
+      "repo": "purescript/purescript-parallel",
+      "tag": "v7.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "effect",
+        "either",
+        "foldable-traversable",
+        "functors",
+        "maybe",
+        "newtype",
+        "prelude",
+        "profunctor",
+        "refs",
+        "transformers"
+      ],
+      "testDeps": [
+        "console",
+        "functions"
+      ]
+    },
+    {
+      "name": "free",
+      "repo": "purescript/purescript-free",
+      "tag": "v7.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "catenable-lists",
+        "control",
+        "distributive",
+        "either",
+        "exists",
+        "foldable-traversable",
+        "invariant",
+        "lazy",
+        "maybe",
+        "prelude",
+        "tailrec",
+        "transformers",
+        "tuples",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "console",
+        "functors"
+      ]
+    },
+    {
+      "name": "run",
+      "repo": "natefaubion/purescript-run",
+      "tag": "v5.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "aff",
+        "effect",
+        "either",
+        "free",
+        "maybe",
+        "newtype",
+        "prelude",
+        "profunctor",
+        "tailrec",
+        "tuples",
+        "type-equality",
+        "typelevel-prelude",
+        "unsafe-coerce",
+        "variant"
+      ],
+      "testDeps": [
+        "console",
+        "control",
+        "identity",
+        "minibench"
+      ]
+    },
+    {
+      "name": "nonempty",
+      "repo": "purescript/purescript-nonempty",
+      "tag": "v7.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "control",
+        "foldable-traversable",
+        "maybe",
+        "prelude",
+        "tuples",
+        "unfoldable"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "node-buffer",
+      "repo": "purescript-node/purescript-node-buffer",
+      "tag": "v9.0.0",
+      "main": "Test.Main",
+      "deps": [
+        "arraybuffer-types",
+        "effect",
+        "maybe",
+        "nullable",
+        "st",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "foldable-traversable"
+      ]
+    },
+    {
+      "name": "node-path",
+      "repo": "purescript-node/purescript-node-path",
+      "tag": "v5.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "effect"
+      ],
+      "testDeps": [
+        "assert",
+        "console"
+      ]
+    },
+    {
+      "name": "node-fs",
+      "repo": "purescript-node/purescript-node-fs",
+      "tag": "v9.2.0",
+      "main": "Test.Main",
+      "deps": [
+        "datetime",
+        "effect",
+        "either",
+        "enums",
+        "exceptions",
+        "functions",
+        "integers",
+        "js-date",
+        "maybe",
+        "node-buffer",
+        "node-path",
+        "node-streams",
+        "nullable",
+        "partial",
+        "prelude",
+        "strings",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "console"
+      ]
+    },
+    {
+      "name": "node-http",
+      "repo": "purescript-node/purescript-node-http",
+      "tag": "v9.1.0",
+      "main": "Test.Main",
+      "deps": [
+        "arraybuffer-types",
+        "contravariant",
+        "effect",
+        "foreign",
+        "foreign-object",
+        "maybe",
+        "node-buffer",
+        "node-net",
+        "node-streams",
+        "node-tls",
+        "node-url",
+        "nullable",
+        "options",
+        "prelude",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "console"
+      ]
+    },
+    {
+      "name": "node-streams",
+      "repo": "purescript-node/purescript-node-streams",
+      "tag": "v9.0.1",
+      "main": "Test.Main",
+      "deps": [
+        "aff",
+        "arrays",
+        "effect",
+        "either",
+        "exceptions",
+        "maybe",
+        "node-buffer",
+        "node-event-emitter",
+        "nullable",
+        "prelude",
+        "refs",
+        "st",
+        "tailrec",
+        "unsafe-coerce"
+      ],
+      "testDeps": [
+        "assert",
+        "console",
+        "partial",
+        "spec"
+      ]
+    }
+  ]
+}

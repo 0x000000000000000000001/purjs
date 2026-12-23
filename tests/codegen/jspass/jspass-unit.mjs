@@ -280,3 +280,138 @@ test('JsPass preserves local mutual recursion, partial recursive apps, colliding
     assert.doesNotMatch(relCode, /deadCycleA|deadCycleB/);
   });
 });
+
+test('CodeGen & TastPass: undefined-safe sort, stack-safe &&/|| TCO, and Fn5 uncurried return inlining', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: modtestregressions',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - lists',
+        '    - functions',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/UndefBox.js'),
+      [
+        'export const undefVal = undefined;',
+        'export const defVal = (x) => x;',
+        'export const isUndef = (x) => x === undefined;',
+        'export const cmpUndef = (lt) => (eq) => (gt) => (cmp) => (a) => (b) => {',
+        '  if (a === undefined && b === undefined) return eq;',
+        '  if (a === undefined) return lt;',
+        '  if (b === undefined) return gt;',
+        '  return cmp(a)(b);',
+        '};',
+        'export const showUndef = (s) => (x) => (x === undefined ? "U" : "D(" + s(x) + ")");',
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/UndefBox.purs'),
+      [
+        'module UndefBox where',
+        '',
+        'import Prelude',
+        'import Data.Function.Uncurried (Fn5, mkFn5)',
+        '',
+        'foreign import data UndefBox :: Type -> Type',
+        'foreign import undefVal :: forall a. UndefBox a',
+        'foreign import defVal :: forall a. a -> UndefBox a',
+        'foreign import isUndef :: forall a. UndefBox a -> Boolean',
+        'foreign import cmpUndef :: forall a. Ordering -> Ordering -> Ordering -> (a -> a -> Ordering) -> UndefBox a -> UndefBox a -> Ordering',
+        'foreign import showUndef :: forall a. (a -> String) -> UndefBox a -> String',
+        '',
+        'instance Eq a => Eq (UndefBox a) where',
+        '  eq a b = cmpUndef LT EQ GT (\\x y -> if x == y then EQ else LT) a b == EQ',
+        '',
+        'instance Ord a => Ord (UndefBox a) where',
+        '  compare = cmpUndef LT EQ GT compare',
+        '',
+        '-- Curried function returning an uncurried Fn5 (must stay Fn5 after cross-module inlining).',
+        'newtype Step5 a = Step5 (Fn5 Int Int Int Int (a -> Boolean) Boolean)',
+        '',
+        'makeStep5 :: forall a. (a -> Boolean) -> Step5 a',
+        'makeStep5 pred = Step5 (mkFn5 \\a b c d extra -> (a + b + c + d > 0) && extra (unsafeHead a) && pred (unsafeHead b))',
+        '  where',
+        '  unsafeHead :: Int -> a',
+        '  unsafeHead = coerce',
+        '',
+        'foreign import coerce :: forall a b. a -> b',
+        '',
+      ].join('\n'),
+    );
+    fs.appendFileSync(path.join(tmp, 'src/UndefBox.js'), 'export const coerce = (x) => x;\n');
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Data.Array as Array',
+        'import Data.Function.Uncurried (runFn5)',
+        'import Data.List (List(..))',
+        'import Data.List as List',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        'import UndefBox (Step5(..), defVal, makeStep5, showUndef, undefVal)',
+        '',
+        '-- 1. Stack-safe short-circuit && and || tail recursion on 100k elements.',
+        'allPos :: List Int -> Boolean',
+        'allPos = case _ of',
+        '  Nil -> true',
+        '  Cons x xs -> x > 0 && allPos xs',
+        '',
+        'anyNeg :: List Int -> Boolean',
+        'anyNeg = case _ of',
+        '  Nil -> false',
+        '  Cons x xs -> x < 0 || anyNeg xs',
+        '',
+        '-- 2. Cross-module inlined curried HOF returning Fn5.',
+        'checkStep :: Step5 Int',
+        'checkStep = makeStep5 (\\x -> x > 0)',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  let sortedU = Array.sort [ defVal 2, undefVal, defVal 1, undefVal ]',
+        '  let sortedS = Array.sort [ defVal "b", undefVal, defVal "a" ]',
+        '  let sortedI = Array.sort [ 3, 1, 2 ]',
+        '  let big = List.range 1 100000',
+        '  let bigEq = big == List.range 1 100000',
+        '  let Step5 fn5 = checkStep',
+        '  let ok5 = runFn5 fn5 1 2 3 4 (\\x -> x == 1)',
+        '  log (Array.intercalate "," (map (showUndef show) sortedU))',
+        '  log (Array.intercalate "," (map (showUndef identity) sortedS))',
+        '  log (show sortedI <> "|" <> show bigEq <> "|" <> show (allPos big) <> "|" <> show (anyNeg big) <> "|" <> show ok5)',
+        '',
+      ].join('\n'),
+    );
+
+    const expected = 'U,U,D(1),D(2)\nU,D(a),D(b)\n[1,2,3]|true|true|false|true\n';
+    for (const [dir, flags] of [
+      ['out-rel', ['--main', 'Main', '--bundle', '-q']],
+      ['out-dev', ['--main', 'Main', '--dev', '-q']],
+    ]) {
+      execFileSync(process.execPath, [PURJS_JS, ...flags, '--output', dir], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      const out = execFileSync(process.execPath, [path.join(tmp, dir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      });
+      assert.equal(out, expected);
+    }
+  });
+});
