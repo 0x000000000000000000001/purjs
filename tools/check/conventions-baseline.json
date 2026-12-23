@@ -9,7 +9,7 @@
     "src/Purjs/CodeGen/Convert.purs": 2181,
     "src/Purjs/Frontend/Compile.purs": 466,
     "src/Purjs/JsPass/AstUtil.purs": 432,
-    "src/Purjs/JsPass/TcoRecordOpt.purs": 746,
+    "src/Purjs/JsPass/TcoRecordOpt.purs": 647,
     "src/Purjs/Printer.purs": 916,
     "src/Purjs/TastPass/Simplify.purs": 536
   },

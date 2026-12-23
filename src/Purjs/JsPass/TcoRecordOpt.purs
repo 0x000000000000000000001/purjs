@@ -28,12 +28,20 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsAst.Names (isCtorHelperName)
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , isSimpleAtom
   , localRefsInExpr
   , mapBlocksBottomUp
+  )
+import Purjs.JsPass.TcoRecordOpt.Shape
+  ( ShapeKind(..)
+  , collectConsistentShape
+  , extractShapeFieldMap
+  , hasBareReturnRef
+  , initMatchesShape
+  , isAdtShape
+  , shapeKeys
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -72,17 +80,6 @@ rewriteBlockOnce stmts = go 0 false []
         Nothing, _ ->
           { changed, stmts: acc }
 
-data ShapeKind
-  = ShapeObject (Array String)
-  | ShapeProduct JsExpr Int
-
-derive instance Eq ShapeKind
-
-shapeKeys :: ShapeKind -> Array String
-shapeKeys = case _ of
-  ShapeObject ks -> ks
-  ShapeProduct _ arity -> map (\i -> "_" <> show i) (Array.range 1 arity)
-
 type ScalarPlan =
   { accId :: JsIdent
   , aliasId :: Maybe JsIdent
@@ -99,60 +96,79 @@ scalarizeLoop
   -> Array JsStmt
   -> Maybe (Array JsStmt)
 scalarizeLoop bindings body rest = do
-  plan <- findFirstPlan bindings
+  plan <- findFirstPlan body rest bindings
   let
     -- Build pre-init statements (if initExpr is non-atomic and not an object literal)
     -- and replacement let bindings for `plan.accId`.
     initSetup = buildInitSetup plan
-    newBindings = Array.concatMap
-      ( \b@(Tuple id _) ->
-          if id == plan.accId then initSetup.letBindings
-          else [ b ]
-      )
-      bindings
+    newBindings = replaceAccBinding plan.accId initSetup.letBindings bindings
     bodyNoAlias = case plan.aliasId of
       Nothing -> body
       Just alias -> removeHeadAlias alias body
     bodyRewritten = (rewriteLoopStmts plan 0 bodyNoAlias).stmts
   newLet <- NonEmptyArray.fromArray newBindings
   Just (initSetup.prefix <> [ JsLet newLet, JsWhile (JsBool true) bodyRewritten ])
-  where
-  findFirstPlan bs = case Array.uncons bs of
-    Nothing -> Nothing
-    Just { head, tail } -> case analyzeCandidate head of
-      Just plan -> Just plan
-      Nothing -> findFirstPlan tail
 
-  analyzeCandidate (Tuple accId mbInit) = do
-    initExpr <- mbInit
-    -- Must not be referenced after the while loop.
-    if countLocalRefsStmts accId rest > 0 then Nothing
+replaceAccBinding
+  :: JsIdent
+  -> Array (Tuple JsIdent (Maybe JsExpr))
+  -> Array (Tuple JsIdent (Maybe JsExpr))
+  -> Array (Tuple JsIdent (Maybe JsExpr))
+replaceAccBinding target replacement =
+  Array.concatMap (\b@(Tuple id _) -> if id == target then replacement else [ b ])
+
+findFirstPlan
+  :: Array JsStmt
+  -> Array JsStmt
+  -> Array (Tuple JsIdent (Maybe JsExpr))
+  -> Maybe ScalarPlan
+findFirstPlan body rest bs = case Array.uncons bs of
+  Nothing -> Nothing
+  Just { head: Tuple accId mbInit, tail } -> case mbInit of
+    Nothing -> findFirstPlan body rest tail
+    Just initExpr -> case analyzeCandidate body rest accId initExpr of
+      Just plan -> Just plan
+      Nothing -> findFirstPlan body rest tail
+
+analyzeCandidate
+  :: Array JsStmt
+  -> Array JsStmt
+  -> JsIdent
+  -> JsExpr
+  -> Maybe ScalarPlan
+analyzeCandidate body rest accId initExpr =
+  -- Must not be referenced after the while loop.
+  if countLocalRefsStmts accId rest > 0 then Nothing
+  else do
+    let aliasId = findHeadAlias accId body
+    let
+      checkBody = case aliasId of
+        Nothing -> body
+        Just alias -> removeHeadAlias alias body
+    let
+      targets = case aliasId of
+        Nothing -> Set.singleton accId
+        Just alias -> Set.fromFoldable [ accId, alias ]
+    shape <- collectConsistentShape accId targets checkBody
+    let keys = shapeKeys shape
+    let keySet = Set.fromFoldable keys
+    if
+      not (atMostOneAssignPerPath accId checkBody)
+        || not (noAliasReadAfterAssign accId aliasId checkBody)
+        || not (verifySafeUsage accId targets keySet checkBody)
+        ||
+          ( isAdtShape shape && not (initMatchesShape shape initExpr) && hasBareReturnRef targets
+              checkBody
+          ) then
+      Nothing
     else do
-      let aliasId = findHeadAlias accId body
       let
-        checkBody = case aliasId of
-          Nothing -> body
-          Just alias -> removeHeadAlias alias body
-      let
-        targets = case aliasId of
-          Nothing -> Set.singleton accId
-          Just alias -> Set.fromFoldable [ accId, alias ]
-      shape <- collectConsistentShape accId targets checkBody
-      let keys = shapeKeys shape
-      let keySet = Set.fromFoldable keys
-      if
-        not (atMostOneAssignPerPath accId checkBody)
-          || not (noAliasReadAfterAssign accId aliasId checkBody)
-          || not (verifySafeUsage accId targets keySet checkBody) then
-        Nothing
-      else do
-        let
-          base = identToString accId
-          fieldVarList = mapWithIndex
-            (\ix k -> Tuple k (JsGenIdent (base <> "$f" <> show ix)))
-            keys
-          fieldVars = Map.fromFoldable fieldVarList
-        Just { accId, aliasId, initExpr, shape, keys, fieldVars, fieldVarList }
+        base = identToString accId
+        fieldVarList = mapWithIndex
+          (\ix k -> Tuple k (JsGenIdent (base <> "$f" <> show ix)))
+          keys
+        fieldVars = Map.fromFoldable fieldVarList
+      Just { accId, aliasId, initExpr, shape, keys, fieldVars, fieldVarList }
 
 findHeadAlias :: JsIdent -> Array JsStmt -> Maybe JsIdent
 findHeadAlias accId body = case Array.head body of
@@ -175,58 +191,6 @@ removeHeadAlias alias body = case Array.uncons body of
         Nothing -> tail
         Just bs' -> Array.cons (JsConst bs') tail
   _ -> body
-
--- | Collect all `JsAssign (JsVar accId) rhs` in `stmts`, requiring >= 1
--- | non-identity assignment and that every non-identity RHS has the exact same
--- | closed `ShapeObject` or untagged `ShapeProduct` shape (1..32 fields).
--- | Identity updates (`accId = accId` or `accId = aliasId`) are allowed.
-collectConsistentShape :: JsIdent -> Set JsIdent -> Array JsStmt -> Maybe ShapeKind
-collectConsistentShape accId targets stmts =
-  case gather stmts of
-    Nothing -> Nothing
-    Just shapes -> case Array.uncons shapes of
-      Nothing -> Nothing
-      Just { head, tail } ->
-        let
-          ks = shapeKeys head
-        in
-          if Array.null ks || Array.length ks > 32 then Nothing
-          else if all (_ == head) tail then Just head
-          else Nothing
-  where
-  gather :: Array JsStmt -> Maybe (Array ShapeKind)
-  gather = foldl
-    ( \acc s -> do
-        a <- acc
-        b <- gatherStmt s
-        Just (a <> b)
-    )
-    (Just [])
-
-  gatherStmt = case _ of
-    JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) rhs) | id == accId ->
-      collectRhsShapes targets rhs
-    JsIf _ t f -> do
-      a <- gather t
-      b <- gather f
-      Just (a <> b)
-    JsWhile _ b -> gather b
-    JsFor r -> gather r.body
-    JsForIn r -> gather r.body
-    _ -> Just []
-
-collectRhsShapes :: Set JsIdent -> JsExpr -> Maybe (Array ShapeKind)
-collectRhsShapes targets = go
-  where
-  go = case _ of
-    JsVar (Qualified Nothing src) | Set.member src targets -> Just []
-    JsTernary _ t f -> do
-      a <- go t
-      b <- go f
-      Just (a <> b)
-    rhs -> do
-      sh <- extractShapeKind rhs
-      Just [ sh ]
 
 -- | Ensure `accId` is assigned at most once along any execution path in a
 -- | single loop iteration (so `acc = alias` is guaranteed to be a no-op).
@@ -331,69 +295,6 @@ noAliasReadAfterAssign accId (Just aliasId) body = (goBlock false body).ok
     Just JsBreak -> true
     Just (JsIf _ t f) -> not (Array.null f) && endsWithTransfer t && endsWithTransfer f
     _ -> false
-
-extractShapeKind :: JsExpr -> Maybe ShapeKind
-extractShapeKind = case _ of
-  JsObject elems ->
-    let
-      props = Array.mapMaybe
-        ( case _ of
-            JsObjProp k _ -> Just k
-            JsObjSpread _ -> Nothing
-        )
-        elems
-    in
-      if Array.length props == Array.length elems then
-        let
-          sorted = Array.sort props
-        in
-          if Array.length (Array.nub sorted) == Array.length sorted then Just (ShapeObject sorted)
-          else Nothing
-      else Nothing
-  JsCall ctorFn@(JsVar (Qualified _ (JsGenIdent ctorName))) args
-    | isCtorHelperName ctorName
-    , not (Array.null args) ->
-        let
-          vals = Array.mapMaybe
-            ( case _ of
-                JsArrayVal e -> Just e
-                JsArraySpread _ -> Nothing
-            )
-            args
-        in
-          if Array.length vals /= Array.length args then Nothing
-          else case Array.head vals of
-            Just (JsComment _ (JsInt _)) -> Nothing
-            _ -> Just (ShapeProduct ctorFn (Array.length vals))
-  _ -> Nothing
-
-extractShapeFieldMap :: ShapeKind -> JsExpr -> Maybe (Map String JsExpr)
-extractShapeFieldMap shape expr = case shape, expr of
-  ShapeObject _, JsObject elems ->
-    let
-      pairs = Array.mapMaybe
-        ( case _ of
-            JsObjProp k e -> Just (Tuple k e)
-            JsObjSpread _ -> Nothing
-        )
-        elems
-    in
-      if Array.length pairs == Array.length elems then Just (Map.fromFoldable pairs)
-      else Nothing
-  ShapeProduct expectedFn arity, JsCall ctorFn args
-    | ctorFn == expectedFn && Array.length args == arity ->
-        let
-          vals = Array.mapMaybe
-            ( case _ of
-                JsArrayVal e -> Just e
-                JsArraySpread _ -> Nothing
-            )
-            args
-        in
-          if Array.length vals == arity then
-            Just (Map.fromFoldable (mapWithIndex (\i e -> Tuple ("_" <> show (i + 1)) e) vals))
-          else Nothing
-  _, _ -> Nothing
 
 -- | Verify that `targets` (`accId` and optional `aliasId`) NEVER escape, are
 -- | NEVER captured by any `JsArrow`, are NEVER mutated on properties, and only
