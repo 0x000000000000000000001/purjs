@@ -214,6 +214,9 @@ jobs:
           npm run test:smoke -- --bin bin/purjs-native
           node examples/task-list-api/test.mjs --bin bin/purjs-native
 
+      - name: Stress-test self-compilation corpus (Release + --dev, node --check)
+        run: node tools/test/self-compile-corpus.mjs --bin bin/purjs-native
+
       - name: Upload purjs-native artifact and checksum
         uses: actions/upload-artifact@v4
         with:
@@ -419,4 +422,37 @@ jobs:
           name: benchmark-guard-report
           path: purjs/bench-guard.json
           retention-days: 7
+
+  private-corpus-gate:
+    needs: native-build
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRIVATE_CORPUS_TOKEN: ${{ secrets.PRIVATE_CORPUS_TOKEN }}
+      PRIVATE_CORPUS_REPO: ${{ secrets.PRIVATE_CORPUS_REPO }}
+      REQUIRE_PRIVATE_CORPUS: ${{ vars.REQUIRE_PRIVATE_CORPUS }}
+    steps:
+      - name: Checkout purjs
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Dispatch and await sanitized private corpus validation
+        run: >-
+          node tools/check/private-corpus-gate.mjs
+          --mode dispatch
+          --backend purjs
+          --sha "${{ github.event.pull_request.head.sha || github.sha }}"
+          --ref "${{ github.event.pull_request.head.ref || github.ref }}"
+          --artifact purjs-native-linux-amd64
+          --asset-pattern purjs-native
 
