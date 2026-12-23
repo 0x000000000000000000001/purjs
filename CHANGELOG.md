@@ -2,6 +2,13 @@
 
 All notable changes to `purjs` are documented in this file.
 
+## [1.0.2] - 2026-12-23
+
+- **Large-corpus public self-compilation stress test:**
+  - Added `tools/test/self-compile-corpus.mjs`, compiling the full compiler workspace (`mu` + `backend-optimizer` + `purjs`, 409 JS modules) in Release and `--dev` modes and validating every emitted `index.js` with parallel `node --check`, wired into `.github/workflows/check.yml` (`native-build`) and `.github/workflows/release.yml` (`build-native` on `linux-amd64`).
+- **Sanitized external validation gate for CI and releases:**
+  - Added `tools/check/private-corpus-gate.mjs` and its unit suite (`tests/codegen/cli/private-corpus-gate.mjs`) with transient `429`/`5xx` polling retries, wired into `.github/workflows/check.yml` (using PR head SHA on internal pull requests), `.github/workflows/release.yml` (blocking `publish-draft`), and `.github/workflows/publish.yml` (`--mode verify`).
+
 ## [1.0.1] - 2026-12-23
 
 - **Soundness fixes uncovered by upstream Registry suites (`bin/modtest`) and full compiler builds (`phpurs`, `gopurs`, `b8x`):**

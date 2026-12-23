@@ -1,6 +1,6 @@
 {
   "name": "@keywinf/purjs",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Autonomous super-optimized PureScript-to-JavaScript compiler backend",
   "license": "MIT",
   "type": "module",

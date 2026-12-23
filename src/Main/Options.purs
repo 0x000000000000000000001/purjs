@@ -20,7 +20,7 @@ import Data.String.Pattern (Pattern(..))
 import Purjs.Budget as Budget
 
 purjsVersion :: String
-purjsVersion = "1.0.1"
+purjsVersion = "1.0.2"
 
 data EmissionMode
   = EmitModular

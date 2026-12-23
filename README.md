@@ -89,23 +89,23 @@ Keep your existing PureScript IDE/LSP setup (see [Editor and LSP](#editor-and-ls
 <summary>Pin a version, download manually, or use Nix / npm</summary>
 
 <!-- purjs:install:start -->
-Pin a specific version (`1.0.1`; `install.sh` verifies SHA-256 automatically):
+Pin a specific version (`1.0.2`; `install.sh` verifies SHA-256 automatically):
 
 ```bash
 # Installer script
-curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/purjs/main/install.sh | PURJS_VERSION=1.0.1 sh
+curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/purjs/main/install.sh | PURJS_VERSION=1.0.2 sh
 
 # Optional npm package (JS host on Node.js 20+, for Spago/npm workspaces)
-npm install --save-dev --save-exact --ignore-scripts @keywinf/purjs@1.0.1
+npm install --save-dev --save-exact --ignore-scripts @keywinf/purjs@1.0.2
 
 # Nix flake (see docs/nix.md)
-nix run github:0x000000000000000000001/purjs/v1.0.1 -- --version
+nix run github:0x000000000000000000001/purjs/v1.0.2 -- --version
 
 # Source checkout
-git clone https://github.com/0x000000000000000000001/purjs.git && cd purjs && git checkout v1.0.1
+git clone https://github.com/0x000000000000000000001/purjs.git && cd purjs && git checkout v1.0.2
 ```
 
-- **Manual binary:** download `purjs-1.0.1-<target>` and its `-SHA256SUMS` from [release `v1.0.1`](https://github.com/0x000000000000000000001/purjs/releases/tag/v1.0.1) (or [all releases](https://github.com/0x000000000000000000001/purjs/releases)), verify, `chmod +x`, and place on `PATH` as `purjs`.
+- **Manual binary:** download `purjs-1.0.2-<target>` and its `-SHA256SUMS` from [release `v1.0.2`](https://github.com/0x000000000000000000001/purjs/releases/tag/v1.0.2) (or [all releases](https://github.com/0x000000000000000000001/purjs/releases)), verify, `chmod +x`, and place on `PATH` as `purjs`.
 <!-- purjs:install:end -->
 
 ```bash
@@ -125,7 +125,7 @@ purjs --from-corefn --output output --main Main
 <!-- purjs:source-version:start -->
 For installation, start with the [latest published release](https://github.com/0x000000000000000000001/purjs/releases/latest)
 and the guides at its tag. This guide targets the version in this checkout:
-`@keywinf/purjs@1.0.1`.
+`@keywinf/purjs@1.0.2`.
 <!-- purjs:source-version:end -->
 
 </details>

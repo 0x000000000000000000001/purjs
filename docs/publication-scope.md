@@ -4,12 +4,12 @@
 | Item | Source of truth |
 | --- | --- |
 | Package | `@keywinf/purjs` (CLI `purjs`) |
-| Documentation target | `1.0.1`, the version in this checkout |
+| Documentation target | `1.0.2`, the version in this checkout |
 | Published release | [Latest GitHub release](https://github.com/0x000000000000000000001/purjs/releases/latest) |
 | npm registry | [Current npm versions](https://www.npmjs.com/package/@keywinf/purjs?activeTab=versions) |
 | Source version | [`package.json`](../package.json) |
 | Versioning | [Semantic Versioning 2.0.0](https://semver.org/) |
-| Version tag | `v1.0.1` (annotated tag, SHA-256 checksums, GitHub build provenance) |
+| Version tag | `v1.0.2` (annotated tag, SHA-256 checksums, GitHub build provenance) |
 <!-- purjs:identity:end -->
 
 ## Supported release targets
