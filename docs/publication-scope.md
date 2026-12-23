@@ -3,10 +3,10 @@
 <!-- purjs:identity:start -->
 | Item | Source of truth |
 | --- | --- |
-| Package | `purjs` |
+| Package | `@keywinf/purjs` (CLI `purjs`) |
 | Documentation target | `1.0.0`, the version in this checkout |
 | Published release | [Latest GitHub release](https://github.com/0x000000000000000000001/purjs/releases/latest) |
-| npm registry | [Current npm versions](https://www.npmjs.com/package/purjs?activeTab=versions) |
+| npm registry | [Current npm versions](https://www.npmjs.com/package/@keywinf/purjs?activeTab=versions) |
 | Source version | [`package.json`](../package.json) |
 | Versioning | [Semantic Versioning 2.0.0](https://semver.org/) |
 | Version tag | `v1.0.0` (annotated tag, SHA-256 checksums, GitHub build provenance) |
@@ -18,7 +18,7 @@
   - `linux-amd64` (`ubuntu-24.04`)
   - `linux-arm64` (`ubuntu-24.04-arm`)
   - `darwin-arm64` (`macos-15`)
-- **Cross-platform JS host (`npm` package `purjs`):** runs on Node.js 20+ on Linux, macOS, and Windows, emitting byte-for-byte identical JS output to the native binary.
+- **Cross-platform JS host (`npm` package `@keywinf/purjs`):** runs on Node.js 20+ on Linux, macOS, and Windows, emitting byte-for-byte identical JS output to the native binary.
 - **Nix flake (`flake.nix`):** supports `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
 ## Compatibility policy (SemVer 2.0.0)

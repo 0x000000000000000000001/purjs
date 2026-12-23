@@ -169,7 +169,7 @@
 ### 5.3 Installation multi-canaux
 - [x] `install.sh` (SHA-256 vérifié, `--from-file`, `PURJS_VERSION`, `PURJS_INSTALL_DIR`).
 - [x] `flake.nix`, `shell.nix`.
-- [ ] Configurer le Trusted Publisher npmjs.com pour le package `purjs` (avant la première publication npm).
+- [ ] Configurer le Trusted Publisher npmjs.com pour le package `@keywinf/purjs` (avant la première publication npm).
 
 ---
 
@@ -199,8 +199,8 @@
 
 ### 7.2 Release `v1.0.0`
 - [x] Synchroniser version `1.0.0` (`package.json`, `sync-docs.mjs`, `CHANGELOG.md`, `check:toolchain`, `bootstrap-sources.json`).
-- [ ] Pousser la branche / fusionner dans `main` et vérifier la CI GitHub Actions verte.
-- [ ] Bootstrap npm + OIDC Trusted Publishing (`purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml`.
+- [x] Pousser la branche / fusionner dans `main` et vérifier la CI GitHub Actions verte.
+- [ ] Bootstrap npm + OIDC Trusted Publishing (`@keywinf/purjs`) + tag annoté `v1.0.0` + `.github/workflows/publish.yml`.
 
 ---
 

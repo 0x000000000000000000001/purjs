@@ -16,7 +16,7 @@ Verify the installation:
 purjs --version
 ```
 
-You can also install into a temporary directory without touching your `PATH` (see the "Try it and delete it" section in the [README](../README.md)) or use the Node.js host via npm (`npm install --save-dev --save-exact --ignore-scripts purjs`).
+You can also install into a temporary directory without touching your `PATH` (see the "Try it and delete it" section in the [README](../README.md)) or use the Node.js host via npm (`npm install --save-dev --save-exact --ignore-scripts @keywinf/purjs`).
 
 ## 2. Create a starter project
 

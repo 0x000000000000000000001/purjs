@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Faster than <code>purs</code> JS</strong> and <strong>hand-written JS</strong>, with <strong>blazing-fast builds</strong>, from a <strong>single binary</strong>.
+  <strong>Faster than <code>purs</code> JS</strong>, on par with <strong>hand-written JS</strong>, with <strong>blazing-fast builds</strong>, from a <strong>single binary</strong>.
 </p>
 
 <p align="center">
@@ -96,7 +96,7 @@ Pin a specific version (`1.0.0`; `install.sh` verifies SHA-256 automatically):
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/purjs/main/install.sh | PURJS_VERSION=1.0.0 sh
 
 # Optional npm package (JS host on Node.js 20+, for Spago/npm workspaces)
-npm install --save-dev --save-exact --ignore-scripts purjs@1.0.0
+npm install --save-dev --save-exact --ignore-scripts @keywinf/purjs@1.0.0
 
 # Nix flake (see docs/nix.md)
 nix run github:0x000000000000000000001/purjs/v1.0.0 -- --version
@@ -125,7 +125,7 @@ purjs --from-corefn --output output --main Main
 <!-- purjs:source-version:start -->
 For installation, start with the [latest published release](https://github.com/0x000000000000000000001/purjs/releases/latest)
 and the guides at its tag. This guide targets the version in this checkout:
-`purjs@1.0.0`.
+`@keywinf/purjs@1.0.0`.
 <!-- purjs:source-version:end -->
 
 </details>

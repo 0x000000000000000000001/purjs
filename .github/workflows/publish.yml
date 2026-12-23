@@ -94,23 +94,23 @@ jobs:
           echo "Using node $(node --version), npm $(npm --version) -> dist-tag ${channel}"
           npm publish --provenance --access public --ignore-scripts \
             --tag "$channel" \
-            "$RUNNER_TEMP/candidate/purjs-${RELEASE_VERSION}.tgz"
+            "$RUNNER_TEMP/candidate/keywinf-purjs-${RELEASE_VERSION}.tgz"
 
       - name: Fetch registry tarball, compare bytes, and smoke test
         run: |
           mkdir -p "$RUNNER_TEMP/registry"
           deadline=$((SECONDS + 300))
-          until npm pack "purjs@${RELEASE_VERSION}" --ignore-scripts --pack-destination "$RUNNER_TEMP/registry"; do
+          until npm pack "@keywinf/purjs@${RELEASE_VERSION}" --ignore-scripts --pack-destination "$RUNNER_TEMP/registry"; do
             if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "Timed out waiting for purjs@${RELEASE_VERSION} on npm" >&2
+              echo "Timed out waiting for @keywinf/purjs@${RELEASE_VERSION} on npm" >&2
               exit 1
             fi
-            echo "Waiting for npm registry propagation of purjs@${RELEASE_VERSION}..."
+            echo "Waiting for npm registry propagation of @keywinf/purjs@${RELEASE_VERSION}..."
             sleep 10
           done
-          cmp "$RUNNER_TEMP/candidate/purjs-${RELEASE_VERSION}.tgz" "$RUNNER_TEMP/registry/purjs-${RELEASE_VERSION}.tgz"
+          cmp "$RUNNER_TEMP/candidate/keywinf-purjs-${RELEASE_VERSION}.tgz" "$RUNNER_TEMP/registry/keywinf-purjs-${RELEASE_VERSION}.tgz"
           mkdir -p "$RUNNER_TEMP/npm-smoke"
-          tar -xzf "$RUNNER_TEMP/registry/purjs-${RELEASE_VERSION}.tgz" -C "$RUNNER_TEMP/npm-smoke"
+          tar -xzf "$RUNNER_TEMP/registry/keywinf-purjs-${RELEASE_VERSION}.tgz" -C "$RUNNER_TEMP/npm-smoke"
           out="$(node "$RUNNER_TEMP/npm-smoke/package/bin/purjs.js" --version)"
           echo "$out"
           test "$out" = "purjs ${RELEASE_VERSION}"

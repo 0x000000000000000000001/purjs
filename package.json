@@ -1,5 +1,5 @@
 {
-  "name": "purjs",
+  "name": "@keywinf/purjs",
   "version": "1.0.0",
   "description": "Autonomous super-optimized PureScript-to-JavaScript compiler backend",
   "license": "MIT",
@@ -24,6 +24,9 @@
   ],
   "bin": {
     "purjs": "bin/purjs.js"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "files": [
     "bin/purjs.js",

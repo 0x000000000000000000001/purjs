@@ -149,7 +149,7 @@ jobs:
         if: matrix.target == 'linux-amd64'
         run: |
           npm pack --ignore-scripts --pack-destination dist
-          tarball="purjs-${{ steps.ver.outputs.version }}.tgz"
+          tarball="keywinf-purjs-${{ steps.ver.outputs.version }}.tgz"
           test -f "dist/${tarball}"
           (
             cd dist
@@ -169,7 +169,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            purjs/dist/purjs-${{ steps.ver.outputs.version }}.tgz
+            purjs/dist/keywinf-purjs-${{ steps.ver.outputs.version }}.tgz
             purjs/dist/purjs-${{ steps.ver.outputs.version }}-npm-SHA256SUMS
 
       - name: Upload release asset (${{ matrix.target }})
