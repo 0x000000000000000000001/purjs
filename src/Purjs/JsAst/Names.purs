@@ -6,6 +6,7 @@ module Purjs.JsAst.Names
   , escapeProp
   , escapeString
   , formatNumber
+  , isCtorHelperName
   , isSimpleJsIdent
   , reservedNames
   ) where
@@ -22,6 +23,21 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.String as String
 import Data.String.CodeUnits as SCU
+
+-- | True iff a `JsGenIdent` name matches `asCtorIdent (ProperName name)` from
+-- | `Purjs.CodeGen.Convert` (`"$Upper..."` or `"$$$Upper..."`), never matching
+-- | lowercase generated locals or hoisted callbacks like `$tf`, `$mf`, `$cmp`.
+isCtorHelperName :: String -> Boolean
+isCtorHelperName name =
+  let
+    rest =
+      if SCU.take 3 name == "$$$" then SCU.drop 3 name
+      else if SCU.take 1 name == "$" then SCU.drop 1 name
+      else ""
+  in
+    case SCU.charAt 0 rest of
+      Just c -> c >= 'A' && c <= 'Z'
+      Nothing -> false
 
 escapeModuleIdent :: String -> String
 escapeModuleIdent mn =

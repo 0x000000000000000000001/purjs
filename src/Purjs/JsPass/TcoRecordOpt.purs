@@ -19,7 +19,6 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -29,6 +28,7 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
+import Purjs.JsAst.Names (isCtorHelperName)
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , isSimpleAtom
@@ -351,7 +351,7 @@ extractShapeKind = case _ of
           else Nothing
       else Nothing
   JsCall ctorFn@(JsVar (Qualified _ (JsGenIdent ctorName))) args
-    | SCU.take 1 ctorName == "$"
+    | isCtorHelperName ctorName
     , not (Array.null args) ->
         let
           vals = Array.mapMaybe

@@ -24,7 +24,6 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set as Set
-import Data.String.CodeUnits as SCU
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
@@ -37,6 +36,7 @@ import Purjs.JsAst
   , JsUnaryOp(..)
   , identToString
   )
+import Purjs.JsAst.Names (isCtorHelperName)
 import Purjs.JsPass.AstUtil (declaredInStmts, isSimpleAtom, localRefsInExpr, localRefsInStmts)
 import Purjs.JsPass.Scope (allBoundInExpr, allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
@@ -77,7 +77,7 @@ extractCtorApp = case _ of
     [ JsArrayVal e ] ->
     Just { tag: 1, fields: [ e ] }
   JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args
-    | SCU.take 1 ctorName == "$"
+    | isCtorHelperName ctorName
     , Just { head: JsArrayVal (JsComment _ (JsInt tag)), tail } <- Array.uncons args -> do
         fields <- traverse
           ( case _ of

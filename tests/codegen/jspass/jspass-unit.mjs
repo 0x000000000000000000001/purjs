@@ -298,6 +298,8 @@ test('CodeGen & TastPass: undefined-safe sort, stack-safe &&/|| TCO, and Fn5 unc
         '    - arrays',
         '    - lists',
         '    - functions',
+        '    - foldable-traversable',
+        '    - maybe',
         'workspace:',
         '  packageSet:',
         '    registry: 77.10.1',
@@ -364,6 +366,8 @@ test('CodeGen & TastPass: undefined-safe sort, stack-safe &&/|| TCO, and Fn5 unc
         'import Data.Function.Uncurried (runFn5)',
         'import Data.List (List(..))',
         'import Data.List as List',
+        'import Data.Maybe (Maybe(..))',
+        'import Data.Traversable (traverse)',
         'import Effect (Effect)',
         'import Effect.Console (log)',
         'import UndefBox (Step5(..), defVal, makeStep5, showUndef, undefVal)',
@@ -383,6 +387,15 @@ test('CodeGen & TastPass: undefined-safe sort, stack-safe &&/|| TCO, and Fn5 unc
         'checkStep :: Step5 Int',
         'checkStep = makeStep5 (\\x -> x > 0)',
         '',
+        '-- 3. Array traverse with hoisted callback `$tf` returning Maybe must NOT be',
+        '-- mistaken by ProductDeforest for a `$Ctor` product helper.',
+        'parseEven :: Int -> Int -> Maybe { tag :: Int, val :: Int }',
+        'parseEven bias x =',
+        '  if mod x 2 == 0 then Just { tag: bias, val: x + bias } else Nothing',
+        '',
+        'traverseHoisted :: Int -> Array Int -> Maybe (Array Int)',
+        'traverseHoisted bias xs = map (map _.val) (traverse (parseEven bias) xs)',
+        '',
         'main :: Effect Unit',
         'main = do',
         '  let sortedU = Array.sort [ defVal 2, undefVal, defVal 1, undefVal ]',
@@ -392,14 +405,17 @@ test('CodeGen & TastPass: undefined-safe sort, stack-safe &&/|| TCO, and Fn5 unc
         '  let bigEq = big == List.range 1 100000',
         '  let Step5 fn5 = checkStep',
         '  let ok5 = runFn5 fn5 1 2 3 4 (\\x -> x == 1)',
+        '  let trOk = traverseHoisted 10 [ 2, 4, 6 ]',
+        '  let trFail = traverseHoisted 10 [ 2, 3, 6 ]',
         '  log (Array.intercalate "," (map (showUndef show) sortedU))',
         '  log (Array.intercalate "," (map (showUndef identity) sortedS))',
-        '  log (show sortedI <> "|" <> show bigEq <> "|" <> show (allPos big) <> "|" <> show (anyNeg big) <> "|" <> show ok5)',
+        '  log (show sortedI <> "|" <> show bigEq <> "|" <> show (allPos big) <> "|" <> show (anyNeg big) <> "|" <> show ok5 <> "|" <> show trOk <> "|" <> show trFail)',
         '',
       ].join('\n'),
     );
 
-    const expected = 'U,U,D(1),D(2)\nU,D(a),D(b)\n[1,2,3]|true|true|false|true\n';
+    const expected =
+      'U,U,D(1),D(2)\nU,D(a),D(b)\n[1,2,3]|true|true|false|true|(Just [12,14,16])|Nothing\n';
     for (const [dir, flags] of [
       ['out-rel', ['--main', 'Main', '--bundle', '-q']],
       ['out-dev', ['--main', 'Main', '--dev', '-q']],

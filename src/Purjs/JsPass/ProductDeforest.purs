@@ -20,7 +20,6 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set as Set
-import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -31,6 +30,7 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
+import Purjs.JsAst.Names (isCtorHelperName)
 import Purjs.JsPass.AstUtil
   ( isPureExpr
   , isSimpleAtom
@@ -96,7 +96,7 @@ candidateConstId = case _ of
     JsTernary _ (JsObject _) _ -> Just id
     JsTernary _ _ (JsObject _) -> Just id
     JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args
-      | SCU.take 1 ctorName == "$" && not (Array.null args) -> Just id
+      | isCtorHelperName ctorName && not (Array.null args) -> Just id
     _ -> Nothing
   _ -> Nothing
 
@@ -149,7 +149,7 @@ matchProductBind :: JsStmt -> Maybe (Tuple JsIdent (Array (Tuple String JsExpr))
 matchProductBind = case _ of
   JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs -> case rhs of
     JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args
-      | SCU.take 1 ctorName == "$"
+      | isCtorHelperName ctorName
       , not (Array.null args)
       , Just vals <- traverseVals args ->
           -- Distinguish tagged sum constructors (first arg is `JsComment _ (JsInt _)`)
