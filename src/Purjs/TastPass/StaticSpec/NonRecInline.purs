@@ -44,6 +44,7 @@ type InlineCandidate =
   { fn :: StagedFn
   , calledIndices :: Set Int
   , dictIndices :: Set Int
+  , isSmall :: Boolean
   }
 
 type InlineEnv =
@@ -122,7 +123,14 @@ collectCandidates mod = foldl addGroup Map.empty mod.bindings
             dictIndices = indexSet accessedLvls fn.params
           in
             if Set.isEmpty calledIndices && Set.isEmpty dictIndices then acc
-            else Map.insert ident { fn, calledIndices, dictIndices } acc
+            else
+              Map.insert ident
+                { fn
+                , calledIndices
+                , dictIndices
+                , isSmall: bounded Budget.smallInlineMaxNodes expr
+                }
+                acc
 
   stageCalled = case _ of
     StageLet _ v -> collectCalledLevels v
@@ -292,8 +300,19 @@ shouldInlineAtCall dicts knownCbs cand args =
   any identity (A.mapWithIndex matchArg args)
   where
   matchArg i arg =
-    (Set.member i cand.calledIndices && isInlineCallback knownCbs arg)
+    ( Set.member i cand.calledIndices &&
+        (isInlineCallback knownCbs arg || (cand.isSmall && isKnownFnOrPartialApp arg))
+    )
       || (Set.member i cand.dictIndices && isStaticDictArg dicts arg)
+
+isKnownFnOrPartialApp :: NeutralExpr -> Boolean
+isKnownFnOrPartialApp expr = case peel expr of
+  Var _ -> true
+  App fn _ -> case peel fn of
+    Var _ -> true
+    App _ _ -> true
+    _ -> false
+  _ -> false
 
 isInlineCallback :: Set Level -> NeutralExpr -> Boolean
 isInlineCallback knownCbs expr = case peel expr of

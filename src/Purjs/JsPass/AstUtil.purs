@@ -41,6 +41,7 @@ isPureExpr :: JsExpr -> Boolean
 isPureExpr = case _ of
   JsVar _ -> true
   JsForeignVar _ -> true
+  JsRuntimeRef _ -> true
   JsGlobal _ -> true
   JsInt _ -> true
   JsNumber _ -> true
@@ -123,6 +124,7 @@ localRefsInExpr = case _ of
   JsVar (Qualified Nothing id) -> Set.singleton id
   JsVar (Qualified (Just _) _) -> Set.empty
   JsForeignVar _ -> Set.empty
+  JsRuntimeRef _ -> Set.empty
   JsRuntimeCall _ args -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty args
   JsGlobal _ -> Set.empty
   JsInt _ -> Set.empty
@@ -246,6 +248,7 @@ endsWithControlTransfer stmts = case Array.last stmts of
   Just JsContinue -> true
   Just JsBreak -> true
   Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
+  Just (JsConst bs) | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs -> true
   Just (JsIf _ t f) ->
     not (Array.null f) && endsWithControlTransfer t && endsWithControlTransfer f
   _ -> false
@@ -437,30 +440,25 @@ mapExprsBottomUp f = map goStmt
       , body = map goStmt r.body
       }
     JsForIn r -> JsForIn r { objExpr = goExpr r.objExpr, body = map goStmt r.body }
-    JsContinue -> JsContinue
-    JsBreak -> JsBreak
+    other -> other
 
-  goExpr expr =
-    let
-      rewritten = case expr of
-        JsRuntimeCall h args -> JsRuntimeCall h (map goExpr args)
-        JsArray elems -> JsArray (map goArr elems)
-        JsObject elems -> JsObject (map goObj elems)
-        JsProp e p -> JsProp (goExpr e) p
-        JsIndex a b -> JsIndex (goExpr a) (goExpr b)
-        JsCall fn args -> JsCall (goExpr fn) (map goArr args)
-        JsNew fn args -> JsNew (goExpr fn) (map goArr args)
-        JsArrow params body -> JsArrow params (map goStmt body)
-        JsUnary op e -> JsUnary op (goExpr e)
-        JsBinary op a b -> JsBinary op (goExpr a) (goExpr b)
-        JsTernary c t el -> JsTernary (goExpr c) (goExpr t) (goExpr el)
-        JsAssign a b -> JsAssign (goExpr a) (goExpr b)
-        JsSeq es -> JsSeq (map goExpr es)
-        JsPure e -> JsPure (goExpr e)
-        JsComment l e -> JsComment l (goExpr e)
-        other -> other
-    in
-      f rewritten
+  goExpr expr = f case expr of
+    JsRuntimeCall h args -> JsRuntimeCall h (map goExpr args)
+    JsArray elems -> JsArray (map goArr elems)
+    JsObject elems -> JsObject (map goObj elems)
+    JsProp e p -> JsProp (goExpr e) p
+    JsIndex a b -> JsIndex (goExpr a) (goExpr b)
+    JsCall fn args -> JsCall (goExpr fn) (map goArr args)
+    JsNew fn args -> JsNew (goExpr fn) (map goArr args)
+    JsArrow params body -> JsArrow params (map goStmt body)
+    JsUnary op e -> JsUnary op (goExpr e)
+    JsBinary op a b -> JsBinary op (goExpr a) (goExpr b)
+    JsTernary c t el -> JsTernary (goExpr c) (goExpr t) (goExpr el)
+    JsAssign a b -> JsAssign (goExpr a) (goExpr b)
+    JsSeq es -> JsSeq (map goExpr es)
+    JsPure e -> JsPure (goExpr e)
+    JsComment l e -> JsComment l (goExpr e)
+    other -> other
 
   goArr = case _ of
     JsArrayVal e -> JsArrayVal (goExpr e)

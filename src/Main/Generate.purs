@@ -25,6 +25,7 @@ import Effect.Aff (Aff, attempt, runAff_, throwError)
 import Effect.Class (liftEffect)
 import Effect.Exception (error, message, throwException)
 import Effect.Ref as Ref
+import Main.Generate.Emit (EmitEnv, ModuleOutcome, TranslatedModule, printAndWrite)
 import Main.Options (EmissionMode(..), Options)
 import Purjs.Build.CacheBin as Bin
 import Purjs.Build.CacheWire
@@ -52,17 +53,8 @@ import Purjs.CodeGen.Convert
 import Purjs.CodeGen.Foreign (jsForeignSemantics)
 import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.Frontend.Path (joinPath)
-import Purjs.Printer
-  ( BundleBlock
-  , printBundleFromBlocks
-  , printEntrypoint
-  , printModule
-  , printModuleWithSourceMap
-  , printRuntime
-  , processBundleModule
-  )
+import Purjs.Printer (printBundleFromBlocks, printEntrypoint, printRuntime)
 import Purjs.RuntimeNames as RN
-import Purjs.SourceMap as SourceMap
 import Purjs.TastPass.Pipeline as TastPass
 import Purjs.TastPass.StaticSpec.Support (StaticDicts)
 import PureScript.Backend.Optimizer.Builder
@@ -99,13 +91,6 @@ type GenerateConfig =
   , prepareFresh :: Module Ann -> Aff (Module Ann)
   , materializeAll :: List (Module Ann) -> Aff (List (Module Ann))
   , modules :: List (Module Ann)
-  }
-
-type ModuleOutcome =
-  { name :: String
-  , runtimeHelpers :: Set String
-  , bundleBlock :: Maybe BundleBlock
-  , freshSave :: Maybe ModuleCache.FreshSaveInput
   }
 
 data PendingItem
@@ -194,7 +179,10 @@ runCachedAttempt cfg session emitModular emitBundle = do
     optProfile = if cfg.options.devMode then Dev else Release
   preloaded <- liftEffect $
     Profile.measureEffect cfg.profile "cache.load" "" (ModuleCache.preloadBuild jobs session)
-  let hasCandidates = not (Map.isEmpty preloaded.candidates)
+  let
+    hasCandidates = not (Map.isEmpty preloaded.candidates)
+    neededByCandidates =
+      Set.fromFoldable (Array.concat (Array.fromFoldable (Map.values preloaded.schedulingHints)))
   pboPool <- liftEffect $ Parallel.newJobPool jobs
   trPool <- liftEffect $ Parallel.newJobPool jobs
   trMap <- liftEffect Parallel.newFutureMap
@@ -202,8 +190,9 @@ runCachedAttempt cfg session emitModular emitBundle = do
   pendingRef <- liftEffect $ Ref.new Nil
   readsRef <- liftEffect $ Ref.new (Map.empty :: Map String Observation.Reads)
   let
-    scheduler = makeCachedScheduler cfg session preloaded hasCandidates emitModular emitBundle
+    scheduler = makeCachedScheduler cfg session preloaded neededByCandidates emitModular emitBundle
       pboPool
+      trPool
       trMap
       cgFutures
     observer =
@@ -220,29 +209,17 @@ runCachedAttempt cfg session emitModular emitBundle = do
         Just entry -> Ref.modify_ (Cons (PendingRestored entry)) pendingRef
         Nothing -> throwException (error ("Missing module cache entry for " <> name))
     onCodegen buildEnv coreFnMod backendMod _ = liftEffect do
-      let modNameStr = unwrap backendMod.name
       fut <- Parallel.takeOrSpawnFuture trPool trMap buildEnv.moduleIndex \_ ->
         translateAndEmit
-          { cfg
-          , session: Just session
-          , preloaded: Just preloaded
-          , ownerExports: preloaded.ownerExports
-          , cgFutures
-          , indexByName: session.indexByName
-          , curIdx: buildEnv.moduleIndex
-          , emitModular
-          , emitBundle
-          , coreFnMod
-          , backendMod
-          , preEncodedImpl: Nothing
-          , publishForEarlyCutoff: hasCandidates
-          }
-      Bin.putOwner cgFutures modNameStr fut
+          ( mkCachedArgs cfg session preloaded cgFutures emitModular emitBundle
+              buildEnv.moduleIndex
+              coreFnMod
+              backendMod
+              hasCandidates
+          )
+      Bin.putOwner cgFutures (unwrap backendMod.name) fut
       Ref.modify_ (Cons (PendingFresh fut)) pendingRef
-  buildModulesParallelWithBindingLookupAndProfile
-    optProfile
-    Nothing
-    preloaded.restoredHeaders
+  buildModulesParallelWithBindingLookupAndProfile optProfile Nothing preloaded.restoredHeaders
     preloaded.schedulingHints
     cfg.prepareFresh
     (Just (ModuleCache.loadCachedImpls session preloaded))
@@ -251,32 +228,45 @@ runCachedAttempt cfg session emitModular emitBundle = do
     { jobs, scheduler, onStats: Nothing }
     (makeBuildOptions cfg onCodegen)
     cfg.modules
-  liftEffect do
-    pending <- Array.reverse <<< Array.fromFoldable <$> Ref.read pendingRef
-    readsMap <- Ref.read readsRef
-    outcomes <- Parallel.parMapEffect jobs
-      (finalizeCachedItem cfg session preloaded emitModular emitBundle readsMap)
-      pending
-    emitSharedOutputs cfg emitModular emitBundle outcomes
-    let
-      freshInputs = Array.mapMaybe _.freshSave outcomes
-      misses = Array.length freshInputs
-      hits = Array.length outcomes - misses
-    stores <- Profile.measureEffect cfg.profile "cache.store" "" do
-      n <-
-        if Array.null freshInputs then pure 0
-        else ModuleCache.storeFreshModules jobs session preloaded freshInputs
-      ModuleCache.flushCacheIndex session preloaded
-      pure n
-    session.recordSummary { hits, misses, stores }
+  liftEffect $ finalizeCachedBuild cfg session preloaded emitModular emitBundle jobs pendingRef
+    readsRef
 
-makeCachedScheduler
+finalizeCachedBuild
   :: GenerateConfig
   -> ModuleCache.CacheSession
   -> ModuleCache.PreloadedBuild
   -> Boolean
   -> Boolean
+  -> Int
+  -> Ref.Ref (List PendingItem)
+  -> Ref.Ref (Map String Observation.Reads)
+  -> Effect Unit
+finalizeCachedBuild cfg session preloaded emitModular emitBundle jobs pendingRef readsRef = do
+  pending <- Array.reverse <<< Array.fromFoldable <$> Ref.read pendingRef
+  readsMap <- Ref.read readsRef
+  outcomes <- Parallel.parMapEffect jobs
+    (finalizeCachedItem cfg session preloaded emitModular emitBundle readsMap)
+    pending
+  emitSharedOutputs cfg emitModular emitBundle outcomes
+  let
+    freshInputs = Array.mapMaybe _.freshSave outcomes
+    misses = Array.length freshInputs
+  stores <- Profile.measureEffect cfg.profile "cache.store" "" do
+    n <-
+      if Array.null freshInputs then pure 0
+      else ModuleCache.storeFreshModules jobs session preloaded freshInputs
+    ModuleCache.flushCacheIndex session preloaded
+    pure n
+  session.recordSummary { hits: Array.length outcomes - misses, misses, stores }
+
+makeCachedScheduler
+  :: GenerateConfig
+  -> ModuleCache.CacheSession
+  -> ModuleCache.PreloadedBuild
+  -> Set String
   -> Boolean
+  -> Boolean
+  -> Parallel.JobPool
   -> Parallel.JobPool
   -> Parallel.FutureMap ModuleOutcome
   -> Bin.OwnerStore (Parallel.Future ModuleOutcome)
@@ -285,10 +275,11 @@ makeCachedScheduler
   cfg
   session
   preloaded
-  hasCandidates
+  neededByCandidates
   emitModular
   emitBundle
   pboPool
+  trPool
   trMap
   cgFutures =
   { fork: \task -> liftEffect $ Parallel.forkRaw pboPool $ runAff_
@@ -297,17 +288,22 @@ makeCachedScheduler
           Right job -> do
             when (Profile.enabled cfg.profile && not job.cached) $
               Profile.recordOptimization cfg.profile (unwrap job.backendMod.name) job.attemptMillis
-            when (hasCandidates && not job.cached && Set.isEmpty job.pendingDeps) do
-              mbOutcome <- tryEagerTranslateAndPublish cfg session preloaded emitModular emitBundle
-                cgFutures
-                job.index
-                job.coreFnModule
-                job.backendMod
-              case mbOutcome of
-                Just outcome -> do
-                  fut <- Parallel.resolvedFuture outcome
-                  Parallel.putFuture trMap job.index fut
-                Nothing -> pure unit
+            when
+              ( not job.cached && Set.isEmpty job.pendingDeps
+                  && Set.member (unwrap job.backendMod.name) neededByCandidates
+              )
+              do
+                mbReady <- tryEagerTranslateAndPublish cfg session preloaded emitModular emitBundle
+                  cgFutures
+                  job.index
+                  job.coreFnModule
+                  job.backendMod
+                case mbReady of
+                  Just { args, translated } -> do
+                    fut <- Parallel.spawnFuture trPool \_ -> printAndWrite (toEmitEnv args)
+                      translated
+                    Parallel.putFuture trMap job.index fut
+                  Nothing -> pure unit
             Parallel.completeJob pboPool job
       )
       (task unit)
@@ -316,7 +312,8 @@ makeCachedScheduler
 
 -- | When downstream cached candidates exist, eagerly compute `implHashes`,
 -- | `dictHashes`, `ctorsHash`, and `arities` BEFORE `completeJob` if all earlier
--- | codegen predecessors are already published, unlocking immediate early cutoff.
+-- | codegen predecessors are already published, deferring `print` + `js.write`
+-- | to `trPool` so downstream PBO workers unblock immediately.
 tryEagerTranslateAndPublish
   :: GenerateConfig
   -> ModuleCache.CacheSession
@@ -327,7 +324,7 @@ tryEagerTranslateAndPublish
   -> Int
   -> Module Ann
   -> BackendModule
-  -> Effect (Maybe ModuleOutcome)
+  -> Effect (Maybe { args :: TranslateArgs, translated :: TranslatedModule })
 tryEagerTranslateAndPublish
   cfg
   session
@@ -345,22 +342,24 @@ tryEagerTranslateAndPublish
   allReady <- allOwnersReady preloaded.ownerExports needed
   if not allReady then pure Nothing
   else do
-    outcome <- translateAndEmit
-      { cfg
-      , session: Just session
-      , preloaded: Just preloaded
-      , ownerExports: preloaded.ownerExports
-      , cgFutures
-      , indexByName: session.indexByName
-      , curIdx
-      , emitModular
-      , emitBundle
-      , coreFnMod
-      , backendMod
-      , preEncodedImpl: Nothing
-      , publishForEarlyCutoff: true
-      }
-    pure (Just outcome)
+    let
+      args =
+        { cfg
+        , session: Just session
+        , preloaded: Just preloaded
+        , ownerExports: preloaded.ownerExports
+        , cgFutures
+        , indexByName: session.indexByName
+        , curIdx
+        , emitModular
+        , emitBundle
+        , coreFnMod
+        , backendMod
+        , preEncodedImpl: Nothing
+        , publishForEarlyCutoff: true
+        }
+    translated <- translateAndPublish args
+    pure (Just { args, translated })
 
 allOwnersReady :: Bin.OwnerStore ModuleCache.OwnerExports -> Array String -> Effect Boolean
 allOwnersReady store names = foldM check true names
@@ -515,160 +514,161 @@ type TranslateArgs =
   , publishForEarlyCutoff :: Boolean
   }
 
+mkCachedArgs
+  :: GenerateConfig
+  -> ModuleCache.CacheSession
+  -> ModuleCache.PreloadedBuild
+  -> Bin.OwnerStore (Parallel.Future ModuleOutcome)
+  -> Boolean
+  -> Boolean
+  -> Int
+  -> Module Ann
+  -> BackendModule
+  -> Boolean
+  -> TranslateArgs
+mkCachedArgs
+  cfg
+  session
+  preloaded
+  cgFutures
+  emitModular
+  emitBundle
+  curIdx
+  coreFnMod
+  backendMod
+  publishForEarlyCutoff =
+  { cfg
+  , session: Just session
+  , preloaded: Just preloaded
+  , ownerExports: preloaded.ownerExports
+  , cgFutures
+  , indexByName: session.indexByName
+  , curIdx
+  , emitModular
+  , emitBundle
+  , coreFnMod
+  , backendMod
+  , preEncodedImpl: Nothing
+  , publishForEarlyCutoff
+  }
+
+toEmitEnv :: TranslateArgs -> EmitEnv
+toEmitEnv args =
+  { profile: args.cfg.profile
+  , options: args.cfg.options
+  , session: args.session
+  , preloaded: args.preloaded
+  , emitModular: args.emitModular
+  , emitBundle: args.emitBundle
+  , coreFnMod: args.coreFnMod
+  , backendMod: args.backendMod
+  }
+
 translateAndEmit :: TranslateArgs -> Effect ModuleOutcome
-translateAndEmit args = do
+translateAndEmit args = translateAndPublish args >>= printAndWrite (toEmitEnv args)
+
+translateAndPublish :: TranslateArgs -> Effect TranslatedModule
+translateAndPublish args = do
   let
     opts = args.cfg.options
     modName = args.backendMod.name
     modNameStr = unwrap modName
     preRefs = ModuleCache.collectExternalRefs modName args.backendMod
-  { tastRes, dictReadTargets } <-
-    if opts.devMode then
-      pure
-        { tastRes:
-            { module_: args.backendMod
-            , privateNames: Set.empty
-            , exportedDicts: Map.empty
-            }
-        , dictReadTargets: []
-        }
-    else do
-      { dicts, dictTargets } <- collectCrossDicts args modName preRefs
-      preArities <- collectPureArities args
-        (earlierNames args.indexByName args.curIdx (map unwrap (Set.toUnfoldable preRefs.mods)))
-      tastRes <- Profile.measurePure args.cfg.profile "tast" modNameStr \_ ->
-        TastPass.optimizeModule args.cfg.pureFfiRules preArities dicts args.backendMod
-      pure { tastRes, dictReadTargets: dictTargets }
+  { tastRes, dictReadTargets } <- runTastIfRelease args modName preRefs
   let
     optMod = tastRes.module_
-    postRefs =
-      if opts.devMode then preRefs
-      else ModuleCache.collectExternalRefs modName optMod
+    postRefs = if opts.devMode then preRefs else ModuleCache.collectExternalRefs modName optMod
     neededOwnerNames = earlierNames args.indexByName args.curIdx
       ( map unwrap (Set.toUnfoldable (Set.union preRefs.mods postRefs.mods)) <>
           [ "Control.Monad.Rec.Class" ]
       )
-  { localCtors, localArities, readCtors } <-
-    collectCtorsAndArities args neededOwnerNames
-  let
-    codegenOpts = defaultCodegenOptions
-      { devMode = opts.devMode
-      , privateNames = tastRes.privateNames
-      }
+  { localCtors, localArities, readCtors } <- collectCtorsAndArities args neededOwnerNames
+  let cgOpts = defaultCodegenOptions { devMode = opts.devMode, privateNames = tastRes.privateNames }
   cgRes <- Profile.measurePure args.cfg.profile "translate" modNameStr \_ ->
-    codegenModule codegenOpts localCtors localArities args.cfg.verifiedContracts optMod
+    codegenModule cgOpts localCtors localArities args.cfg.verifiedContracts optMod
+  let modCtors = extractModuleCtors optMod
+  publishOwnerMeta args modNameStr modCtors cgRes.arities tastRes.exportedDicts
+  encodedImpl <- publishEarlyCutoffImpl args modNameStr tastRes.exportedDicts
   let
-    modCtors = extractModuleCtors optMod
-    ctorRecs = ctorsToRecords modCtors
-    ctorsHash = hashCtorRecords ctorRecs
+    mbForeign = Map.lookup modName args.cfg.foreignMap
+    readArities = collectReadArities args modNameStr localArities
+      (Set.union preRefs.vars postRefs.vars)
+  pure
+    { modNameStr
+    , jsMod: cgRes.jsModule
+    , modCtors
+    , arities: cgRes.arities
+    , exportedDicts: tastRes.exportedDicts
+    , mbForeign
+    , foreignSha: maybe "" Bin.sha256Utf8 mbForeign
+    , encodedImpl
+    , readArities
+    , readCtors
+    , dictReadTargets
+    }
+
+runTastIfRelease
+  :: TranslateArgs
+  -> ModuleName
+  -> { mods :: Set ModuleName, vars :: Set (Qualified Ident) }
+  -> Effect { tastRes :: TastPass.PipelineResult, dictReadTargets :: Array (Qualified Ident) }
+runTastIfRelease args modName preRefs
+  | args.cfg.options.devMode =
+      pure
+        { tastRes: { module_: args.backendMod, privateNames: Set.empty, exportedDicts: Map.empty }
+        , dictReadTargets: []
+        }
+  | otherwise = do
+      { dicts, dictTargets } <- collectCrossDicts args modName preRefs
+      preArities <- collectPureArities args
+        (earlierNames args.indexByName args.curIdx (map unwrap (Set.toUnfoldable preRefs.mods)))
+      tastRes <- Profile.measurePure args.cfg.profile "tast" (unwrap modName) \_ ->
+        TastPass.optimizeModule args.cfg.pureFfiRules preArities dicts args.backendMod
+      pure { tastRes, dictReadTargets: dictTargets }
+
+publishOwnerMeta
+  :: TranslateArgs -> String -> CtorMetaMap -> FnArityMap -> StaticDicts -> Effect Unit
+publishOwnerMeta args modNameStr modCtors arities exportedDicts = do
+  let
+    ctorsHash = hashCtorRecords (ctorsToRecords modCtors)
     aritiesInt = Map.fromFoldable $
       map (\(Tuple (Qualified _ (Ident k)) conv) -> Tuple k (encodeFnConv conv))
-        (Map.toUnfoldable cgRes.arities :: Array _)
+        (Map.toUnfoldable arities :: Array _)
   Bin.putOwner args.ownerExports modNameStr
     { ctors: modCtors
     , ctorsHash
-    , arities: cgRes.arities
-    , hasDicts: not (Map.isEmpty tastRes.exportedDicts)
-    , loadDicts: pure tastRes.exportedDicts
+    , arities
+    , hasDicts: not (Map.isEmpty exportedDicts)
+    , loadDicts: pure exportedDicts
     }
   for_ args.preloaded \pre -> do
     ModuleCache.publishOwnerCtorsHash pre.live modNameStr ctorsHash
     ModuleCache.publishOwnerArities pre.live modNameStr aritiesInt
-  let
-    jsMod = cgRes.jsModule
-    mbForeign = Map.lookup modName args.cfg.foreignMap
-    foreignSha = maybe "" Bin.sha256Utf8 mbForeign
-  rendered <- Profile.measurePure args.cfg.profile "print" modNameStr \_ ->
-    let
-      modPair =
-        if not args.emitModular then { code: Nothing, sourceMap: Nothing }
-        else if opts.sourceMaps then
-          let
-            Module coreM = args.coreFnMod
-            sourceFile = SourceMap.relativeSourcePath opts.outputDir modNameStr coreM.path
-            bindingSpans = SourceMap.extractBindingSpans args.coreFnMod
-            res = printModuleWithSourceMap { sourceFile, bindingSpans } jsMod
-          in
-            { code: Just res.code, sourceMap: Just res.sourceMap }
-        else
-          { code: Just (printModule jsMod), sourceMap: Nothing }
-      bundleBlock =
-        if args.emitBundle then
-          Just (processBundleModule { jsModule: jsMod, foreignSource: mbForeign })
-        else
-          Nothing
-    in
-      { modularJs: modPair.code, sourceMap: modPair.sourceMap, bundleBlock }
-  let
-    modularSha = maybe "" Bin.sha256Utf8 rendered.modularJs
-    sourceMapSha = maybe "" Bin.sha256Utf8 rendered.sourceMap
-  when args.emitModular do
-    let modDir = joinPath opts.outputDir modNameStr
-    Profile.measureEffect args.cfg.profile "js.write" modNameStr do
-      for_ mbForeign \fSrc -> do
-        mkdirAndWriteIfChanged modDir (joinPath modDir "foreign.js") fSrc
-        recordStatIfCached args (modNameStr <> "/foreign.js") foreignSha
-      for_ rendered.modularJs \code -> do
-        mkdirAndWriteIfChanged modDir (joinPath modDir "index.js") code
-        recordStatIfCached args (modNameStr <> "/index.js") modularSha
-      for_ rendered.sourceMap \sm -> do
-        mkdirAndWriteIfChanged modDir (joinPath modDir "index.js.map") sm
-        recordStatIfCached args (modNameStr <> "/index.js.map") sourceMapSha
-  encodedImpl <- case args.preEncodedImpl of
-    Just pre -> pure (Just pre)
-    Nothing -> case args.preloaded of
-      Just pre | args.publishForEarlyCutoff -> do
-        enc <- encodeAndHashImplSection args.backendMod.implementations tastRes.exportedDicts
-        ModuleCache.publishOwnerImplHashes pre.live modNameStr enc.implHashes
-        ModuleCache.publishOwnerDictHashes pre.live modNameStr enc.dictHashes
-        ModuleCache.markOwnerPublished pre.live modNameStr
-        pure (Just enc)
-      _ -> pure Nothing
-  let
-    readArities :: Array ReadArity
-    readArities = Array.mapMaybe
-      ( \q@(Qualified mbMod (Ident key)) -> case mbMod of
-          Just (ModuleName owner)
-            | owner /= modNameStr && maybe false (_ < args.curIdx)
-                (Map.lookup owner args.indexByName) ->
-                Just { owner, key, expected: encodeFnConv <$> Map.lookup q localArities }
-          _ -> Nothing
-      )
-      (Set.toUnfoldable (Set.union preRefs.vars postRefs.vars) :: Array _)
-    freshSave =
-      case args.session of
-        Nothing -> Nothing
-        Just _ -> Just
-          { name: modNameStr
-          , backend: args.backendMod
-          , ctors: modCtors
-          , arities: cgRes.arities
-          , exportedDicts: tastRes.exportedDicts
-          , runtimeHelpers: Set.toUnfoldable jsMod.runtimeHelpers
-          , hasForeign: isJust mbForeign
-          , foreignSha
-          , modularJs: rendered.modularJs
-          , modularSha
-          , sourceMap: rendered.sourceMap
-          , sourceMapSha
-          , bundleBlock: rendered.bundleBlock
-          , encodedImpl
-          , reads: Nothing
-          , readArities
-          , readCtors
-          , dictReadTargets
-          }
-  pure
-    { name: modNameStr
-    , runtimeHelpers: jsMod.runtimeHelpers
-    , bundleBlock: rendered.bundleBlock
-    , freshSave
-    }
 
-recordStatIfCached :: TranslateArgs -> String -> String -> Effect Unit
-recordStatIfCached args relPath sha = case args.session, args.preloaded of
-  Just session, Just preloaded -> ModuleCache.recordDiskStat session preloaded relPath sha
-  _, _ -> pure unit
+collectReadArities
+  :: TranslateArgs -> String -> FnArityMap -> Set (Qualified Ident) -> Array ReadArity
+collectReadArities args modNameStr localArities allVars =
+  Array.mapMaybe
+    ( \q@(Qualified mbMod (Ident key)) -> case mbMod of
+        Just (ModuleName owner)
+          | owner /= modNameStr && maybe false (_ < args.curIdx) (Map.lookup owner args.indexByName) ->
+              Just { owner, key, expected: encodeFnConv <$> Map.lookup q localArities }
+        _ -> Nothing
+    )
+    (Set.toUnfoldable allVars :: Array _)
+
+publishEarlyCutoffImpl
+  :: TranslateArgs -> String -> StaticDicts -> Effect (Maybe EncodedImplSection)
+publishEarlyCutoffImpl args modNameStr exportedDicts = case args.preEncodedImpl of
+  Just pre -> pure (Just pre)
+  Nothing -> case args.preloaded of
+    Just pre | args.publishForEarlyCutoff -> do
+      enc <- encodeAndHashImplSection args.backendMod.implementations exportedDicts
+      ModuleCache.publishOwnerImplHashes pre.live modNameStr enc.implHashes
+      ModuleCache.publishOwnerDictHashes pre.live modNameStr enc.dictHashes
+      ModuleCache.markOwnerPublished pre.live modNameStr
+      pure (Just enc)
+    _ -> pure Nothing
 
 awaitOwnerExports :: TranslateArgs -> String -> Effect (Maybe ModuleCache.OwnerExports)
 awaitOwnerExports args ownerName =

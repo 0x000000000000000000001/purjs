@@ -37,41 +37,14 @@ import Purjs.JsPass.AstUtil
   , mapBlocksBottomUp
   , mapExprsBottomUp
   )
+import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreads)
 import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp simplifyObjSpreads <<< mapBlocksBottomUp false rewriteBlock
-
-simplifyObjSpreads :: JsExpr -> JsExpr
-simplifyObjSpreads = case _ of
-  JsObject elems | Array.any isInlineableSpread elems ->
-    JsObject (dedupOverwrittenProps (Array.concatMap expandElem elems))
-  other -> other
+run = step <<< step
   where
-  isInlineableSpread = case _ of
-    JsObjSpread (JsObject inner) -> Array.all isPureProp inner
-    _ -> false
-
-  isPureProp = case _ of
-    JsObjProp _ e -> isPureExpr e
-    JsObjSpread _ -> false
-
-  expandElem = case _ of
-    JsObjSpread (JsObject inner) | Array.all isPureProp inner -> inner
-    other -> [ other ]
-
-dedupOverwrittenProps :: Array JsObjElem -> Array JsObjElem
-dedupOverwrittenProps elems =
-  let
-    step (Tuple seen acc) el = case el of
-      JsObjProp k e
-        | Array.elem k seen && isPureExpr e -> Tuple seen acc
-        | otherwise -> Tuple (Array.snoc seen k) (Array.cons el acc)
-      JsObjSpread _ -> Tuple [] (Array.cons el acc)
-  in
-    case Array.foldr (\el st -> step st el) (Tuple [] []) elems of
-      Tuple _ out -> out
+  step = mapExprsBottomUp simplifyObjSpreads <<< mapBlocksBottomUp false rewriteBlock
 
 rewriteBlock :: Array JsStmt -> Array JsStmt
 rewriteBlock stmts = go 0 []
@@ -82,52 +55,54 @@ rewriteBlock stmts = go 0 []
     | ix >= len = acc
     | otherwise = case Array.index stmts ix of
         Nothing -> acc
-        Just stmt -> case matchProductBind stmt of
-          Just (Tuple id fieldList) ->
-            let
-              rest = Array.drop (ix + 1) stmts
-              fieldMap = Map.fromFoldable fieldList
-            in
-              if onlySafeFieldReads id fieldMap rest then
-                let
-                  counts = countFieldReads id rest
-                  innerBound = allBoundInStmts rest
-                  initUsed = Set.union innerBound (localRefsInStmts rest)
-                  prepared = foldl
-                    ( \a (Tuple k e) ->
-                        let
-                          cnt = case Map.lookup k counts of
-                            Just n -> n
-                            Nothing -> 0
-                          captured =
-                            not (Set.isEmpty (Set.intersection innerBound (localRefsInExpr e)))
-                        in
-                          if cnt == 0 then
-                            if isPureExpr e then a
-                            else a { prefix = Array.snoc a.prefix (JsExprStmt e) }
-                          else if not captured && cnt == 1 && isPureExpr e then
-                            a { repl = Map.insert k e a.repl }
-                          else
-                            let
-                              tmp = pickFresh a.used (identToString id <> "$p" <> show a.idx)
-                            in
-                              { idx: a.idx + 1
-                              , used: Set.insert tmp a.used
-                              , prefix: Array.snoc a.prefix
-                                  (JsConst (NonEmptyArray.singleton (Tuple tmp e)))
-                              , repl: Map.insert k (JsVar (Qualified Nothing tmp)) a.repl
-                              }
-                    )
-                    { idx: 0, used: initUsed, prefix: [], repl: Map.empty :: Map String JsExpr }
-                    fieldList
-                  rewrittenRest = rewriteFieldReads id prepared.repl rest
-                in
-                  -- Continue processing the rewritten remainder so chained products also deforest!
-                  acc <> prepared.prefix <> rewriteBlock rewrittenRest
-              else
-                go (ix + 1) (Array.snoc acc stmt)
-          Nothing ->
-            go (ix + 1) (Array.snoc acc stmt)
+        Just stmt -> case matchPureObjSpreadAlias stmt (Array.drop (ix + 1) stmts) of
+          Just rewritten -> acc <> rewriteBlock rewritten
+          Nothing -> case matchProductBind stmt of
+            Just (Tuple id fieldList) ->
+              let
+                rest = Array.drop (ix + 1) stmts
+                fieldMap = Map.fromFoldable fieldList
+              in
+                if onlySafeFieldReads id fieldMap rest then
+                  let
+                    counts = countFieldReads id rest
+                    innerBound = allBoundInStmts rest
+                    initUsed = Set.union innerBound (localRefsInStmts rest)
+                    prepared = foldl
+                      ( \a (Tuple k e) ->
+                          let
+                            cnt = case Map.lookup k counts of
+                              Just n -> n
+                              Nothing -> 0
+                            captured =
+                              not (Set.isEmpty (Set.intersection innerBound (localRefsInExpr e)))
+                          in
+                            if cnt == 0 then
+                              if isPureExpr e then a
+                              else a { prefix = Array.snoc a.prefix (JsExprStmt e) }
+                            else if not captured && cnt == 1 && isPureExpr e then
+                              a { repl = Map.insert k e a.repl }
+                            else
+                              let
+                                tmp = pickFresh a.used (identToString id <> "$p" <> show a.idx)
+                              in
+                                { idx: a.idx + 1
+                                , used: Set.insert tmp a.used
+                                , prefix: Array.snoc a.prefix
+                                    (JsConst (NonEmptyArray.singleton (Tuple tmp e)))
+                                , repl: Map.insert k (JsVar (Qualified Nothing tmp)) a.repl
+                                }
+                      )
+                      { idx: 0, used: initUsed, prefix: [], repl: Map.empty :: Map String JsExpr }
+                      fieldList
+                    rewrittenRest = rewriteFieldReads id prepared.repl rest
+                  in
+                    -- Continue processing the rewritten remainder so chained products also deforest!
+                    acc <> prepared.prefix <> rewriteBlock rewrittenRest
+                else
+                  go (ix + 1) (Array.snoc acc stmt)
+            Nothing ->
+              go (ix + 1) (Array.snoc acc stmt)
 
 -- | Match `const id = $Ctor(e1, e2, ...)` (product constructor without tag) or
 -- | `const id = { k1: e1, k2: e2, ... }` (closed object literal without spreads).

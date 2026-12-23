@@ -1,9 +1,9 @@
 -- | Purjs-specific PBO inline directives layered over PBO defaults.
 -- | PBO's shared defaults mark several stdlib families (`Data.Show.showRecord*`,
 -- | `Data.Eq.Generic.*`, `Data.Ord.Generic.*`, `Data.Show.Generic.*`,
--- | `Data.List.*`, `Effect.Exception.try`, etc.) as `never` so static AOT
--- | backends can match them in dedicated TAST passes. Purjs restores direct
--- | inlining where PBO eliminates intermediate Generic/Record/Ref allocations.
+-- | `Data.List.*`, `Effect.Exception.try`, etc.) as `never` so dedicated TAST
+-- | passes (e.g. `Purjs.TastPass.GenericDeforest`) can lower them in linear
+-- | time without blowing up PBO on large Generic/Show record hierarchies.
 module Purjs.CodeGen.Directives
   ( loadPurjsDirectives
   , purjsDirectivesHash
@@ -22,7 +22,7 @@ import PureScript.Backend.Optimizer.Directives (parseDirectiveFile)
 import PureScript.Backend.Optimizer.Semantics (EvalRef(..), InlineDirectiveMap)
 
 purjsDirectivesHash :: String
-purjsDirectivesHash = sha256Utf8 ("purjs-directives-v3\n" <> purjsOverrideDirectives)
+purjsDirectivesHash = sha256Utf8 ("purjs-directives-v4\n" <> purjsOverrideDirectives)
 
 loadPurjsDirectives :: Aff InlineDirectiveMap
 loadPurjsDirectives = do
@@ -35,32 +35,12 @@ loadPurjsDirectives = do
 q :: String -> String -> EvalRef
 q mn id = EvalExtern (Qualified (Just (ModuleName mn)) (Ident id))
 
--- | Clear Go/PHP-specific `never` pins so PBO optimizes these normally for JS.
+-- | Clear Go/PHP-specific `never` pins where JS benefits from PBO inlining.
+-- | Keep PBO's default `never` on `Data.{Eq,Ord,Show}.Generic.*` (handled in
+-- | linear time by `Purjs.TastPass.GenericDeforest`) and `Data.Show.showRecord*`.
 directivesToClear :: Array EvalRef
 directivesToClear =
   [ q "Data.Eq" "eqArray"
-  , q "Data.Eq.Generic" "genericEq"
-  , q "Data.Eq.Generic" "genericEqSum"
-  , q "Data.Eq.Generic" "genericEqConstructor"
-  , q "Data.Eq.Generic" "genericEqProduct"
-  , q "Data.Eq.Generic" "genericEqArgument"
-  , q "Data.Eq.Generic" "genericEqNoArguments"
-  , q "Data.Ord.Generic" "genericCompare"
-  , q "Data.Ord.Generic" "genericOrdSum"
-  , q "Data.Ord.Generic" "genericOrdConstructor"
-  , q "Data.Ord.Generic" "genericOrdProduct"
-  , q "Data.Ord.Generic" "genericOrdArgument"
-  , q "Data.Ord.Generic" "genericOrdNoArguments"
-  , q "Data.Show.Generic" "genericShow"
-  , q "Data.Show.Generic" "genericShowSum"
-  , q "Data.Show.Generic" "genericShowConstructor"
-  , q "Data.Show.Generic" "genericShowArgsProduct"
-  , q "Data.Show.Generic" "genericShowArgsArgument"
-  , q "Data.Show.Generic" "genericShowArgsNoArguments"
-  , q "Data.Show" "showRecord"
-  , q "Data.Show" "showRecordFieldsCons"
-  , q "Data.Show" "showRecordFieldsConsNil"
-  , q "Data.Show" "showRecordFieldsNil"
   , q "Data.Foldable" "foldM"
   , q "Control.Monad.Rec.Class" "monadRecEither"
   , q "Control.Monad.Rec.Class" "monadRecMaybe"
@@ -76,44 +56,14 @@ directivesToClear =
   ]
 
 purjsOverrideDirectives :: String
-purjsOverrideDirectives = purjsGenericDirectives <> "\n" <> purjsStdlibDirectives
+purjsOverrideDirectives = purjsCoreDirectives <> "\n" <> purjsStdlibDirectives
 
-purjsGenericDirectives :: String
-purjsGenericDirectives =
+purjsCoreDirectives :: String
+purjsCoreDirectives =
   """
   Control.Semigroupoid.composeFlipped arity=1
 
   Data.Eq.eqArray arity=1
-
-  Data.Eq.Generic.genericEq arity=1
-  Data.Eq.Generic.genericEq' arity=1
-  Data.Eq.Generic.genericEqSum.genericEq' arity=2
-  Data.Eq.Generic.genericEqProduct.genericEq' arity=2
-  Data.Eq.Generic.genericEqConstructor.genericEq' arity=1
-  Data.Eq.Generic.genericEqArgument.genericEq' arity=1
-  Data.Eq.Generic.genericEqNoArguments.genericEq' always
-
-  Data.Ord.Generic.genericCompare arity=1
-  Data.Ord.Generic.genericCompare' arity=1
-  Data.Ord.Generic.genericOrdSum.genericCompare' arity=2
-  Data.Ord.Generic.genericOrdProduct.genericCompare' arity=2
-  Data.Ord.Generic.genericOrdConstructor.genericCompare' arity=1
-  Data.Ord.Generic.genericOrdArgument.genericCompare' arity=1
-  Data.Ord.Generic.genericOrdNoArguments.genericCompare' always
-
-  Data.Show.Generic.genericShow arity=1
-  Data.Show.Generic.genericShow' arity=1
-  Data.Show.Generic.genericShowArgs arity=1
-  Data.Show.Generic.genericShowSum.genericShow' arity=2
-  Data.Show.Generic.genericShowConstructor.genericShow' arity=2
-  Data.Show.Generic.genericShowArgsProduct.genericShowArgs arity=2
-  Data.Show.Generic.genericShowArgsArgument.genericShowArgs arity=1
-  Data.Show.Generic.genericShowArgsNoArguments.genericShowArgs always
-
-  Data.Show.showRecord arity=3
-  Data.Show.showRecordFieldsConsNil arity=2
-  Data.Show.showRecordFieldsCons arity=3
-  Data.Show.showRecordFieldsNil.showRecordFields arity=2
   """
 
 purjsStdlibDirectives :: String

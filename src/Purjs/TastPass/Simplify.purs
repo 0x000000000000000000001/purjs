@@ -16,17 +16,14 @@ import Data.Foldable (all, any, foldr)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Set (Set)
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.TastPass.Common.Freshen (freshLevel, freshenAbsM, freshenBindersM)
-import Purjs.TastPass.Common.NeutralExpr (Binder, bounded, collectFlatApps, local, peel)
+import Purjs.TastPass.Common.NeutralExpr (Binder, bounded, local, peel)
 import Purjs.TastPass.Common.Scope
-  ( allNonShadowedTracking
-  , bindsLevel
-  , countLevelCap
+  ( countLevelCap
   , exprSizeCap
   , freeLevels
   , hasFreeLevel
@@ -34,6 +31,15 @@ import Purjs.TastPass.Common.Scope
   , renameLevel
   , replaceLevelWithExpr
   , traverseNonShadowed
+  )
+import Purjs.TastPass.Simplify.Predicates
+  ( allUsesAreCalls
+  , bodyInspects
+  , capturesAny
+  , isAtomicSub
+  , isCheapAtom
+  , isCoreUnaryCtor
+  , onlyProjectedOrTagChecked
   )
 import Purjs.TastPass.Simplify.Rules
   ( isPartialTraverseArray
@@ -44,9 +50,8 @@ import Purjs.TastPass.Simplify.Rules
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
-  ( Ident(..)
+  ( Ident
   , Literal(..)
-  , ModuleName(..)
   , Prop(..)
   , Qualified(..)
   )
@@ -69,7 +74,18 @@ type SimplifyEnv =
 optimize :: PureFfiMap -> Map (Qualified Ident) Int -> BackendModule -> BackendModule
 optimize pureFfi pureArities mod =
   let
-    env = { pureFfi, pureArities }
+    localArities = A.foldl
+      ( \acc g -> A.foldl
+          ( \a (Tuple ident e) -> case peelAbsArity e of
+              n | n > 0 -> Map.insert (Qualified (Just mod.name) ident) n a
+              _ -> a
+          )
+          acc
+          g.bindings
+      )
+      Map.empty
+      mod.bindings
+    env = { pureFfi, pureArities: Map.union localArities pureArities }
   in
     mod
       { bindings = map
@@ -85,6 +101,10 @@ optimize pureFfi pureArities mod =
           )
           mod.bindings
       }
+  where
+  peelAbsArity e = case peel e of
+    Abs ps inner -> NEA.length ps + peelAbsArity inner
+    _ -> 0
 
 simplifyExpr :: SimplifyEnv -> Int -> NeutralExpr -> State Int NeutralExpr
 simplifyExpr env fuel expr@(NeutralExpr syntax)
@@ -401,7 +421,7 @@ stepLet env fuel ident lvl val body
   | isAtomicSub val body = do
       let subbed = replaceLevelWithExpr lvl val body
       simplifyExpr env (fuel - 1) subbed
-  | isPartialTraverseArray val
+  | (isPartialTraverseArray val || isPurePartialApp env val)
       && countLevelCap 2 lvl body == 1
       && allUsesAreCalls lvl (freeLevels val) body = do
       subbed <- replaceWithFreshM lvl val body
@@ -418,6 +438,8 @@ stepLet env fuel ident lvl val body
       Lit (LitRecord _) ->
         tryInlineProjected env fuel ident lvl val body
       CtorSaturated _ _ _ _ _ ->
+        tryInlineProjected env fuel ident lvl val body
+      App fn args | Var q <- peel fn, isCoreUnaryCtor q, [ _ ] <- NEA.toArray args ->
         tryInlineProjected env fuel ident lvl val body
       Abs _ _ ->
         tryInlineLambda env fuel ident lvl val body
@@ -495,11 +517,14 @@ replaceWithFreshM target replacement = go
     Local _ l | l == target -> freshenBindersM replacement
     other -> traverseNonShadowed target go other
 
-isCoreUnaryCtor :: Qualified Ident -> Boolean
-isCoreUnaryCtor = case _ of
-  Qualified (Just (ModuleName "Data.Either")) (Ident "Right") -> true
-  Qualified (Just (ModuleName "Data.Either")) (Ident "Left") -> true
-  Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just") -> true
+isPurePartialApp :: SimplifyEnv -> NeutralExpr -> Boolean
+isPurePartialApp env expr = case peel expr of
+  App fn args -> case peel fn of
+    Var q
+      | Just arity <- Map.lookup q env.pureArities
+      , NEA.length args < arity ->
+          NEA.all (isPureVal env) args
+    _ -> false
   _ -> false
 
 isPureVal :: SimplifyEnv -> NeutralExpr -> Boolean
@@ -528,70 +553,3 @@ isPureVal env expr = not (hasEffects expr) && not (hasLetRec expr) && go expr
       , NEA.length args < arity ->
           NEA.all go args
     _ -> false
-
-isCheapAtom :: NeutralExpr -> Boolean
-isCheapAtom e = case peel e of
-  Var _ -> true
-  Local _ _ -> true
-  Lit (LitInt _) -> true
-  Lit (LitNumber _) -> true
-  Lit (LitBoolean _) -> true
-  Lit (LitChar _) -> true
-  Lit (LitString _) -> true
-  _ -> false
-
-isAtomicSub :: NeutralExpr -> NeutralExpr -> Boolean
-isAtomicSub val body = case peel val of
-  Var _ -> true
-  Lit (LitInt _) -> true
-  Lit (LitNumber _) -> true
-  Lit (LitBoolean _) -> true
-  Lit (LitChar _) -> true
-  Lit (LitString _) -> true
-  Local _ l2 -> not (bindsLevel l2 body)
-  _ -> false
-
-capturesAny :: Level -> Set Level -> NeutralExpr -> Boolean
-capturesAny target fvs = not <<< go false
-  where
-  go shadowed (NeutralExpr syntax) = case syntax of
-    Local _ l -> l /= target || not shadowed
-    other -> allNonShadowedTracking target fvs shadowed go other
-
-allUsesAreCalls :: Level -> Set Level -> NeutralExpr -> Boolean
-allUsesAreCalls target fvs = go false
-  where
-  go shadowed expr@(NeutralExpr syntax) = case syntax of
-    Local _ l -> l /= target
-    App _ _
-      | Tuple head callArgs <- collectFlatApps expr
-      , Local _ l <- peel head
-      , l == target ->
-          not shadowed && A.all (go shadowed) callArgs
-    UncurriedApp fn callArgs
-      | Local _ l <- peel fn
-      , l == target ->
-          not shadowed && A.all (go shadowed) callArgs
-    other -> allNonShadowedTracking target fvs shadowed go other
-
-onlyProjectedOrTagChecked :: Level -> Set Level -> NeutralExpr -> Boolean
-onlyProjectedOrTagChecked target fvs = go false
-  where
-  go shadowed (NeutralExpr syntax) = case syntax of
-    Local _ l -> l /= target
-    Accessor e (GetProp _) | local target e -> not shadowed
-    Accessor e (GetCtorField _ _ _ _ _ _) | local target e -> not shadowed
-    PrimOp (Op1 (OpIsTag _) e) | local target e -> not shadowed
-    other -> allNonShadowedTracking target fvs shadowed go other
-
-bodyInspects :: Level -> NeutralExpr -> Boolean
-bodyInspects lvl expr = case peel expr of
-  Branch pairs _ ->
-    let
-      Pair cond _ = NEA.head pairs
-    in
-      hasFreeLevel lvl cond
-  Accessor target _ -> local lvl target
-  PrimOp (Op1 (OpIsTag _) target) -> local lvl target
-  Let _ _ v _ -> bodyInspects lvl v
-  _ -> false

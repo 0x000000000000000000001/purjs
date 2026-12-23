@@ -17,6 +17,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.TastPass.CountedEndoFusion as CountedEndoFusion
+import Purjs.TastPass.GenericDeforest as GenericDeforest
 import Purjs.TastPass.Simplify as Simplify
 import Purjs.TastPass.Simplify.Rules (moduleNeedsPreSimplify)
 import Purjs.TastPass.StaticSpec as StaticSpec
@@ -37,10 +38,11 @@ optimizeModule pureFfi pureArities crossDicts mod0 =
   let
     r1 = ThunkFusion.optimize mod0
     r2 = CountedEndoFusion.optimize r1.module_
+    mGen = GenericDeforest.optimize r2.module_
     m2 =
-      if moduleNeedsPreSimplify pureFfi r2.module_ then
-        Simplify.optimize pureFfi pureArities r2.module_
-      else r2.module_
+      if moduleNeedsPreSimplify pureFfi mGen then
+        Simplify.optimize pureFfi pureArities mGen
+      else mGen
     r3 = runStaticFixpoint 6 pureFfi pureArities crossDicts m2
       (Set.union r1.privateNames r2.privateNames)
     exportedDicts = collectExportedStaticDicts r3.privateNames r3.module_

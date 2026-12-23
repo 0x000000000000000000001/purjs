@@ -10,6 +10,7 @@ import Prelude
 
 import Purjs.JsAst (JsStmt)
 import Purjs.JsPass.DeadLocal as DeadLocal
+import Purjs.JsPass.EitherUnbox as EitherUnbox
 import Purjs.JsPass.IifeSimplify as IifeSimplify
 import Purjs.JsPass.LoopClean as LoopClean
 import Purjs.JsPass.MaybeDeforest as MaybeDeforest
@@ -22,12 +23,19 @@ optimizeDecls :: Array JsStmt -> Array JsStmt
 optimizeDecls =
   LoopClean.run
     <<< DeadLocal.run
+    <<< ProductDeforest.run
+    <<< IifeSimplify.run
+    <<< MaybeDeforest.run
+    <<< EitherUnbox.run
+    <<< LoopClean.run
     <<< ScalarInduction.run
     <<< TcoRecordOpt.run
     <<< DeadLocal.run
     <<< IifeSimplify.run
     <<< ProductDeforest.run
     <<< OrdDeforest.run
+    <<< MaybeDeforest.run
+    <<< IifeSimplify.run
     <<< MaybeDeforest.run
     <<< IifeSimplify.run
     <<< LoopClean.run

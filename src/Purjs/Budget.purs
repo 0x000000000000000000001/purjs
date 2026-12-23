@@ -9,6 +9,7 @@ module Purjs.Budget
   , defaultRewriteLimit
   , endoChainMaxSteps
   , endoMaxArity
+  , genericMaxDepth
   , groupBindings
   , inlineBody
   , inlineLimit
@@ -95,6 +96,10 @@ boundedWidth = 64
 -- | Maximum signed 32-bit integer as a float (for overflow-free int32 products).
 int32MaxFloat :: Number
 int32MaxFloat = 2147483647.0
+
+-- | Maximum depth when walking `Data.Generic.Rep` dictionary trees.
+genericMaxDepth :: Int
+genericMaxDepth = 64
 
 -- | Bounds for counted endomorphism discovery and fusion.
 endoMaxArity :: Int

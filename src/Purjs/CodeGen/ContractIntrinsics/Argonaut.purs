@@ -22,8 +22,9 @@ import Purjs.JsAst
   , JsStmt(..)
   , JsUnaryOp(..)
   )
+import Purjs.JsPass.AstUtil (isSimpleAtom)
 import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
-import PureScript.Backend.Optimizer.CoreFn (Literal(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Literal(..), Prop(..), Qualified(..))
 import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..), Level)
 
 type CallRes env = { env :: env, prefix :: Array JsStmt, expr :: JsExpr }
@@ -308,10 +309,17 @@ constIgnoringBody (TcoExpr _ syn) = case syn of
 mentionsLevel :: Level -> TcoExpr -> Boolean
 mentionsLevel target (TcoExpr _ syn) = case syn of
   Local _ l -> l == target
+  Var _ -> false
+  Lit (LitInt _) -> false
+  Lit (LitNumber _) -> false
+  Lit (LitString _) -> false
+  Lit (LitBoolean _) -> false
+  Lit (LitChar _) -> false
+  Lit (LitArray xs) -> A.any (mentionsLevel target) xs
+  Lit (LitRecord ps) -> A.any (\(Prop _ e) -> mentionsLevel target e) ps
   App fn args -> mentionsLevel target fn || NEA.any (mentionsLevel target) args
   UncurriedApp fn args -> mentionsLevel target fn || A.any (mentionsLevel target) args
   CtorSaturated _ _ _ _ fs -> A.any (\(Tuple _ e) -> mentionsLevel target e) fs
-  Lit (LitArray xs) -> A.any (mentionsLevel target) xs
   Accessor e _ -> mentionsLevel target e
   TypeApp e _ -> mentionsLevel target e
   Typed _ e -> mentionsLevel target e
@@ -325,6 +333,8 @@ isPureConstTco (TcoExpr _ syn) = case syn of
   Lit (LitString _) -> true
   Lit (LitBoolean _) -> true
   Lit (LitChar _) -> true
+  Lit (LitArray xs) -> A.all isPureConstTco xs
+  Lit (LitRecord ps) -> A.all (\(Prop _ e) -> isPureConstTco e) ps
   CtorSaturated _ _ _ _ fs -> A.all (\(Tuple _ e) -> isPureConstTco e) fs
   TypeApp e _ -> isPureConstTco e
   Typed _ e -> isPureConstTco e
@@ -334,6 +344,7 @@ sameConstTco :: TcoExpr -> TcoExpr -> Boolean
 sameConstTco (TcoExpr _ a) (TcoExpr _ b) = case a, b of
   Var q1, Var q2 -> q1 == q2
   Lit (LitInt x), Lit (LitInt y) -> x == y
+  Lit (LitNumber x), Lit (LitNumber y) -> x == y
   Lit (LitString x), Lit (LitString y) -> x == y
   Lit (LitBoolean x), Lit (LitBoolean y) -> x == y
   Lit (LitChar x), Lit (LitChar y) -> x == y
@@ -358,16 +369,10 @@ sameFnRef (TcoExpr _ a) (TcoExpr _ b) = case a, b of
   _, _ -> false
 
 isCheapTco :: TcoExpr -> Boolean
-isCheapTco (TcoExpr _ syn) = case syn of
-  Var _ -> true
-  Local _ _ -> true
-  Lit (LitInt _) -> true
-  Lit (LitNumber _) -> true
-  Lit (LitString _) -> true
-  Lit (LitBoolean _) -> true
+isCheapTco tco@(TcoExpr _ syn) = case syn of
   Abs _ _ -> true
   CtorSaturated _ _ _ _ fs -> A.all (\(Tuple _ e) -> isCheapTco e) fs
-  _ -> false
+  _ -> isSimpleFnRef tco || isPureConstTco tco
 
 hoistVal
   :: forall env
@@ -386,15 +391,7 @@ hoistVal ctx env prefix tco =
         env'
 
 isSimpleAtomJs :: JsExpr -> Boolean
-isSimpleAtomJs = case _ of
-  JsVar _ -> true
-  JsInt _ -> true
-  JsNumber _ -> true
-  JsString _ -> true
-  JsBool _ -> true
-  JsNull -> true
-  JsUndefined -> true
-  _ -> false
+isSimpleAtomJs = isSimpleAtom
 
 mkConst :: JsIdent -> JsExpr -> JsStmt
 mkConst id e = JsConst (NEA.singleton (Tuple id e))

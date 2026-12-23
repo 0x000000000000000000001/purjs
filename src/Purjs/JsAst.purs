@@ -63,6 +63,7 @@ data JsBinaryOp
   | JsLte
   | JsGt
   | JsGte
+  | JsInstanceOf
   | JsShl
   | JsShr
   | JsZshr
@@ -89,6 +90,7 @@ derive instance Eq JsObjElem
 data JsExpr
   = JsVar (Qualified JsIdent)
   | JsForeignVar Ident
+  | JsRuntimeRef String
   | JsRuntimeCall String (Array JsExpr)
   | JsGlobal String
   | JsInt Int
@@ -230,6 +232,8 @@ collectExprUsage = case _ of
   JsVar (Qualified Nothing _) -> emptyUsage
   JsForeignVar _ ->
     emptyUsage { usesForeign = true }
+  JsRuntimeRef helper ->
+    emptyUsage { runtimeHelpers = Set.singleton helper }
   JsRuntimeCall helper args ->
     mergeUsage
       (emptyUsage { runtimeHelpers = Set.singleton helper })

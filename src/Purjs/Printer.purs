@@ -3,7 +3,7 @@
 module Purjs.Printer
   ( printModule
   , printModuleWithSourceMap
-  , printRuntime
+  , module Runtime
   , printEntrypoint
   , printBundle
   , printBundleFromBlocks
@@ -36,6 +36,8 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsAst.Names (escapeIdent, escapeModuleIdent, escapeProp, escapeString, formatNumber)
+import Purjs.Printer.Runtime (printRuntime) as Runtime
+import Purjs.Printer.Runtime (printRuntime)
 import Purjs.RuntimeNames as RN
 import Purjs.SourceMap (BindingSpans, SourceMapping, buildSourceMapJson)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
@@ -53,62 +55,6 @@ type BundleBlock =
   , hoistedImports :: Array String
   , code :: String
   }
-
--- | Shared runtime inspired by purescript-iris/compiler-backend/javascript/src/runtime.js.
-printRuntime :: Set String -> String
-printRuntime helpers =
-  let
-    need h = Set.isEmpty helpers || Set.member h helpers
-    parts = Array.catMaybes
-      [ if need RN.bindingHelper then Just runtimeBinding else Nothing
-      , if need RN.intDivHelper then Just runtimeIntDiv else Nothing
-      , if need RN.intModHelper then Just runtimeIntMod else Nothing
-      , if need RN.failHelper then Just runtimeFail else Nothing
-      ]
-  in
-    String.joinWith "\n\n" parts <> "\n"
-
-runtimeBinding :: String
-runtimeBinding = String.joinWith "\n"
-  [ "export function binding(name, initialize) {"
-  , "  let state = 0;"
-  , "  let value;"
-  , "  return () => {"
-  , "    if (state === 2) return value;"
-  , "    if (state === 1) {"
-  , "      throw new ReferenceError(`${name} was needed before it finished initializing`);"
-  , "    }"
-  , "    state = 1;"
-  , "    value = initialize();"
-  , "    state = 2;"
-  , "    return value;"
-  , "  };"
-  , "}"
-  ]
-
-runtimeIntDiv :: String
-runtimeIntDiv = String.joinWith "\n"
-  [ "export function intDiv(x, y) {"
-  , "  if (y === 0) return 0;"
-  , "  return (y > 0 ? Math.floor(x / y) : -Math.floor(x / -y)) | 0;"
-  , "}"
-  ]
-
-runtimeIntMod :: String
-runtimeIntMod = String.joinWith "\n"
-  [ "export function intMod(x, y) {"
-  , "  if (y === 0) return 0;"
-  , "  const yy = Math.abs(y);"
-  , "  return (((x % yy) + yy) % yy) | 0;"
-  , "}"
-  ]
-
-runtimeFail :: String
-runtimeFail = String.joinWith "\n"
-  [ "export function fail() {"
-  , "  throw new Error(\"Failed pattern match\");"
-  , "}"
-  ]
 
 -- | Emit modular ESM file (`output/<Module>/index.js`) alongside a Source Map v3
 -- | JSON file (`output/<Module>/index.js.map`) mapping generated declarations back
@@ -779,6 +725,7 @@ printExpr ind minPrec = case _ of
   JsVar (Qualified Nothing id) -> identToString id
   JsVar (Qualified (Just (ModuleName mn)) id) -> escapeModuleIdent mn <> "." <> identToString id
   JsForeignVar (Ident raw) -> RN.foreignNamespace <> accessProp raw
+  JsRuntimeRef helper -> wrapPrec minPrec 13 (RN.runtimeNamespace <> "." <> helper)
   JsRuntimeCall helper args ->
     let
       s = RN.runtimeNamespace <> "." <> helper <> "("
@@ -849,23 +796,14 @@ printExpr ind minPrec = case _ of
       wrapPrec minPrec 1 rendered
   JsUnary op e ->
     let
-      prefix = case op of
-        JsNot -> "!"
-        JsBitNot -> "~"
-        JsNegate -> "-"
-        JsPlus -> "+"
-        JsDelete -> "delete "
-        JsTypeof -> "typeof "
-        JsVoid -> "void "
       operand = printExpr ind 12 e
-      -- Avoid `--x` or `++x` ambiguity when negating a negative literal/unary.
       sep =
         if
           (op == JsNegate && SCU.take 1 operand == "-")
             || (op == JsPlus && SCU.take 1 operand == "+") then " "
         else ""
     in
-      wrapPrec minPrec 12 (prefix <> sep <> operand)
+      wrapPrec minPrec 12 (unaryPrefix op <> sep <> operand)
   JsBinary op a b ->
     let
       p = binPrec op
@@ -934,6 +872,7 @@ binPrec = case _ of
   JsLte -> 8
   JsGt -> 8
   JsGte -> 8
+  JsInstanceOf -> 8
   JsShl -> 9
   JsShr -> 9
   JsZshr -> 9
@@ -956,6 +895,7 @@ binSymbol = case _ of
   JsLte -> "<="
   JsGt -> ">"
   JsGte -> ">="
+  JsInstanceOf -> "instanceof"
   JsShl -> "<<"
   JsShr -> ">>"
   JsZshr -> ">>>"
@@ -964,3 +904,13 @@ binSymbol = case _ of
   JsMul -> "*"
   JsDiv -> "/"
   JsRem -> "%"
+
+unaryPrefix :: JsUnaryOp -> String
+unaryPrefix = case _ of
+  JsNot -> "!"
+  JsBitNot -> "~"
+  JsNegate -> "-"
+  JsPlus -> "+"
+  JsDelete -> "delete "
+  JsTypeof -> "typeof "
+  JsVoid -> "void "

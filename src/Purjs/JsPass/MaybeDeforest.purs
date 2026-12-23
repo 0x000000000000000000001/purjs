@@ -16,13 +16,10 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsArrayElem(..)
-  , JsBinaryOp(..)
+  ( JsBinaryOp(..)
   , JsExpr(..)
-  , JsIdent(..)
-  , JsObjElem(..)
+  , JsIdent
   , JsStmt(..)
-  , JsUnaryOp(..)
   )
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
@@ -31,52 +28,71 @@ import Purjs.JsPass.AstUtil
   , mapBlocksBottomUp
   )
 import Purjs.JsPass.MaybeDeforest.Fields
-  ( countFieldReads
+  ( CtorApp
+  , countFieldReads
+  , extractCtorApp
   , hasExprCapture
   , hasTopDeclCapture
+  , matchGuardTag
+  , matchTagIf
+  , negateCond
   , onlyFieldReads
   , replaceFieldReads
   , rewriteStmts
   )
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
+import Purjs.JsPass.MaybeDeforest.IifeCtor
+  ( ConstTagMap
+  , collectConstTagFns
+  , tryRewriteConstCtorBind
+  , tryRewriteConstTagTernary
+  , tryRewriteCtorIifeConsumer
+  , tryRewriteIifeChain
+  )
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false rewriteBlock
-
-type CtorApp =
-  { tag :: Int
-  , fields :: Array JsExpr
-  }
+run stmts =
+  let
+    constTags = collectConstTagFns stmts
+  in
+    mapBlocksBottomUp false (rewriteBlock constTags) stmts
 
 type RewriteStep =
   { nextIx :: Int
   , emitted :: Array JsStmt
   }
 
-rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts = go 0 []
+rewriteBlock :: ConstTagMap -> Array JsStmt -> Array JsStmt
+rewriteBlock constTags stmts = go 0 []
   where
   len = Array.length stmts
 
   go ix acc
     | ix >= len = acc
-    | otherwise = case tryRewriteAt stmts ix of
+    | otherwise = case tryRewriteAt constTags stmts ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
         Nothing -> case Array.index stmts ix of
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
-tryRewriteAt :: Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteAt stmts ix = case tryRewriteTernaryChain stmts ix of
+tryRewriteAt :: ConstTagMap -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteAt constTags stmts ix = case tryRewriteConstCtorBind (rewriteBlock constTags) stmts ix of
   Just r -> Just r
-  Nothing -> case tryRewriteTwoIfs stmts ix of
+  Nothing -> case tryRewriteTernaryChain constTags stmts ix of
     Just r -> Just r
-    Nothing -> case tryRewriteSingleIf stmts ix of
+    Nothing -> case tryRewriteTwoIfs stmts ix of
       Just r -> Just r
-      Nothing -> tryRewriteCompoundAndIf stmts ix
+      Nothing -> case tryRewriteConstTagTernary constTags (rewriteBlock constTags) stmts ix of
+        Just r -> Just r
+        Nothing -> case tryRewriteSingleIf constTags stmts ix of
+          Just r -> Just r
+          Nothing -> case tryRewriteCompoundAndIf stmts ix of
+            Just r -> Just r
+            Nothing -> case tryRewriteIifeChain (rewriteBlock constTags) stmts ix of
+              Just r -> Just r
+              Nothing -> tryRewriteCtorIifeConsumer (rewriteBlock constTags) stmts ix
 
-tryRewriteTernaryChain :: Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteTernaryChain stmts ix = do
+tryRewriteTernaryChain :: ConstTagMap -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteTernaryChain constTags stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
   if ctorT.tag == ctorF.tag then Nothing
@@ -101,7 +117,10 @@ tryRewriteTernaryChain stmts ix = do
           eT' <- inlineTernaryFields tmpId cT.fields eT
           eF' <- inlineTernaryFields tmpId cF.fields eF
           let newStmt = JsConst (NonEmptyArray.singleton (Tuple dstId (JsTernary newCond eT' eF')))
-          Just { nextIx: Array.length stmts, emitted: rewriteBlock (Array.cons newStmt restStmts) }
+          Just
+            { nextIx: Array.length stmts
+            , emitted: rewriteBlock constTags (Array.cons newStmt restStmts)
+            }
     _ -> Nothing
 
 inlineTernaryFields :: JsIdent -> Array JsExpr -> JsExpr -> Maybe JsExpr
@@ -191,8 +210,8 @@ tryRewriteTwoIfs stmts ix = do
             ]
         }
 
-tryRewriteSingleIf :: Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteSingleIf stmts ix = do
+tryRewriteSingleIf :: ConstTagMap -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteSingleIf constTags stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
   if ctorT.tag == ctorF.tag then Nothing
@@ -218,26 +237,9 @@ tryRewriteSingleIf stmts ix = do
           body1' = replaceFieldReads false tmpId ifCtor.fields body1
           rest' = replaceFieldReads hoistAllFall tmpId fallCtor.fields restStmts
         Just
-          { nextIx: Array.length stmts, emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock rest' }
-
-negateCond :: JsExpr -> JsExpr
-negateCond = case _ of
-  JsUnary JsNot e -> e
-  JsBinary JsEq a b -> JsBinary JsNotEq a b
-  JsBinary JsNotEq a b -> JsBinary JsEq a b
-  other -> JsUnary JsNot other
-
-matchGuardTag :: JsIdent -> JsExpr -> Maybe Int
-matchGuardTag target = case _ of
-  JsBinary JsEq (JsProp (JsVar (Qualified Nothing id)) "tag") tagExpr | id == target ->
-    extractIntTag tagExpr
-  JsBinary JsEq (JsVar (Qualified Nothing id))
-    (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
-    | id == target && nid == JsUserIdent (Ident "Nothing") -> Just 0
-  JsBinary JsNotEq (JsVar (Qualified Nothing id))
-    (JsVar (Qualified (Just (ModuleName "Data.Maybe")) nid))
-    | id == target && nid == JsUserIdent (Ident "Nothing") -> Just 1
-  _ -> Nothing
+          { nextIx: Array.length stmts
+          , emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock constTags rest'
+          }
 
 matchTernaryCtorBind :: JsStmt -> Maybe (Tuple JsIdent (Tuple JsExpr (Tuple CtorApp CtorApp)))
 matchTernaryCtorBind = case _ of
@@ -245,62 +247,4 @@ matchTernaryCtorBind = case _ of
     ct <- extractCtorApp t
     cf <- extractCtorApp f
     Just (Tuple id (Tuple cond (Tuple ct cf)))
-  _ -> Nothing
-
-extractCtorApp :: JsExpr -> Maybe CtorApp
-extractCtorApp = case _ of
-  JsCall _ args | Just { head: JsArrayVal tagExpr, tail } <- Array.uncons args -> do
-    tag <- extractIntTag tagExpr
-    fields <- traverseArrayVals tail
-    Just { tag, fields }
-  JsObject elems | Just { tag, fields } <- extractObjectCtor elems ->
-    Just { tag, fields }
-  JsVar (Qualified (Just (ModuleName "Data.Maybe")) id)
-    | id == JsUserIdent (Ident "Nothing") ->
-        Just { tag: 0, fields: [] }
-  _ -> Nothing
-
-extractObjectCtor :: Array JsObjElem -> Maybe CtorApp
-extractObjectCtor elems = case Array.uncons elems of
-  Just { head: JsObjProp "tag" tagExpr, tail } -> do
-    tag <- extractIntTag tagExpr
-    fields <- traverseObjFields 1 tail
-    Just { tag, fields }
-  Just { head: JsObjProp "_1" _, tail: _ } -> do
-    fields <- traverseObjFields 1 elems
-    Just { tag: 1, fields }
-  _ -> Nothing
-
-traverseObjFields :: Int -> Array JsObjElem -> Maybe (Array JsExpr)
-traverseObjFields start elems = go start elems []
-  where
-  go idx rem acc = case Array.uncons rem of
-    Nothing -> Just acc
-    Just { head: JsObjProp k v, tail }
-      | k == ("_" <> show idx) -> go (idx + 1) tail (Array.snoc acc v)
-    _ -> Nothing
-
-traverseArrayVals :: Array JsArrayElem -> Maybe (Array JsExpr)
-traverseArrayVals elems =
-  let
-    vals = Array.mapMaybe
-      ( case _ of
-          JsArrayVal e -> Just e
-          JsArraySpread _ -> Nothing
-      )
-      elems
-  in
-    if Array.length vals == Array.length elems then Just vals else Nothing
-
-extractIntTag :: JsExpr -> Maybe Int
-extractIntTag = case _ of
-  JsInt n -> Just n
-  JsComment _ (JsInt n) -> Just n
-  _ -> Nothing
-
-matchTagIf :: JsIdent -> JsStmt -> Maybe (Tuple Int (Array JsStmt))
-matchTagIf target = case _ of
-  JsIf guard body [] -> do
-    tag <- matchGuardTag target guard
-    Just (Tuple tag body)
   _ -> Nothing

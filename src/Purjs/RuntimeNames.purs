@@ -6,6 +6,7 @@ module Purjs.RuntimeNames
   , intDivHelper
   , intModHelper
   , failHelper
+  , leftClassHelper
   , foreignNamespace
   ) where
 
@@ -26,6 +27,9 @@ intModHelper = "intMod"
 
 failHelper :: String
 failHelper = "fail"
+
+leftClassHelper :: String
+leftClassHelper = "$Left"
 
 foreignNamespace :: String
 foreignNamespace = "$foreign"

@@ -34,16 +34,19 @@ import Purjs.JsPass.AstUtil
   , endsWithControlTransfer
   , hasReturnInStmts
   , isPureExpr
+  , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmt
   , localRefsInStmts
   , mapBlocksBottomUp
   , mapExprsBottomUp
+  , substExpr
   , substStmts
   )
 import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
 import Purjs.JsPass.Scope
-  ( allDeclaredInStmts
+  ( allBoundInExpr
+  , allDeclaredInStmts
   , pickFresh
   , renameCollidingDecls
   , renameCollidingInitAndExpr
@@ -64,6 +67,13 @@ simplifyIifeExpr = case _ of
 stmtsToExpr :: Array JsStmt -> Maybe JsExpr
 stmtsToExpr stmts = case Array.uncons stmts of
   Just { head: JsReturn (Just e), tail: [] } -> Just e
+  Just { head: JsConst bs, tail }
+    | [ Tuple id rhs ] <- NonEmptyArray.toArray bs
+    , isSimpleAtom rhs -> do
+        inner <- stmtsToExpr tail
+        if Set.isEmpty (Set.intersection (localRefsInExpr rhs) (allBoundInExpr inner)) then
+          Just (substExpr id rhs inner)
+        else Nothing
   Just { head: JsIf cond [ JsReturn (Just t) ] [ JsReturn (Just f) ], tail: [] } ->
     Just (JsTernary cond t f)
   Just { head: JsIf cond [ JsReturn (Just t) ] [], tail } -> do
