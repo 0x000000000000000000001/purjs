@@ -51,70 +51,66 @@ tryApplyPureFfi pureFfi isPure fn args
   | Map.isEmpty pureFfi = pure Nothing
   | Var q <- peel fn
   , Just rule <- Map.lookup q pureFfi =
-      let
-        aArr = NEA.toArray args
-        nArgs = A.length aArr
-        applyRest base arity = case NEA.fromArray (A.drop arity aArr) of
-          Nothing -> Just base
-          Just rest -> Just (NeutralExpr (App base rest))
-        allDroppedPure arity keptSet =
-          A.all identity
-            ( A.mapWithIndex
-                (\i a -> A.elem i keptSet || isPure a)
-                (A.take arity aArr)
-            )
-        etaExpand arity mkBody = do
-          missing <- traverse (\_ -> Tuple Nothing <$> freshLevel) (A.range nArgs (arity - 1))
-          let
-            fullArgs = aArr <> map (\(Tuple id l) -> NeutralExpr (Local id l)) missing
-          case NEA.fromArray missing, mkBody fullArgs of
-            Just neMissing, Just body -> pure (Just (NeutralExpr (Abs neMissing body)))
-            _, _ -> pure Nothing
-      in
-        case rule of
-          FfiProj { arity, index }
-            | nArgs >= arity
-            , allDroppedPure arity [ index ]
-            , Just target <- A.index aArr index ->
-                pure (applyRest target arity)
-            | nArgs < arity
-            , allDroppedPure nArgs [ index ] ->
-                etaExpand arity (\full -> A.index full index)
-          FfiApply { arity, fnIndex, argIndices }
-            | nArgs >= arity
-            , allDroppedPure arity (A.cons fnIndex argIndices)
-            , Just fnArg <- A.index aArr fnIndex
-            , Just callArgs <- traverseIdx aArr argIndices
-            , Just neArgs <- NEA.fromArray callArgs ->
-                pure (applyRest (NeutralExpr (App fnArg neArgs)) arity)
-            | nArgs < arity
-            , allDroppedPure nArgs (A.cons fnIndex argIndices) ->
-                etaExpand arity
-                  ( \full -> do
-                      fnArg <- A.index full fnIndex
-                      callArgs <- traverseIdx full argIndices
-                      neArgs <- NEA.fromArray callArgs
-                      Just (NeutralExpr (App fnArg neArgs))
-                  )
-          FfiApplyEmptyObj { arity, fnIndex }
-            | nArgs >= arity
-            , allDroppedPure arity [ fnIndex ]
-            , Just fnArg <- A.index aArr fnIndex ->
-                pure
-                  ( applyRest
-                      (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
-                      arity
-                  )
-            | nArgs < arity
-            , allDroppedPure nArgs [ fnIndex ] ->
-                etaExpand arity
-                  ( \full -> do
-                      fnArg <- A.index full fnIndex
-                      Just
-                        (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
-                  )
-          _ -> pure Nothing
+      applyPureFfiRule isPure rule (NEA.toArray args)
   | otherwise = pure Nothing
+
+applyPureFfiRule
+  :: (NeutralExpr -> Boolean) -> PureFfiRule -> Array NeutralExpr -> State Int (Maybe NeutralExpr)
+applyPureFfiRule isPure rule aArr =
+  let
+    nArgs = A.length aArr
+    applyRest base arity = case NEA.fromArray (A.drop arity aArr) of
+      Nothing -> Just base
+      Just rest -> Just (NeutralExpr (App base rest))
+    allDroppedPure arity keptSet =
+      A.all identity
+        (A.mapWithIndex (\i a -> A.elem i keptSet || isPure a) (A.take arity aArr))
+  in
+    case rule of
+      FfiProj { arity, index }
+        | nArgs >= arity, allDroppedPure arity [ index ], Just target <- A.index aArr index ->
+            pure (applyRest target arity)
+        | nArgs < arity, allDroppedPure nArgs [ index ] ->
+            etaExpandFfi aArr arity (\full -> A.index full index)
+      FfiApply { arity, fnIndex, argIndices }
+        | nArgs >= arity
+        , allDroppedPure arity (A.cons fnIndex argIndices)
+        , Just body <- buildFfiApply aArr fnIndex argIndices ->
+            pure (applyRest body arity)
+        | nArgs < arity, allDroppedPure nArgs (A.cons fnIndex argIndices) ->
+            etaExpandFfi aArr arity (\full -> buildFfiApply full fnIndex argIndices)
+      FfiApplyEmptyObj { arity, fnIndex }
+        | nArgs >= arity
+        , allDroppedPure arity [ fnIndex ]
+        , Just body <- buildFfiEmptyObj aArr fnIndex ->
+            pure (applyRest body arity)
+        | nArgs < arity, allDroppedPure nArgs [ fnIndex ] ->
+            etaExpandFfi aArr arity (\full -> buildFfiEmptyObj full fnIndex)
+      _ -> pure Nothing
+
+etaExpandFfi
+  :: Array NeutralExpr
+  -> Int
+  -> (Array NeutralExpr -> Maybe NeutralExpr)
+  -> State Int (Maybe NeutralExpr)
+etaExpandFfi aArr arity mkBody = do
+  missing <- traverse (\_ -> Tuple Nothing <$> freshLevel) (A.range (A.length aArr) (arity - 1))
+  let fullArgs = aArr <> map (\(Tuple id l) -> NeutralExpr (Local id l)) missing
+  case NEA.fromArray missing, mkBody fullArgs of
+    Just neMissing, Just body -> pure (Just (NeutralExpr (Abs neMissing body)))
+    _, _ -> pure Nothing
+
+buildFfiApply :: Array NeutralExpr -> Int -> Array Int -> Maybe NeutralExpr
+buildFfiApply arr fnIndex argIndices = do
+  fnArg <- A.index arr fnIndex
+  callArgs <- traverseIdx arr argIndices
+  neArgs <- NEA.fromArray callArgs
+  Just (NeutralExpr (App fnArg neArgs))
+
+buildFfiEmptyObj :: Array NeutralExpr -> Int -> Maybe NeutralExpr
+buildFfiEmptyObj arr fnIndex = do
+  fnArg <- A.index arr fnIndex
+  Just (NeutralExpr (App fnArg (NEA.singleton (NeutralExpr (Lit (LitRecord []))))))
 
 traverseIdx :: forall a. Array a -> Array Int -> Maybe (Array a)
 traverseIdx arr idxs = go 0 []

@@ -65,21 +65,21 @@ hashPureFfiRules rules
         lines_ = map renderEntry entries
       in
         sha256Hex (String.joinWith "\n" (A.sort lines_))
-  where
-  renderEntry (Tuple (Qualified mbMn (Ident id)) rule) =
-    let
-      mnStr = case mbMn of
-        Just mn -> unwrap mn
-        Nothing -> ""
-    in
-      mnStr <> "." <> id <> "=" <> renderRule rule
+      where
+      renderEntry (Tuple (Qualified mbMn (Ident id)) rule) =
+        let
+          mnStr = case mbMn of
+            Just mn -> unwrap mn
+            Nothing -> ""
+        in
+          mnStr <> "." <> id <> "=" <> renderRule rule
 
-  renderRule = case _ of
-    FfiProj r -> "P:" <> show r.arity <> ":" <> show r.index
-    FfiApply r ->
-      "A:" <> show r.arity <> ":" <> show r.fnIndex <> ":"
-        <> String.joinWith "," (map show r.argIndices)
-    FfiApplyEmptyObj r -> "E:" <> show r.arity <> ":" <> show r.fnIndex
+      renderRule = case _ of
+        FfiProj r -> "P:" <> show r.arity <> ":" <> show r.index
+        FfiApply r ->
+          "A:" <> show r.arity <> ":" <> show r.fnIndex <> ":"
+            <> String.joinWith "," (map show r.argIndices)
+        FfiApplyEmptyObj r -> "E:" <> show r.arity <> ":" <> show r.fnIndex
 
 -- | Strip JS line (`//`) and block (`/* ... */`) comments while preserving
 -- | string/template literals. Returns `Nothing` on unterminated block comments.

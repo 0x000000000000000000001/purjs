@@ -31,7 +31,8 @@ type PipelineResult =
   , exportedDicts :: StaticDicts
   }
 
-optimizeModule :: PureFfiMap -> Map (Qualified Ident) Int -> StaticDicts -> BackendModule -> PipelineResult
+optimizeModule
+  :: PureFfiMap -> Map (Qualified Ident) Int -> StaticDicts -> BackendModule -> PipelineResult
 optimizeModule pureFfi pureArities crossDicts mod0 =
   let
     r1 = ThunkFusion.optimize mod0

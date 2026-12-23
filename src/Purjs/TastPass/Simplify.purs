@@ -43,7 +43,13 @@ import Purjs.TastPass.Simplify.Rules
   )
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Prop(..), Qualified)
+import PureScript.Backend.Optimizer.CoreFn
+  ( Ident(..)
+  , Literal(..)
+  , ModuleName(..)
+  , Prop(..)
+  , Qualified(..)
+  )
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax
   ( BackendAccessor(..)
@@ -243,6 +249,13 @@ stepAccessor env fuel expr target acc = case peel target of
       Just (Tuple _ v)
         | allOtherPure idx fields -> pure v
       _ -> pure expr
+  App fn args
+    | GetCtorField q' _ _ _ _ 0 <- acc
+    , Var q <- peel fn
+    , q == q'
+    , isCoreUnaryCtor q
+    , [ v ] <- NEA.toArray args ->
+        pure v
   _ -> pure expr
   where
   allOtherPure idx fs = A.all identity
@@ -253,6 +266,12 @@ stepPrimOp env expr = case _ of
   Op1 (OpIsTag tag) arg -> case peel arg of
     CtorSaturated q _ _ _ fields | A.all (\(Tuple _ v) -> isPureVal env v) fields ->
       NeutralExpr (Lit (LitBoolean (q == tag)))
+    App fn args
+      | Var q <- peel fn
+      , isCoreUnaryCtor q
+      , [ v ] <- NEA.toArray args
+      , isPureVal env v ->
+          NeutralExpr (Lit (LitBoolean (q == tag)))
     Var q | q == tag ->
       NeutralExpr (Lit (LitBoolean true))
     _ -> expr
@@ -475,6 +494,13 @@ replaceWithFreshM target replacement = go
   go (NeutralExpr syntax) = case syntax of
     Local _ l | l == target -> freshenBindersM replacement
     other -> traverseNonShadowed target go other
+
+isCoreUnaryCtor :: Qualified Ident -> Boolean
+isCoreUnaryCtor = case _ of
+  Qualified (Just (ModuleName "Data.Either")) (Ident "Right") -> true
+  Qualified (Just (ModuleName "Data.Either")) (Ident "Left") -> true
+  Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just") -> true
+  _ -> false
 
 isPureVal :: SimplifyEnv -> NeutralExpr -> Boolean
 isPureVal env expr = not (hasEffects expr) && not (hasLetRec expr) && go expr

@@ -16,22 +16,50 @@ import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent(..), JsStmt(..))
+import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent(..), JsObjElem(..), JsStmt(..))
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , declaredInStmts
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
+  , mapBlocksBottomUp
   , mapExprsBottomUp
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp betaReduceExpr
+run = mapBlocksBottomUp false flattenWrappedReturnIife <<< mapExprsBottomUp betaReduceExpr
+
+flattenWrappedReturnIife :: Array JsStmt -> Array JsStmt
+flattenWrappedReturnIife = A.concatMap \stmt -> case stmt of
+  JsReturn (Just (JsObject [ JsObjProp prop (JsCall (JsArrow [] body) []) ]))
+    | Just wrapped <- wrapAllReturns (\e -> JsObject [ JsObjProp prop e ]) body ->
+        wrapped
+  other -> [ other ]
+
+wrapAllReturns :: (JsExpr -> JsExpr) -> Array JsStmt -> Maybe (Array JsStmt)
+wrapAllReturns wrap = go []
+  where
+  go acc stmts = case A.uncons stmts of
+    Nothing -> Just acc
+    Just { head, tail } -> case head of
+      JsReturn Nothing -> Nothing
+      JsReturn (Just e) -> go (A.snoc acc (JsReturn (Just (wrap e)))) tail
+      JsIf c t f -> do
+        t' <- wrapAllReturns wrap t
+        f' <- wrapAllReturns wrap f
+        go (A.snoc acc (JsIf c t' f')) tail
+      JsWhile _ _ -> Nothing
+      JsFor _ -> Nothing
+      JsForIn _ -> Nothing
+      other -> go (A.snoc acc other) tail
 
 betaReduceExpr :: JsExpr -> JsExpr
 betaReduceExpr = case _ of
+  JsCall (JsCall (JsArrow [] body) []) []
+    | Just reduced <- tryFlattenNullaryReturnIife body ->
+        JsCall (JsArrow [] reduced) []
   JsCall (JsCall (JsArrow [] body) []) argElems
     | Just argExprs <- extractPlainArgs argElems
     , A.length argExprs == 1
@@ -48,6 +76,22 @@ betaReduceExpr = case _ of
         JsCall (JsArrow [] (bindParamsStmts params argExprs [ JsReturn (Just retExpr) ])) []
   other -> other
 
+tryFlattenNullaryReturnIife :: Array JsStmt -> Maybe (Array JsStmt)
+tryFlattenNullaryReturnIife body = case A.unsnoc body of
+  Just { init, last: JsReturn (Just (JsArrow [] innerBody)) }
+    | not (anyReturnIn init)
+    , Set.isEmpty (Set.intersection (declaredInStmts init) (declaredInStmts innerBody)) ->
+        Just (init <> innerBody)
+  _ -> Nothing
+  where
+  anyReturnIn = A.any \s -> case s of
+    JsReturn _ -> true
+    JsIf _ t f -> anyReturnIn t || anyReturnIn f
+    JsWhile _ b -> anyReturnIn b
+    JsFor r -> anyReturnIn r.body
+    JsForIn r -> anyReturnIn r.body
+    _ -> false
+
 tryPushArgIntoIife :: Array JsStmt -> JsExpr -> Maybe (Array JsStmt)
 tryPushArgIntoIife body argExpr = do
   let info = inspectReturns body
@@ -60,7 +104,11 @@ tryPushArgIntoIife body argExpr = do
         JsArrow ps b -> Set.union (Set.fromFoldable ps) (declaredInStmts b)
         _ -> Set.empty
     in
-      if info.argUses > 0 && (hasCaptureCollision argFree body || not (Set.isEmpty (Set.intersection bodyDecls argDecls))) then
+      if
+        info.argUses > 0 &&
+          ( hasCaptureCollision argFree body || not
+              (Set.isEmpty (Set.intersection bodyDecls argDecls))
+          ) then
         Nothing
       else Just (rewriteReturns argExpr body)
   else

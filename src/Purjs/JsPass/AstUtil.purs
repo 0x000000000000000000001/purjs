@@ -245,6 +245,7 @@ endsWithControlTransfer stmts = case Array.last stmts of
   Just (JsReturn _) -> true
   Just JsContinue -> true
   Just JsBreak -> true
+  Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
   Just (JsIf _ t f) ->
     not (Array.null f) && endsWithControlTransfer t && endsWithControlTransfer f
   _ -> false

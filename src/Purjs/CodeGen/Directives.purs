@@ -76,7 +76,10 @@ directivesToClear =
   ]
 
 purjsOverrideDirectives :: String
-purjsOverrideDirectives =
+purjsOverrideDirectives = purjsGenericDirectives <> "\n" <> purjsStdlibDirectives
+
+purjsGenericDirectives :: String
+purjsGenericDirectives =
   """
   Control.Semigroupoid.composeFlipped arity=1
 
@@ -111,7 +114,11 @@ purjsOverrideDirectives =
   Data.Show.showRecordFieldsConsNil arity=2
   Data.Show.showRecordFieldsCons arity=3
   Data.Show.showRecordFieldsNil.showRecordFields arity=2
+  """
 
+purjsStdlibDirectives :: String
+purjsStdlibDirectives =
+  """
   Effect.Ref.new arity=1
   Effect.Ref.modify arity=2
   Effect.Ref.modify_ arity=2
