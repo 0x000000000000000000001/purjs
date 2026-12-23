@@ -80,6 +80,10 @@ knownRegistryContracts = Map.fromFoldable
       [ "3674fb00f5bb7b6af5406bb00cd6f2a6b7ced279c05c034f2f7d8fdcb525233c" ]
   , Tuple (ModuleName "Data.Int")
       [ "35ff31f29f669c4c5d2ab3baee06b74a30b8cf5fcad77d25390158593ab9ac26" ]
+  , Tuple (ModuleName "Data.String.CodePoints")
+      [ "979d8e4776301991aa4a60535df2620779f0287ffb60dc54ec58b830dbb87c01" ]
+  , Tuple (ModuleName "Data.Show")
+      [ "aa21cf7b67f9756c987b04ad0bb5b8d81709fa1c922ea4f7c7a53489ff3e4f4a" ]
   ]
 
 -- | Compute lowercase hex SHA-256 of a UTF-8 encoded string (FIPS 180-4).

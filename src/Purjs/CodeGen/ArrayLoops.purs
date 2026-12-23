@@ -18,6 +18,7 @@
 -- |    intermediate array allocations completely across arbitrary element types.
 module Purjs.CodeGen.ArrayLoops
   ( LoopCtx
+  , codegenArrayLength
   , tryInlineContractApp
   , tryInlineContractUncurriedApp
   ) where
@@ -28,6 +29,7 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
 import Purjs.CodeGen.ContractIntrinsics as ContractIntrinsics
+import Purjs.CodeGen.ContractIntrinsics.Strings as Strings
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -67,11 +69,21 @@ type LoopCtx env =
 data ArraySource
   = SrcArray TcoExpr
   | SrcJsExpr JsExpr
+  | SrcCodePoints TcoExpr
   | SrcRange TcoExpr TcoExpr
   | SrcReplicate TcoExpr TcoExpr
   | SrcMap TcoExpr ArraySource
   | SrcMapWithIndex TcoExpr ArraySource
   | SrcFilter TcoExpr ArraySource
+
+codegenArrayLength :: forall env. Boolean -> LoopCtx env -> TcoExpr -> JsExpr -> JsExpr
+codegenArrayLength isRelease ctx argTco fallbackExpr
+  | isRelease
+  , ctx.hasContract "Data.String.CodePoints"
+  , Just sTco <- Strings.matchCodePointsSource argTco =
+      Strings.emitCodePointsLength ctx.genFresh ctx.codegenExpr ctx.env sTco
+  | otherwise =
+      JsProp fallbackExpr "length"
 
 tryInlineContractApp :: forall env. LoopCtx env -> Qualified Ident -> Array TcoExpr -> Maybe JsExpr
 tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
@@ -308,13 +320,18 @@ extractSource hasContract expr@(TcoExpr _ syn) = case syn of
     | [ p, inner ] <- NonEmptyArray.toArray bs
     , hasContract "Data.Array" ->
         SrcFilter p (extractSource hasContract inner)
-  _ ->
-    SrcArray expr
+  _
+    | hasContract "Data.String.CodePoints"
+    , Just sTco <- Strings.matchCodePointsSource expr ->
+        SrcCodePoints sTco
+    | otherwise ->
+        SrcArray expr
 
 sourceHasFilter :: ArraySource -> Boolean
 sourceHasFilter = case _ of
   SrcArray _ -> false
   SrcJsExpr _ -> false
+  SrcCodePoints _ -> true
   SrcRange _ _ -> false
   SrcReplicate _ _ -> false
   SrcMap _ inner -> sourceHasFilter inner
@@ -359,29 +376,10 @@ buildForwardPipeline ctx env0 src = case src of
       Tuple { setup, lenExpr: Just lenVar, buildLoop } env3
 
   SrcArray arrTco ->
-    let
-      Tuple arrId env1 = ctx.genFresh "arr" env0
-      Tuple idxId env2 = ctx.genFresh "i" env1
-      Tuple lenId env3 = ctx.genFresh "len" env2
-      arrVar = JsVar (Qualified Nothing arrId)
-      idxVar = JsVar (Qualified Nothing idxId)
-      lenVar = JsVar (Qualified Nothing lenId)
-      setup =
-        [ mkConst arrId (ctx.codegenExpr env0 arrTco)
-        , mkConst lenId (JsProp arrVar "length")
-        ]
-      buildLoop mkBody =
-        [ JsFor
-            { initIdent: idxId
-            , initExpr: JsInt 0
-            , endIdent: Nothing
-            , cond: JsBinary JsLt idxVar lenVar
-            , step: JsAssign idxVar (JsBinary JsAdd idxVar (JsInt 1))
-            , body: mkBody env3 (JsIndex arrVar idxVar) (Just idxVar)
-            }
-        ]
-    in
-      Tuple { setup, lenExpr: Just lenVar, buildLoop } env3
+    buildForwardPipeline ctx env0 (SrcJsExpr (ctx.codegenExpr env0 arrTco))
+
+  SrcCodePoints sTco ->
+    Strings.buildCodePointsPipe ctx.genFresh ctx.codegenExpr env0 sTco
 
   SrcRange startTco endTco ->
     case startTco, endTco of

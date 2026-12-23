@@ -1515,7 +1515,7 @@ codegenPrimOp env@(CodegenEnv { currentModule: envMod, options }) = case _ of
         OpIntBitNot -> JsUnary JsBitNot expr
         OpIntNegate -> JsBinary JsBitOr (JsUnary JsNegate expr) (JsInt 0)
         OpNumberNegate -> JsUnary JsNegate expr
-        OpArrayLength -> JsProp expr "length"
+        OpArrayLength -> ArrayLoops.codegenArrayLength (not options.devMode) (mkLoopCtx env) a expr
         OpIsTag qual@(Qualified mbMod tag) ->
           case lookupCtorInfo env qual of
             { size, tag: tagInt, nullarySingleton }

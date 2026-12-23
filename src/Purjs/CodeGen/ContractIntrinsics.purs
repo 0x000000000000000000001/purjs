@@ -16,6 +16,7 @@ import Data.Array.NonEmpty as NEA
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Purjs.CodeGen.ContractIntrinsics.Argonaut as Argonaut
+import Purjs.CodeGen.ContractIntrinsics.Strings as Strings
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -66,12 +67,30 @@ toArgonautCtx ctx =
         Tuple { setup: h.setup, call1: h.call1 } e'
   }
 
+toStringsCtx :: forall env. ExtraCtx env -> Strings.StringsCtx env
+toStringsCtx ctx =
+  { env: ctx.env
+  , genFresh: ctx.genFresh
+  , codegenExpr: ctx.codegenExpr
+  , ctorJust: ctx.ctorJust
+  , ctorNothing: ctx.ctorNothing
+  , hoistFn1: \e pfx fn ->
+      let
+        Tuple h e' = ctx.hoistFn e pfx fn
+      in
+        Tuple { setup: h.setup, call1: h.call1 } e'
+  }
+
 tryInlineExtraApp :: forall env. ExtraCtx env -> Qualified Ident -> Array TcoExpr -> Maybe JsExpr
 tryInlineExtraApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
   case mn of
     "Data.Argonaut.Core" | ctx.hasContract "Data.Argonaut.Core" ->
       Argonaut.tryArgonautApp (toArgonautCtx ctx) fn args
     "Data.Int" | ctx.hasContract "Data.Int" -> tryIntApp ctx fn args
+    "Data.Show" | ctx.hasContract "Data.Show" ->
+      Strings.tryShowApp (toStringsCtx ctx) fn args
+    "Data.String.CodePoints" | ctx.hasContract "Data.String.CodePoints" ->
+      Strings.tryCodePointsApp (toStringsCtx ctx) fn args
     "Data.Traversable" | ctx.hasContract "Foreign.Object" -> tryTraversableObjApp ctx fn args
     "Data.TraversableWithIndex" | ctx.hasContract "Foreign.Object" ->
       tryTraversableWithIndexObjApp ctx fn args
