@@ -39,8 +39,10 @@ import Purjs.TastPass.Simplify.Predicates
   , isAtomicSub
   , isCheapAtom
   , isCoreUnaryCtor
+  , isPurePartialApp
   , onlyProjectedOrTagChecked
   )
+import Purjs.TastPass.Simplify.EtaLift as EtaLift
 import Purjs.TastPass.Simplify.Rules as Rules
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
@@ -69,6 +71,7 @@ type SimplifyEnv =
 optimize :: PureFfiMap -> Map (Qualified Ident) Int -> BackendModule -> BackendModule
 optimize pureFfi pureArities mod =
   let
+    lifted = EtaLift.etaLiftGroups mod.bindings
     localArities = A.foldl
       ( \acc g -> A.foldl
           ( \a (Tuple ident e) -> case peelAbsArity e of
@@ -79,23 +82,13 @@ optimize pureFfi pureArities mod =
           g.bindings
       )
       Map.empty
-      mod.bindings
+      lifted
     env = { pureFfi, pureArities: Map.union localArities pureArities }
+    stepBind (Tuple ident expr) = Tuple ident
+      if not (bounded Budget.scanNodes expr) then expr
+      else evalState (simplifyExpr env Budget.simplifyDepth expr) (maxLevel expr + 1)
   in
-    mod
-      { bindings = map
-          ( \g -> g
-              { bindings = map
-                  ( \(Tuple ident expr) ->
-                      if not (bounded Budget.scanNodes expr) then Tuple ident expr
-                      else Tuple ident
-                        (evalState (simplifyExpr env Budget.simplifyDepth expr) (maxLevel expr + 1))
-                  )
-                  g.bindings
-              }
-          )
-          mod.bindings
-      }
+    mod { bindings = map (\g -> g { bindings = map stepBind g.bindings }) lifted }
   where
   peelAbsArity e = case peel e of
     Abs ps inner -> NEA.length ps + peelAbsArity inner
@@ -416,7 +409,7 @@ stepLet env fuel ident lvl val body
   | isAtomicSub val body = do
       let subbed = replaceLevelWithExpr lvl val body
       simplifyExpr env (fuel - 1) subbed
-  | (Rules.isPartialTraverseArray val || isPurePartialApp env val)
+  | (Rules.isPartialTraverseArray val || isPurePartialApp (isPureVal env) env.pureArities val)
       && countLevelCap 2 lvl body == 1
       && allUsesAreCalls lvl (freeLevels val) body = do
       subbed <- replaceWithFreshM lvl val body
@@ -441,6 +434,11 @@ stepLet env fuel ident lvl val body
       UncurriedAbs _ _ ->
         tryInlineLambda env fuel ident lvl val body
       Branch pairs def
+        | countLevelCap 2 lvl body == 1 && allUsesAreCalls lvl (freeLevels val) body
+            && not (capturesAny lvl (freeLevels val) body)
+            && not (hasEffects val)
+            && not (hasLetRec val) ->
+            replaceWithFreshM lvl val body >>= simplifyExpr env (fuel - 1)
         | NEA.length pairs <= Budget.caseOfCaseMaxArms
         , Rules.caseOfCaseFits pairs def body
         , bodyInspects lvl body -> do
@@ -451,8 +449,7 @@ stepLet env fuel ident lvl val body
             pairs' <- traverse (\(Pair c b) -> Pair c <$> commuteArm b) pairs
             def' <- commuteArm def
             stepBranch env (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
-      _ ->
-        pure (NeutralExpr (Let ident lvl val body))
+      _ -> pure (NeutralExpr (Let ident lvl val body))
 
 tryInlineProjected
   :: SimplifyEnv
@@ -489,11 +486,10 @@ tryInlineLambda env fuel ident lvl val body =
     fvs = freeLevels val
     canInline =
       bounded Budget.inlineBody val
-        && not (hasLetRec val)
         &&
           ( (uses == 1 && not (capturesAny lvl fvs body))
               ||
-                ( uses <= Budget.smallInlineMaxUses
+                ( not (hasLetRec val) && uses <= Budget.smallInlineMaxUses
                     && exprSizeCap Budget.smallInlineMaxNodes val < Budget.smallInlineMaxNodes
                     && allUsesAreCalls lvl fvs body
                 )
@@ -512,18 +508,11 @@ replaceWithFreshM target replacement = go
     Local _ l | l == target -> freshenBindersM replacement
     other -> traverseNonShadowed target go other
 
-isPurePartialApp :: SimplifyEnv -> NeutralExpr -> Boolean
-isPurePartialApp env expr = case peel expr of
-  App fn args -> case peel fn of
-    Var q
-      | Just arity <- Map.lookup q env.pureArities
-      , NEA.length args < arity ->
-          NEA.all (isPureVal env) args
-    _ -> false
-  _ -> false
-
 isPureVal :: SimplifyEnv -> NeutralExpr -> Boolean
-isPureVal env expr = not (hasEffects expr) && not (hasLetRec expr) && go expr
+isPureVal env expr = case peel expr of
+  Abs _ _ -> true
+  UncurriedAbs _ _ -> true
+  _ -> not (hasEffects expr) && not (hasLetRec expr) && go expr
   where
   go (NeutralExpr syntax) = case syntax of
     Var _ -> true

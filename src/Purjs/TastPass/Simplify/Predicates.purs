@@ -6,6 +6,7 @@ module Purjs.TastPass.Simplify.Predicates
   , isAtomicSub
   , isCheapAtom
   , isCoreUnaryCtor
+  , isPurePartialApp
   , onlyProjectedOrTagChecked
   ) where
 
@@ -13,6 +14,8 @@ import Prelude
 
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
+import Data.Map (Map)
+import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Tuple (Tuple(..))
@@ -34,6 +37,17 @@ isCoreUnaryCtor = case _ of
   Qualified (Just (ModuleName "Data.Either")) (Ident "Right") -> true
   Qualified (Just (ModuleName "Data.Either")) (Ident "Left") -> true
   Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just") -> true
+  _ -> false
+
+isPurePartialApp
+  :: (NeutralExpr -> Boolean) -> Map (Qualified Ident) Int -> NeutralExpr -> Boolean
+isPurePartialApp isPure pureArities expr = case peel expr of
+  App fn args -> case peel fn of
+    Var q
+      | Just arity <- Map.lookup q pureArities
+      , NEA.length args < arity ->
+          NEA.all isPure args
+    _ -> false
   _ -> false
 
 isCheapAtom :: NeutralExpr -> Boolean

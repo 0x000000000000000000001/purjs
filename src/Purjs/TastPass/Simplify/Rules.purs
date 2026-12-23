@@ -29,6 +29,7 @@ import Purjs.Foreign.PureFfi (PureFfiMap, PureFfiRule(..))
 import Purjs.TastPass.Common.Freshen (freshLevel)
 import Purjs.TastPass.Common.NeutralExpr (peel)
 import Purjs.TastPass.Common.Scope (exprSizeCap)
+import Purjs.TastPass.Simplify.EtaLift (canEtaLift)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ident(..)
@@ -139,6 +140,9 @@ tryInlinePurePrim isPure fn args = case peel fn, NEA.toArray args of
               applyRest (NeutralExpr (PrimOp (Op2 (OpNumberNum OpSubtract) a b)))
             "Data.Semigroup", "concatString" ->
               applyRest (NeutralExpr (PrimOp (Op2 OpStringAppend a b)))
+            "Record.Unsafe", "unsafeGet"
+              | Lit (LitString k) <- peel a ->
+                  applyRest (NeutralExpr (Accessor b (GetProp k)))
             _, _ -> Nothing
   _, _ -> Nothing
 
@@ -340,8 +344,12 @@ moduleNeedsPreSimplify pureFfi mod =
   exprHasTrigger (NeutralExpr syn) = case syn of
     Var q | hasFfi && Map.member q pureFfi -> true
     Var (Qualified (Just (ModuleName "Data.Traversable")) (Ident "traverseArrayImpl")) -> true
+    Var (Qualified (Just (ModuleName "Record.Unsafe")) (Ident "unsafeGet")) -> true
     Update base _ | isRecOrUpdate (peel base) -> true
     App fn _ | Fail _ <- peel fn -> true
+    App fn _ | Branch _ _ <- peel fn -> true
+    App fn _ | Let _ _ _ _ <- peel fn -> true
+    Abs _ _ | canEtaLift (NeutralExpr syn) -> true
     PrimOp (Op1 (OpIsTag _) arg) | isCoreUnaryCtorApp arg -> true
     Accessor target (GetCtorField _ _ _ _ _ 0) | isCoreUnaryCtorApp target -> true
     Branch pairs def ->

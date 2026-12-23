@@ -4,7 +4,8 @@
 -- | 2. Constant-constructor folding and ternary/IIFE chaining into following IIFEs.
 -- | 3. Re-exports `tryRewriteCtorIifeConsumer` from `IifeConsumer`.
 module Purjs.JsPass.MaybeDeforest.IifeCtor
-  ( ConstTagMap
+  ( ConstTagInfo
+  , ConstTagMap
   , collectConstTagFns
   , tryRewriteConstCtorBind
   , tryRewriteConstTagTernary
@@ -22,8 +23,13 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Purjs.JsAst (JsExpr(..), JsIdent, JsStmt(..))
-import Purjs.JsPass.AstUtil (countLocalRefsStmts, endsWithControlTransfer, localRefsInStmt)
+import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent, JsStmt(..))
+import Purjs.JsPass.AstUtil
+  ( countLocalRefsStmts
+  , endsWithControlTransfer
+  , isPureExpr
+  , localRefsInStmt
+  )
 import Purjs.JsPass.MaybeDeforest.Fields
   ( CtorApp
   , extractCtorApp
@@ -37,7 +43,9 @@ import Purjs.JsPass.MaybeDeforest.IifeConsumer (tryRewriteCtorIifeConsumer) as C
 import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
-type ConstTagMap = Map JsIdent Int
+type ConstTagInfo = { tag :: Int, isPure :: Boolean }
+
+type ConstTagMap = Map JsIdent ConstTagInfo
 
 type RewriteStep =
   { nextIx :: Int
@@ -50,17 +58,22 @@ collectConstTagFns = foldl step Map.empty
   step acc = case _ of
     JsConst bs | [ Tuple fnId (JsArrow _ body) ] <- NonEmptyArray.toArray bs ->
       case uniformReturnTag body of
-        Just tag -> Map.insert fnId tag acc
+        Just info -> Map.insert fnId info acc
         Nothing -> acc
     _ -> acc
 
-uniformReturnTag :: Array JsStmt -> Maybe Int
+uniformReturnTag :: Array JsStmt -> Maybe ConstTagInfo
 uniformReturnTag stmts = do
   tags <- collectTags stmts
   case Array.uncons tags of
-    Just { head, tail } | Array.all (_ == head) tail -> Just head
+    Just { head, tail } | Array.all (_ == head) tail ->
+      Just { tag: head, isPure: isPureSingleReturn stmts }
     _ -> Nothing
   where
+  isPureSingleReturn = case _ of
+    [ JsReturn (Just e) ] -> isPureExpr e
+    _ -> false
+
   collectTags xs = Array.foldM stepTag [] xs
 
   stepTag acc = case _ of
@@ -106,7 +119,7 @@ tryRewriteConstCtorBind rewriteBlock stmts ix = do
             else if ctor.tag == tag2 then Just body2
             else Nothing
           if not (onlyFieldReads tmpId chosen) || hasTopDeclCapture tmpId ctor.fields chosen then
-            Nothing
+            Just { nextIx: afterIdx, emitted: Array.cons stmt0 (rewriteBlock chosen) }
           else
             Just
               { nextIx: afterIdx
@@ -119,7 +132,7 @@ tryRewriteConstCtorBind rewriteBlock stmts ix = do
         if not (endsWithControlTransfer body1) then Nothing
         else if ctor.tag == tag1 then
           if not (onlyFieldReads tmpId body1) || hasTopDeclCapture tmpId ctor.fields body1 then
-            Nothing
+            Just { nextIx: Array.length stmts, emitted: Array.cons stmt0 (rewriteBlock body1) }
           else
             Just
               { nextIx: Array.length stmts
@@ -127,7 +140,7 @@ tryRewriteConstCtorBind rewriteBlock stmts ix = do
               }
         else if
           not (onlyFieldReads tmpId restStmts) || hasTopDeclCapture tmpId ctor.fields restStmts then
-          Nothing
+          Just { nextIx: Array.length stmts, emitted: Array.cons stmt0 (rewriteBlock restStmts) }
         else
           Just
             { nextIx: Array.length stmts
@@ -158,50 +171,83 @@ tryRewriteConstTagTernary constTags rewriteBlock stmts ix = do
   if countLocalRefsStmts tmpId restStmts > 0 then Nothing
   else if not (endsWithControlTransfer body1 && endsWithControlTransfer body2) then Nothing
   else do
-    Tuple bodyCtor bodyOther <-
+    Tuple bodyCtor0 bodyOther <-
       if tag1 == info.ctor.tag && tag2 == info.otherTag then Just (Tuple body1 body2)
       else if tag1 == info.otherTag && tag2 == info.ctor.tag then Just (Tuple body2 body1)
       else Nothing
+    let
+      bodyCtor =
+        if isPureExpr info.ctorExpr then expandSelfRet tmpId info.ctorExpr bodyCtor0 else bodyCtor0
     if
       not (onlyFieldReads tmpId bodyCtor)
         || hasTopDeclCapture tmpId info.ctor.fields bodyCtor then Nothing
     else
       let
         ctorBranch = rewriteBlock (replaceFieldReads false tmpId info.ctor.fields bodyCtor)
-        otherBind = JsConst (NonEmptyArray.singleton (Tuple tmpId info.otherExpr))
+        otherBranch =
+          if countLocalRefsStmts tmpId bodyOther == 0 && info.otherPure then bodyOther
+          else Array.cons (JsConst (NonEmptyArray.singleton (Tuple tmpId info.otherExpr))) bodyOther
       in
         Just
           { nextIx: afterIdx
-          , emitted: [ JsIf info.ctorCond ctorBranch (Array.cons otherBind bodyOther) ]
+          , emitted: [ JsIf info.ctorCond ctorBranch otherBranch ]
           }
+
+expandSelfRet :: JsIdent -> JsExpr -> Array JsStmt -> Array JsStmt
+expandSelfRet target repl = map go
+  where
+  go = case _ of
+    JsReturn (Just (JsVar (Qualified Nothing id))) | id == target -> JsReturn (Just repl)
+    JsIf c t f -> JsIf c (map go t) (map go f)
+    other -> other
 
 matchOneSided
   :: ConstTagMap
   -> JsExpr
   -> JsExpr
   -> JsExpr
-  -> Maybe { ctorCond :: JsExpr, ctor :: CtorApp, otherTag :: Int, otherExpr :: JsExpr }
+  -> Maybe
+       { ctorCond :: JsExpr
+       , ctor :: CtorApp
+       , ctorExpr :: JsExpr
+       , otherTag :: Int
+       , otherExpr :: JsExpr
+       , otherPure :: Boolean
+       }
 matchOneSided constTags cond eT eF = case extractCtorApp eT, callConstTag constTags eF of
-  Just c, Just otherTag | c.tag /= otherTag ->
-    Just { ctorCond: cond, ctor: c, otherTag, otherExpr: eF }
+  Just c, Just { tag: otherTag, isPure: otherPure } | c.tag /= otherTag ->
+    Just { ctorCond: cond, ctor: c, ctorExpr: eT, otherTag, otherExpr: eF, otherPure }
   _, _ -> case callConstTag constTags eT, extractCtorApp eF of
-    Just otherTag, Just c | c.tag /= otherTag ->
-      Just { ctorCond: negateCond cond, ctor: c, otherTag, otherExpr: eT }
+    Just { tag: otherTag, isPure: otherPure }, Just c | c.tag /= otherTag ->
+      Just { ctorCond: negateCond cond, ctor: c, ctorExpr: eF, otherTag, otherExpr: eT, otherPure }
     _, _ -> Nothing
 
-callConstTag :: ConstTagMap -> JsExpr -> Maybe Int
+callConstTag :: ConstTagMap -> JsExpr -> Maybe ConstTagInfo
 callConstTag constTags = case _ of
-  JsCall (JsVar (Qualified Nothing fnId)) _ -> Map.lookup fnId constTags
+  JsCall (JsVar (Qualified Nothing fnId)) args -> do
+    info <- Map.lookup fnId constTags
+    let
+      argsPure = Array.all
+        ( case _ of
+            JsArrayVal e -> isPureExpr e
+            JsArraySpread e -> isPureExpr e
+        )
+        args
+    Just { tag: info.tag, isPure: info.isPure && argsPure }
   _ -> Nothing
 
-tryRewriteIifeChain :: (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteIifeChain rewriteBlock stmts ix = do
+tryRewriteIifeChain
+  :: ConstTagMap -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteIifeChain constTags rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   tmpId <- case matchTernaryCtorBind stmt0 of
     Just (Tuple id (Tuple _ (Tuple ctorT ctorF))) | ctorT.tag /= ctorF.tag -> Just id
-    _ -> case matchIifeBind stmt0 of
-      Just (Tuple id _) -> Just id
-      Nothing -> Nothing
+    _ -> case matchTernaryBind stmt0 of
+      Just (Tuple id (Tuple cond (Tuple eT eF)))
+        | Just _ <- matchOneSided constTags cond eT eF -> Just id
+      _ -> case matchIifeBind stmt0 of
+        Just (Tuple id _) -> Just id
+        Nothing -> Nothing
   case Array.index stmts (ix + 1) of
     Just (JsConst bs)
       | [ Tuple dstId (JsCall (JsArrow [] iifeBody) []) ] <- NonEmptyArray.toArray bs ->

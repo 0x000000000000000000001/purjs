@@ -5,13 +5,17 @@ module Purjs.JsPass.EitherUnbox.Uses
   , EitherTag(..)
   , FnInfo
   , canRewriteCbCallBlock
+  , collectCurriedWrappers
   , collectRetAccumVars
-  , makeBoxedWrapper
+  , isRewritableDispatch
   , matchAnyTagCheck
+  , matchDirectOrCurriedCall
   , matchEitherCtor
   , matchEitherTagCheck
   , mkIsLeft
   , mkLeftExpr
+  , peelCurriedApp
+  , peelCurriedCall
   , rewriteUnboxedUses
   , safeUnboxedUses
   ) where
@@ -21,6 +25,8 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
+import Data.Map (Map)
+import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
@@ -29,7 +35,7 @@ import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
   , JsExpr(..)
-  , JsIdent(..)
+  , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
   )
@@ -40,7 +46,7 @@ import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 type FnInfo =
   { unboxedId :: JsIdent
   , arity :: Int
-  , cbParams :: Set Int
+  , cbParams :: Map Int Int
   }
 
 type CurriedInfo =
@@ -59,6 +65,90 @@ mkLeftExpr err = JsNew (JsRuntimeRef RN.leftClassHelper) [ JsArrayVal err ]
 
 mkIsLeft :: JsExpr -> JsExpr
 mkIsLeft x = JsBinary JsInstanceOf x (JsRuntimeRef RN.leftClassHelper)
+
+-- | Recognize `const f = ($a0) => ($a1) => f$u($a0, $a1)` curried wrappers.
+collectCurriedWrappers :: Array JsStmt -> Map JsIdent CurriedInfo
+collectCurriedWrappers = foldl step Map.empty
+  where
+  step acc = case _ of
+    JsConst bs | [ Tuple wrapId rhs ] <- NonEmptyArray.toArray bs ->
+      case peelCurried rhs [] of
+        Just { params, targetId, args }
+          | Array.length params >= 2 && params == args ->
+              Map.insert wrapId { targetId, arity: Array.length params } acc
+        _ -> acc
+    _ -> acc
+
+  peelCurried expr acc = case expr of
+    JsArrow [ p ] [ JsReturn (Just inner) ] -> peelCurried inner (Array.snoc acc p)
+    JsCall (JsVar (Qualified Nothing targetId)) callArgs -> do
+      argIds <- traverseVarIds callArgs
+      Just { params: acc, targetId, args: argIds }
+    _ -> Nothing
+
+  traverseVarIds elems =
+    let
+      ids = Array.mapMaybe
+        ( \el -> case el of
+            JsArrayVal (JsVar (Qualified Nothing id)) -> Just id
+            _ -> Nothing
+        )
+        elems
+    in
+      if Array.length ids == Array.length elems then Just ids else Nothing
+
+-- | Peel a curried call chain `f(a0)(a1)...(a_{m-1})` (`m >= 1`) into `{ headId, args }`.
+peelCurriedApp :: JsExpr -> Maybe { headId :: JsIdent, args :: Array JsExpr }
+peelCurriedApp = go []
+  where
+  go acc = case _ of
+    JsCall fn [ JsArrayVal arg ] -> go (Array.cons arg acc) fn
+    JsVar (Qualified Nothing headId) | not (Array.null acc) -> Just { headId, args: acc }
+    _ -> Nothing
+
+-- | Peel a curried call `wrap(a0)...(a_{m-1})` (`1 <= m <= ci.arity`) targeting
+-- | an uncurried function `ci.targetId` of arity `ci.arity`.
+peelCurriedCall
+  :: Map JsIdent CurriedInfo
+  -> JsExpr
+  -> Maybe { targetId :: JsIdent, arity :: Int, args :: Array JsExpr }
+peelCurriedCall curried expr = do
+  { headId, args } <- peelCurriedApp expr
+  ci <- Map.lookup headId curried
+  if Array.length args <= ci.arity then
+    Just { targetId: ci.targetId, arity: ci.arity, args }
+  else Nothing
+
+-- | Match either a direct uncurried call `f(a0, ..., a_{k-1})` or a saturated
+-- | curried call `fWrap(a0)...(a_{k-1})` targeting an eligible `Either` function.
+matchDirectOrCurriedCall
+  :: Map JsIdent FnInfo
+  -> Map JsIdent CurriedInfo
+  -> JsExpr
+  -> Maybe { calleeId :: JsIdent, info :: FnInfo, args :: Array JsExpr }
+matchDirectOrCurriedCall eligible curried expr = case expr of
+  JsCall (JsVar (Qualified Nothing calleeId)) elems
+    | Just info <- Map.lookup calleeId eligible
+    , Array.length elems == info.arity -> do
+        args <- traversePlainElems elems
+        Just { calleeId, info, args }
+  _ -> do
+    c <- peelCurriedCall curried expr
+    info <- Map.lookup c.targetId eligible
+    if Array.length c.args == info.arity then
+      Just { calleeId: c.targetId, info, args: c.args }
+    else Nothing
+  where
+  traversePlainElems elems =
+    let
+      vals = Array.mapMaybe
+        ( case _ of
+            JsArrayVal e -> Just e
+            JsArraySpread _ -> Nothing
+        )
+        elems
+    in
+      if Array.length vals == Array.length elems then Just vals else Nothing
 
 matchEitherCtor :: JsExpr -> Maybe (Tuple EitherTag JsExpr)
 matchEitherCtor = case _ of
@@ -128,27 +218,6 @@ isValidRetAccum stmts target =
           else checkStmts b acc
         other ->
           if countLocalRefsStmts target [ other ] > 0 then acc { ok = false } else acc
-
-makeBoxedWrapper :: JsIdent -> Array JsIdent -> JsExpr
-makeBoxedWrapper unboxedId params =
-  let
-    resId = JsGenIdent "$e"
-    resVar = JsVar (Qualified Nothing resId)
-    callArgs = map (JsArrayVal <<< JsVar <<< Qualified Nothing) params
-    callExpr = JsCall (JsVar (Qualified Nothing unboxedId)) callArgs
-    boxedLeft = JsObject
-      [ JsObjProp "tag" (JsComment "Left" (JsInt 0))
-      , JsObjProp "_1" (JsProp resVar "v")
-      ]
-    boxedRight = JsObject
-      [ JsObjProp "tag" (JsComment "Right" (JsInt 1))
-      , JsObjProp "_1" resVar
-      ]
-  in
-    JsArrow params
-      [ JsConst (NonEmptyArray.singleton (Tuple resId callExpr))
-      , JsReturn (Just (JsTernary (mkIsLeft resVar) boxedLeft boxedRight))
-      ]
 
 -- | Verify every `const $x = p(arg)` directly in `stmts` satisfies a rewritable
 -- | Either dispatch pattern so unboxed callback params are never left boxed.

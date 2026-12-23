@@ -13,11 +13,15 @@ module Purjs.TastPass.StaticSpec.Support
   , hasEffects
   , hasLetRec
   , instantiateStaged
+  , isInlDict
   , isRecDict
+  , isSpecialDict
   , isStaticDictRef
+  , lookupExportedInl
   , lookupExportedRec
   , lookupStaticDictProp
   , peelStagedFn
+  , inlEntryKey
   , recEntryKey
   ) where
 
@@ -35,6 +39,7 @@ import Data.Set as Set
 import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
+import Purjs.Foreign.Contracts (knownRegistryContracts)
 import Purjs.TastPass.Common.NeutralExpr
   ( Binder
   , LetFrame
@@ -45,7 +50,13 @@ import Purjs.TastPass.Common.NeutralExpr
   )
 import Purjs.TastPass.Common.Scope (freeLevels, replaceLevelWithExpr)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), ModuleName, Prop(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn
+  ( Ident
+  , Literal(..)
+  , ModuleName(..)
+  , Prop(..)
+  , Qualified(..)
+  )
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendSyntax(..), Level(..))
 
@@ -123,79 +134,128 @@ collectStaticDicts mod = foldl addGroup Map.empty mod.bindings
               Map.insert (Qualified (Just mod.name) ident) { frames, props } acc
         _ -> acc
 
--- | Reserved sentinel key inside `StaticDict` carrying an exported small
--- | self-recursive binding for cross-module static specialization.
+-- | Reserved sentinel keys inside `StaticDict` carrying exported small
+-- | self-recursive bindings (`recEntryKey`) or small non-recursive pure
+-- | HOFs/helpers (`inlEntryKey`) for cross-module specialization & inlining.
 recEntryKey :: String
 recEntryKey = "$__purjs_rec__"
+
+inlEntryKey :: String
+inlEntryKey = "$__purjs_inl__"
 
 isRecDict :: StaticDict -> Boolean
 isRecDict dict = case dict.props of
   [ Prop k _ ] -> k == recEntryKey
   _ -> false
 
+isInlDict :: StaticDict -> Boolean
+isInlDict dict = case dict.props of
+  [ Prop k _ ] -> k == inlEntryKey
+  _ -> false
+
+isSpecialDict :: StaticDict -> Boolean
+isSpecialDict dict = isRecDict dict || isInlDict dict
+
 lookupExportedRec :: StaticDicts -> Qualified Ident -> Maybe NeutralExpr
 lookupExportedRec dicts qual = case Map.lookup qual dicts of
   Just { frames: [], props: [ Prop k expr ] } | k == recEntryKey -> Just expr
   _ -> Nothing
 
--- | Extract exported, closed, private-free static record dictionaries AND
--- | small exported self-recursive bindings from a finished module so downstream
--- | modules can specialize on typeclass dicts and higher-order recursive ops.
+lookupExportedInl :: StaticDicts -> Qualified Ident -> Maybe NeutralExpr
+lookupExportedInl dicts qual = case Map.lookup qual dicts of
+  Just { frames: [], props: [ Prop k expr ] } | k == inlEntryKey -> Just expr
+  _ -> Nothing
+
+-- | Extract exported, closed, private-free static record dictionaries,
+-- | small self-recursive bindings, and small non-recursive HOFs/helpers from a
+-- | finished module so downstream modules can specialize and inline cleanly.
 collectExportedStaticDicts :: Set Ident -> BackendModule -> StaticDicts
 collectExportedStaticDicts privateNames mod = foldl addGroup Map.empty mod.bindings
   where
   addGroup acc g
     | g.recursive = case g.bindings of
-        [ Tuple ident expr ] -> addRecBinding acc ident expr
+        [ Tuple ident expr ] -> addExportedRec mod.name privateNames acc ident expr
         _ -> acc
-    | otherwise = foldl addBinding acc g.bindings
+    | otherwise = foldl (addExportedBinding mod.name privateNames) acc g.bindings
 
-  addRecBinding acc ident expr
-    | Set.member ident privateNames = acc
-    | bounded 256 expr
-    , Set.isEmpty (freeLevels expr)
-    , not (hasEffects expr)
-    , not (hasLetRec expr)
-    , not (mentionsAnyLocal mod.name privateNames expr) =
-        let
-          fn = peelStagedFn expr
-          k = A.length fn.params
-        in
-          if k >= 2 && k <= Budget.letRecLiftMaxParams then
-            Map.insert (Qualified (Just mod.name) ident)
-              { frames: [], props: [ Prop recEntryKey expr ] }
-              acc
-          else acc
-    | otherwise = acc
+addExportedRec :: ModuleName -> Set Ident -> StaticDicts -> Ident -> NeutralExpr -> StaticDicts
+addExportedRec modName privateNames acc ident expr
+  | Set.member ident privateNames = acc
+  | bounded 256 expr
+  , Set.isEmpty (freeLevels expr)
+  , not (hasEffects expr)
+  , not (hasLetRec expr)
+  , not (mentionsAnyLocal modName privateNames expr) =
+      let
+        k = A.length (peelStagedFn expr).params
+      in
+        if k >= 2 && k <= Budget.letRecLiftMaxParams then
+          Map.insert (Qualified (Just modName) ident)
+            { frames: [], props: [ Prop recEntryKey expr ] }
+            acc
+        else acc
+  | otherwise = acc
 
-  addBinding acc (Tuple ident expr)
-    | Set.member ident privateNames = acc
-    | otherwise =
-        let
-          Tuple frames inner = extractLetFrames expr
-        in
-          case peel inner of
-            Lit (LitRecord props)
-              | not (A.null props)
-              , bounded Budget.inlineBody expr
-              , Set.isEmpty (freeLevels expr)
-              , not (hasEffects expr)
-              , not (hasLetRec expr)
-              , not (mentionsAnyLocal mod.name privateNames expr) ->
-                  Map.insert (Qualified (Just mod.name) ident) { frames, props } acc
-            _ -> acc
+addExportedBinding
+  :: ModuleName -> Set Ident -> StaticDicts -> Tuple Ident NeutralExpr -> StaticDicts
+addExportedBinding modName privateNames acc (Tuple ident expr)
+  | Set.member ident privateNames = acc
+  | otherwise =
+      let
+        Tuple frames inner = extractLetFrames expr
+      in
+        case peel inner of
+          Lit (LitRecord props)
+            | not (A.null props)
+            , bounded Budget.inlineBody expr
+            , Set.isEmpty (freeLevels expr)
+            , not (hasEffects expr)
+            , not (hasLetRec expr)
+            , not (mentionsAnyLocal modName privateNames expr) ->
+                Map.insert (Qualified (Just modName) ident) { frames, props } acc
+          _ -> addExportedInl modName privateNames acc ident expr
+
+addExportedInl :: ModuleName -> Set Ident -> StaticDicts -> Ident -> NeutralExpr -> StaticDicts
+addExportedInl modName privateNames acc ident expr
+  | (Map.member modName knownRegistryContracts && modName /= ModuleName "Data.Show")
+      || modName == ModuleName "Effect"
+      || modName == ModuleName "Control.Monad.ST.Internal" = acc
+  | bounded 96 expr
+  , Set.isEmpty (freeLevels expr)
+  , not (hasEffects expr)
+  , not (hasLetRec expr)
+  , not (mentionsAnyLocal modName privateNames expr) =
+      let
+        fn = peelStagedFn expr
+        k = A.length fn.params
+        stageCalled = case _ of
+          StageLet _ v -> collectCalledLevels v
+          StageAbs _ -> Set.empty
+        stageAccessed = case _ of
+          StageLet _ v -> collectAccessedLevels v
+          StageAbs _ -> Set.empty
+        called = Set.unions ([ collectCalledLevels fn.body ] <> map stageCalled fn.stages)
+        accessed = Set.unions ([ collectAccessedLevels fn.body ] <> map stageAccessed fn.stages)
+        hasParamUse = A.any (\(Tuple _ l) -> Set.member l called || Set.member l accessed) fn.params
+      in
+        if k >= 1 && k <= 6 && (hasParamUse || bounded 48 expr) then
+          Map.insert (Qualified (Just modName) ident)
+            { frames: [], props: [ Prop inlEntryKey expr ] }
+            acc
+        else acc
+  | otherwise = acc
 
 isStaticDictRef :: StaticDicts -> NeutralExpr -> Boolean
 isStaticDictRef dicts expr = case peel expr of
   Var qual -> case Map.lookup qual dicts of
-    Just d -> not (isRecDict d)
+    Just d -> not (isSpecialDict d)
     Nothing -> false
   _ -> false
 
 lookupStaticDictProp :: StaticDicts -> Qualified Ident -> String -> Maybe NeutralExpr
 lookupStaticDictProp dicts qual prop = do
   dict <- Map.lookup qual dicts
-  if isRecDict dict then Nothing
+  if isSpecialDict dict then Nothing
   else do
     Prop _ val <- A.find (\(Prop k _) -> k == prop) dict.props
     let wrapped = rewrapLetFrames dict.frames val

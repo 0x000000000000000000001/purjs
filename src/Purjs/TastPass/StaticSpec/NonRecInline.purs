@@ -1,6 +1,7 @@
--- | Non-recursive call-site inlining for higher-order CPS continuations and
--- | static dictionary arguments, plus same-module & cross-module static
--- | dictionary field projection.
+-- | Non-recursive call-site inlining for higher-order CPS continuations,
+-- | static dictionary arguments, tiny HOFs (including `Local` callbacks),
+-- | ultra-tiny helpers, and cross-module exported HOFs, plus same-module &
+-- | cross-module static dictionary field projection.
 module Purjs.TastPass.StaticSpec.NonRecInline
   ( inlineModule
   ) where
@@ -32,6 +33,7 @@ import Purjs.TastPass.StaticSpec.Support
   , hasLetRec
   , instantiateStaged
   , isStaticDictRef
+  , lookupExportedInl
   , lookupStaticDictProp
   , peelStagedFn
   )
@@ -45,12 +47,14 @@ type InlineCandidate =
   , calledIndices :: Set Int
   , dictIndices :: Set Int
   , isSmall :: Boolean
+  , isTiny :: Boolean
+  , isUltraTiny :: Boolean
   }
 
 type InlineEnv =
   { modName :: ModuleName
   , dicts :: StaticDicts
-  , candidates :: Map Ident InlineCandidate
+  , candidates :: Map (Qualified Ident) InlineCandidate
   , branchProducers :: Map Ident StagedFn
   }
 
@@ -63,7 +67,7 @@ type InlineState =
 inlineModule :: StaticDicts -> BackendModule -> { module_ :: BackendModule, changed :: Boolean }
 inlineModule dicts mod =
   let
-    candidates = collectCandidates mod
+    candidates = Map.union (collectLocalCandidates mod) (collectCrossCandidates mod.name dicts)
     branchProducers = collectBranchProducers mod
     env = { modName: mod.name, dicts, candidates, branchProducers }
   in
@@ -97,41 +101,36 @@ collectBranchProducers mod = foldl addGroup Map.empty mod.bindings
     Let _ _ _ b -> isBranchOfCallbacks b
     _ -> false
 
-collectCandidates :: BackendModule -> Map Ident InlineCandidate
-collectCandidates mod = foldl addGroup Map.empty mod.bindings
+buildCandidate :: Int -> NeutralExpr -> Maybe InlineCandidate
+buildCandidate maxNodes expr =
+  if not (bounded maxNodes expr) then Nothing
+  else
+    let
+      fn = peelStagedFn expr
+      nParams = A.length fn.params
+    in
+      if nParams < 1 || nParams > Budget.letRecLiftMaxParams || hasEffects expr || hasLetRec expr then
+        Nothing
+      else
+        let
+          calledLvls = Set.unions ([ collectCalledLevels fn.body ] <> map stageCalled fn.stages)
+          accessedLvls = Set.unions
+            ([ collectAccessedLevels fn.body ] <> map stageAccessed fn.stages)
+          calledIndices = indexSet calledLvls fn.params
+          dictIndices = indexSet accessedLvls fn.params
+          isUltraTiny = bounded 48 expr
+        in
+          if Set.isEmpty calledIndices && Set.isEmpty dictIndices && not isUltraTiny then Nothing
+          else
+            Just
+              { fn
+              , calledIndices
+              , dictIndices
+              , isSmall: bounded Budget.smallInlineMaxNodes expr
+              , isTiny: bounded 72 expr
+              , isUltraTiny
+              }
   where
-  addGroup acc g
-    | g.recursive = acc
-    | otherwise = foldl addBinding acc g.bindings
-
-  addBinding acc (Tuple ident expr) =
-    if not (bounded Budget.proofNodes expr) then acc
-    else
-      let
-        fn = peelStagedFn expr
-        nParams = A.length fn.params
-      in
-        if nParams < 1 || nParams > Budget.letRecLiftMaxParams || hasEffects expr || hasLetRec expr then
-          acc
-        else
-          let
-            calledLvls = Set.unions
-              ([ collectCalledLevels fn.body ] <> map stageCalled fn.stages)
-            accessedLvls = Set.unions
-              ([ collectAccessedLevels fn.body ] <> map stageAccessed fn.stages)
-            calledIndices = indexSet calledLvls fn.params
-            dictIndices = indexSet accessedLvls fn.params
-          in
-            if Set.isEmpty calledIndices && Set.isEmpty dictIndices then acc
-            else
-              Map.insert ident
-                { fn
-                , calledIndices
-                , dictIndices
-                , isSmall: bounded Budget.smallInlineMaxNodes expr
-                }
-                acc
-
   stageCalled = case _ of
     StageLet _ v -> collectCalledLevels v
     StageAbs _ -> Set.empty
@@ -142,6 +141,29 @@ collectCandidates mod = foldl addGroup Map.empty mod.bindings
 
   indexSet lvls params = Set.fromFoldable $ A.mapMaybe identity $
     A.mapWithIndex (\i (Tuple _ l) -> if Set.member l lvls then Just i else Nothing) params
+
+collectLocalCandidates :: BackendModule -> Map (Qualified Ident) InlineCandidate
+collectLocalCandidates mod = foldl addGroup Map.empty mod.bindings
+  where
+  addGroup acc g
+    | g.recursive = acc
+    | otherwise = foldl addBinding acc g.bindings
+
+  addBinding acc (Tuple ident expr) = case buildCandidate Budget.proofNodes expr of
+    Just cand -> Map.insert (Qualified (Just mod.name) ident) cand acc
+    Nothing -> acc
+
+collectCrossCandidates :: ModuleName -> StaticDicts -> Map (Qualified Ident) InlineCandidate
+collectCrossCandidates ownMod dicts =
+  foldl addEntry Map.empty (Map.toUnfoldable dicts :: Array (Tuple (Qualified Ident) _))
+  where
+  addEntry acc (Tuple q@(Qualified (Just m) _) _)
+    | m == ownMod = acc
+    | Just expr <- lookupExportedInl dicts q
+    , Just cand <- buildCandidate 96 expr =
+        Map.insert q cand acc
+    | otherwise = acc
+  addEntry acc _ = acc
 
 rewriteGroup
   :: InlineEnv
@@ -257,11 +279,10 @@ rewriteApp env selfIdent knownCbs expr = do
   args' <- traverse (rewriteExpr env selfIdent knownCbs) rawArgs
   st <- get
   case peel head' of
-    Var (Qualified (Just m) fIdent)
-      | m == env.modName
-      , fIdent /= selfIdent
+    Var q@(Qualified (Just m) fIdent)
+      | not (m == env.modName && fIdent == selfIdent)
       , st.inlines < Budget.inlineLimit
-      , Just cand <- Map.lookup fIdent env.candidates
+      , Just cand <- Map.lookup q env.candidates
       , shouldInlineAtCall env.dicts knownCbs cand args' -> do
           let inst = instantiateStaged st.nextLvl cand.fn args'
           let nextLvl = max st.nextLvl (maxLevel inst + 1)
@@ -279,9 +300,8 @@ passedToCandidate env target = go
       let
         Tuple head args = collectFlatApps expr
         matched = case peel head of
-          Var (Qualified (Just m) fIdent)
-            | m == env.modName
-            , Just cand <- Map.lookup fIdent env.candidates ->
+          Var q@(Qualified (Just _) _)
+            | Just cand <- Map.lookup q env.candidates ->
                 any identity
                   ( A.mapWithIndex (\i a -> Set.member i cand.calledIndices && isLocal target a)
                       args
@@ -297,13 +317,24 @@ passedToCandidate env target = go
 shouldInlineAtCall
   :: StaticDicts -> Set Level -> InlineCandidate -> Array NeutralExpr -> Boolean
 shouldInlineAtCall dicts knownCbs cand args =
-  any identity (A.mapWithIndex matchArg args)
+  ( Set.isEmpty cand.calledIndices && Set.isEmpty cand.dictIndices && cand.isUltraTiny
+      && A.length args >= A.length cand.fn.params
+  )
+    || any identity (A.mapWithIndex matchArg args)
   where
   matchArg i arg =
     ( Set.member i cand.calledIndices &&
-        (isInlineCallback knownCbs arg || (cand.isSmall && isKnownFnOrPartialApp arg))
+        ( isInlineCallback knownCbs arg
+            || (cand.isSmall && isKnownFnOrPartialApp arg)
+            || (cand.isTiny && isLocalParam arg)
+        )
     )
       || (Set.member i cand.dictIndices && isStaticDictArg dicts arg)
+
+isLocalParam :: NeutralExpr -> Boolean
+isLocalParam expr = case peel expr of
+  Local _ _ -> true
+  _ -> false
 
 isKnownFnOrPartialApp :: NeutralExpr -> Boolean
 isKnownFnOrPartialApp expr = case peel expr of

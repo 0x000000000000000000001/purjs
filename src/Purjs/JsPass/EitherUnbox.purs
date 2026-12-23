@@ -12,40 +12,56 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Purjs.JsAst (JsExpr(..), JsIdent, JsStmt(..))
+import Purjs.JsAst
+  ( JsArrayElem(..)
+  , JsBinaryOp(..)
+  , JsExpr(..)
+  , JsIdent(..)
+  , JsObjElem(..)
+  , JsStmt(..)
+  )
 import Purjs.JsPass.AstUtil (declaredInStmts, localRefsInStmts)
 import Purjs.JsPass.EitherUnbox.Analyze
   ( TopFn
-  , collectCurriedWrappers
   , collectTopFns
   , findEligibleFixedPoint
   )
+import Purjs.JsPass.EitherUnbox.Flatten (inlineCurriedPartialAliases)
 import Purjs.JsPass.EitherUnbox.Rewrite (rewriteBoxedCallSites, rewriteStmts)
 import Purjs.JsPass.EitherUnbox.Targets (collectInternalEitherCallTargets)
-import Purjs.JsPass.EitherUnbox.Uses (CurriedInfo, FnInfo, makeBoxedWrapper)
+import Purjs.JsPass.EitherUnbox.Uses
+  ( CurriedInfo
+  , FnInfo
+  , collectCurriedWrappers
+  , mkIsLeft
+  , mkLeftExpr
+  )
 import Purjs.JsPass.Scope (allBoundInStmts)
+import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts =
+run stmts0 =
   let
+    curried = collectCurriedWrappers stmts0
+    stmts = inlineCurriedPartialAliases curried stmts0
     topFns = collectTopFns stmts
   in
-    if Array.null topFns then stmts
+    if Array.null topFns then stmts0
     else
       let
         allNames = Set.unions
           [ declaredInStmts stmts, allBoundInStmts stmts, localRefsInStmts stmts ]
-        curried = collectCurriedWrappers stmts
-        eligible0 = findEligibleFixedPoint allNames topFns
+        eligible0 = findEligibleFixedPoint allNames curried topFns
         usedSet = collectInternalEitherCallTargets eligible0 curried stmts
         eligible = Map.filterKeys (\k -> Set.member k usedSet) eligible0
       in
-        if Map.isEmpty eligible then stmts
+        if Map.isEmpty eligible then stmts0
         else emitWithUnboxed eligible curried topFns stmts
 
 emitWithUnboxed
@@ -64,20 +80,17 @@ emitWithUnboxed eligible curried topFns = Array.concatMap emitStmt
       , Just info <- Map.lookup fnId eligible
       , Just tf <- Map.lookup fnId topMap ->
           let
-            cbIds = Set.fromFoldable $
-              Array.mapMaybe (\idx -> Array.index params idx) (Set.toUnfoldable info.cbParams)
-            unboxedBody = rewriteStmts eligible curried cbIds tf.retAccums body
+            cbArities = Map.fromFoldable $
+              Array.mapMaybe
+                (\(Tuple idx ar) -> map (\p -> Tuple p ar) (Array.index params idx))
+                (Map.toUnfoldable info.cbParams)
+            unboxedBody = rewriteStmts eligible curried cbArities tf.retAccums body
             unboxedStmt = JsConst
               (NonEmptyArray.singleton (Tuple info.unboxedId (JsArrow params unboxedBody)))
-            boxedStmt =
-              if Set.isEmpty info.cbParams then
-                JsConst
-                  (NonEmptyArray.singleton (Tuple fnId (makeBoxedWrapper info.unboxedId params)))
-              else
-                JsConst
-                  ( NonEmptyArray.singleton
-                      (Tuple fnId (JsArrow params (rewriteBoxedCallSites eligible curried body)))
-                  )
+            boxedStmt = JsConst
+              ( NonEmptyArray.singleton
+                  (Tuple fnId (makeBoxedWrapper info.unboxedId params info.cbParams))
+              )
           in
             [ unboxedStmt, boxedStmt ]
       | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs ->
@@ -87,3 +100,55 @@ emitWithUnboxed eligible curried topFns = Array.concatMap emitStmt
               )
           ]
     other -> [ other ]
+
+makeBoxedWrapper :: JsIdent -> Array JsIdent -> Map Int Int -> JsExpr
+makeBoxedWrapper unboxedId params cbParams =
+  let
+    resId = JsGenIdent "$e"
+    resVar = JsVar (Qualified Nothing resId)
+    callArgs = Array.mapWithIndex
+      ( \idx p -> JsArrayVal $ case Map.lookup idx cbParams of
+          Nothing -> JsVar (Qualified Nothing p)
+          Just k -> adaptBoxedCbToUnboxed p k
+      )
+      params
+    callExpr = JsCall (JsVar (Qualified Nothing unboxedId)) callArgs
+    boxedLeft = JsObject
+      [ JsObjProp "tag" (JsComment "Left" (JsInt 0))
+      , JsObjProp "_1" (JsProp resVar "v")
+      ]
+    boxedRight = JsObject
+      [ JsObjProp "tag" (JsComment "Right" (JsInt 1))
+      , JsObjProp "_1" resVar
+      ]
+  in
+    JsArrow params
+      [ JsConst (NonEmptyArray.singleton (Tuple resId callExpr))
+      , JsReturn (Just (JsTernary (mkIsLeft resVar) boxedLeft boxedRight))
+      ]
+
+adaptBoxedCbToUnboxed :: JsIdent -> Int -> JsExpr
+adaptBoxedCbToUnboxed p k =
+  let
+    argIds = map (\i -> JsGenIdent ("$cb" <> show i)) (Array.range 0 (k - 1))
+    callChain = foldl
+      (\fn aId -> JsCall fn [ JsArrayVal (JsVar (Qualified Nothing aId)) ])
+      (JsVar (Qualified Nothing p))
+      argIds
+    rId = JsGenIdent "$r"
+    rVar = JsVar (Qualified Nothing rId)
+    body =
+      [ JsConst (NonEmptyArray.singleton (Tuple rId callChain))
+      , JsReturn
+          ( Just
+              ( JsTernary (JsBinary JsEq (JsProp rVar "tag") (JsInt 0))
+                  (mkLeftExpr (JsProp rVar "_1"))
+                  (JsProp rVar "_1")
+              )
+          )
+      ]
+  in
+    case Array.unsnoc argIds of
+      Nothing -> JsVar (Qualified Nothing p)
+      Just { init, last } ->
+        foldr (\a inner -> JsArrow [ a ] [ JsReturn (Just inner) ]) (JsArrow [ last ] body) init

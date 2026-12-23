@@ -23,6 +23,7 @@ import Purjs.JsAst
   , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent
+  , JsObjElem(..)
   , JsStmt(..)
   )
 import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
@@ -271,35 +272,53 @@ emitObjTraverse
   -> JsExpr
 emitObjTraverse ctx withKey appKind fTco mbObj =
   let
-    Tuple fHoist env1 = ctx.hoistFn ctx.env "otf" fTco
-    Tuple objId env2 = ctx.genFresh "obj" env1
-    Tuple resId env3 = ctx.genFresh "res" env2
-    Tuple kId env4 = ctx.genFresh "k" env3
-    Tuple trId env5 = ctx.genFresh "tr" env4
-    objVar = JsVar (Qualified Nothing objId)
-    resVar = JsVar (Qualified Nothing resId)
-    kVar = JsVar (Qualified Nothing kId)
-    loopBody = buildObjTraverseBody ctx env5 withKey appKind fTco fHoist objVar resVar kVar trId
-    wrapOk = case appKind of
-      AppEither -> ctx.ctorRight env5 resVar
-      AppMaybe -> ctx.ctorJust env5 resVar
-    bodyStmts =
-      [ mkConst resId (JsObject [])
-      , JsForIn { keyIdent: kId, objExpr: objVar, body: loopBody }
-      , JsReturn (Just wrapOk)
-      ]
+    isIdPure = not withKey && case appKind of
+      AppEither -> isEitherRightTco fTco
+      AppMaybe -> isMaybeJustTco fTco
+    wrapOkWith e v = case appKind of
+      AppEither -> ctx.ctorRight e v
+      AppMaybe -> ctx.ctorJust e v
   in
-    case mbObj of
-      Just mTco ->
-        JsCall
-          ( JsArrow []
-              (fHoist.setup <> [ mkConst objId (ctx.codegenExpr ctx.env mTco) ] <> bodyStmts)
-          )
-          []
-      Nothing ->
-        if A.null fHoist.setup then JsArrow [ objId ] bodyStmts
-        else JsCall (JsArrow [] (fHoist.setup <> [ JsReturn (Just (JsArrow [ objId ] bodyStmts)) ]))
-          []
+    if isIdPure then
+      case mbObj of
+        Just mTco ->
+          wrapOkWith ctx.env (JsObject [ JsObjSpread (ctx.codegenExpr ctx.env mTco) ])
+        Nothing ->
+          let
+            Tuple objId env1 = ctx.genFresh "obj" ctx.env
+            objVar = JsVar (Qualified Nothing objId)
+          in
+            JsArrow [ objId ]
+              [ JsReturn (Just (wrapOkWith env1 (JsObject [ JsObjSpread objVar ]))) ]
+    else
+      let
+        Tuple fHoist env1 = ctx.hoistFn ctx.env "otf" fTco
+        Tuple objId env2 = ctx.genFresh "obj" env1
+        Tuple resId env3 = ctx.genFresh "res" env2
+        Tuple kId env4 = ctx.genFresh "k" env3
+        Tuple trId env5 = ctx.genFresh "tr" env4
+        objVar = JsVar (Qualified Nothing objId)
+        resVar = JsVar (Qualified Nothing resId)
+        kVar = JsVar (Qualified Nothing kId)
+        loopBody = buildObjTraverseBody ctx env5 withKey appKind fHoist objVar resVar kVar trId
+        bodyStmts =
+          [ mkConst resId (JsObject [])
+          , JsForIn { keyIdent: kId, objExpr: objVar, body: loopBody }
+          , JsReturn (Just (wrapOkWith env5 resVar))
+          ]
+      in
+        case mbObj of
+          Just mTco ->
+            JsCall
+              ( JsArrow []
+                  (fHoist.setup <> [ mkConst objId (ctx.codegenExpr ctx.env mTco) ] <> bodyStmts)
+              )
+              []
+          Nothing ->
+            if A.null fHoist.setup then JsArrow [ objId ] bodyStmts
+            else JsCall
+              (JsArrow [] (fHoist.setup <> [ JsReturn (Just (JsArrow [ objId ] bodyStmts)) ]))
+              []
 
 buildObjTraverseBody
   :: forall env
@@ -307,45 +326,36 @@ buildObjTraverseBody
   -> env
   -> Boolean
   -> ShortCircuitApp
-  -> TcoExpr
   -> HoistedFn env
   -> JsExpr
   -> JsExpr
   -> JsExpr
   -> JsIdent
   -> Array JsStmt
-buildObjTraverseBody ctx env withKey appKind fTco fHoist objVar resVar kVar trId =
+buildObjTraverseBody ctx env withKey appKind fHoist objVar resVar kVar trId =
   let
     hasOwn = JsCall (JsProp (JsGlobal "Object") "hasOwn") [ JsArrayVal objVar, JsArrayVal kVar ]
     trVar = JsVar (Qualified Nothing trId)
-    isIdPure = not withKey && case appKind of
-      AppEither -> isEitherRightTco fTco
-      AppMaybe -> isMaybeJustTco fTco
     isFail = case appKind of
       AppEither -> JsBinary JsEq (JsProp trVar "tag") (JsInt 0)
       AppMaybe -> JsBinary JsEq trVar ctx.ctorNothing
     wrapFail = case appKind of
       AppEither -> trVar
       AppMaybe -> ctx.ctorNothing
+    ap =
+      if withKey then fHoist.call2 env kVar (JsIndex objVar kVar)
+      else fHoist.call1 env (JsIndex objVar kVar)
   in
-    if isIdPure then
-      [ JsIf hasOwn [ JsExprStmt (JsAssign (JsIndex resVar kVar) (JsIndex objVar kVar)) ] [] ]
-    else
-      let
-        ap =
-          if withKey then fHoist.call2 env kVar (JsIndex objVar kVar)
-          else fHoist.call1 env (JsIndex objVar kVar)
-      in
-        [ JsIf hasOwn
-            ( ap.prefix
-                <>
-                  [ mkConst trId ap.expr
-                  , JsIf isFail [ JsReturn (Just wrapFail) ] []
-                  , JsExprStmt (JsAssign (JsIndex resVar kVar) (JsProp trVar "_1"))
-                  ]
-            )
-            []
-        ]
+    [ JsIf hasOwn
+        ( ap.prefix
+            <>
+              [ mkConst trId ap.expr
+              , JsIf isFail [ JsReturn (Just wrapFail) ] []
+              , JsExprStmt (JsAssign (JsIndex resVar kVar) (JsProp trVar "_1"))
+              ]
+        )
+        []
+    ]
 
 isMaybeJustTco :: TcoExpr -> Boolean
 isMaybeJustTco (TcoExpr _ syn) = case syn of

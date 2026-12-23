@@ -24,6 +24,7 @@ import Purjs.JsAst
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , endsWithControlTransfer
+  , isPureExpr
   , isSimpleAtom
   , mapBlocksBottomUp
   )
@@ -48,6 +49,7 @@ import Purjs.JsPass.MaybeDeforest.IifeCtor
   , tryRewriteCtorIifeConsumer
   , tryRewriteIifeChain
   )
+import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
 run stmts =
@@ -87,7 +89,7 @@ tryRewriteAt constTags stmts ix = case tryRewriteConstCtorBind (rewriteBlock con
           Just r -> Just r
           Nothing -> case tryRewriteCompoundAndIf stmts ix of
             Just r -> Just r
-            Nothing -> case tryRewriteIifeChain (rewriteBlock constTags) stmts ix of
+            Nothing -> case tryRewriteIifeChain constTags (rewriteBlock constTags) stmts ix of
               Just r -> Just r
               Nothing -> tryRewriteCtorIifeConsumer (rewriteBlock constTags) stmts ix
 
@@ -175,7 +177,8 @@ tryRewriteCompoundAndIf stmts ix = do
 tryRewriteTwoIfs :: Array JsStmt -> Int -> Maybe RewriteStep
 tryRewriteTwoIfs stmts ix = do
   stmt0 <- Array.index stmts ix
-  Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
+  Tuple tmpId (Tuple cond (Tuple rawT (Tuple rawF (Tuple ctorT ctorF)))) <-
+    matchTernaryCtorBindWithRaw stmt0
   if ctorT.tag == ctorF.tag then Nothing
   else do
     stmt1 <- Array.index stmts (ix + 1)
@@ -194,10 +197,13 @@ tryRewriteTwoIfs stmts ix = do
       not (endsWithControlTransfer body1 && endsWithControlTransfer body2) && hasTrailingFail then
       Nothing
     else do
-      Tuple bodyT bodyF <-
+      Tuple bodyT0 bodyF0 <-
         if tag1 == ctorT.tag && tag2 == ctorF.tag then Just (Tuple body1 body2)
         else if tag1 == ctorF.tag && tag2 == ctorT.tag then Just (Tuple body2 body1)
         else Nothing
+      let
+        bodyT = if isPureExpr rawT then expandSelfReturn tmpId rawT bodyT0 else bodyT0
+        bodyF = if isPureExpr rawF then expandSelfReturn tmpId rawF bodyF0 else bodyF0
       if
         not (onlyFieldReads tmpId bodyT && onlyFieldReads tmpId bodyF)
           || hasTopDeclCapture tmpId ctorT.fields bodyT
@@ -209,6 +215,24 @@ tryRewriteTwoIfs stmts ix = do
                 (replaceFieldReads false tmpId ctorF.fields bodyF)
             ]
         }
+
+expandSelfReturn :: JsIdent -> JsExpr -> Array JsStmt -> Array JsStmt
+expandSelfReturn target repl = map go
+  where
+  go = case _ of
+    JsReturn (Just (JsVar (Qualified Nothing id))) | id == target -> JsReturn (Just repl)
+    JsIf c t f -> JsIf c (map go t) (map go f)
+    other -> other
+
+matchTernaryCtorBindWithRaw
+  :: JsStmt
+  -> Maybe (Tuple JsIdent (Tuple JsExpr (Tuple JsExpr (Tuple JsExpr (Tuple CtorApp CtorApp)))))
+matchTernaryCtorBindWithRaw = case _ of
+  JsConst bs | [ Tuple id (JsTernary cond t f) ] <- NonEmptyArray.toArray bs -> do
+    ct <- extractCtorApp t
+    cf <- extractCtorApp f
+    Just (Tuple id (Tuple cond (Tuple t (Tuple f (Tuple ct cf)))))
+  _ -> Nothing
 
 tryRewriteSingleIf :: ConstTagMap -> Array JsStmt -> Int -> Maybe RewriteStep
 tryRewriteSingleIf constTags stmts ix = do

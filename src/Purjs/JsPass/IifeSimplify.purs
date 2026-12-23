@@ -24,7 +24,7 @@ import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
   , JsExpr(..)
-  , JsIdent
+  , JsIdent(..)
   , JsStmt(..)
   , identToString
   )
@@ -51,29 +51,64 @@ import Purjs.JsPass.Scope
   , renameCollidingDecls
   , renameCollidingInitAndExpr
   )
-import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
 run = mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false flattenBlock <<< BetaReduce.run
 
 simplifyIifeExpr :: JsExpr -> JsExpr
 simplifyIifeExpr = case _ of
+  JsBinary op a b -> foldBinary op a b
+  JsTernary (JsBool true) t _ -> t
+  JsTernary (JsBool false) _ f -> f
   JsCall (JsArrow [] body) [] ->
     case stmtsToExpr body of
       Just e -> e
       Nothing -> JsCall (JsArrow [] body) []
   other -> other
 
+foldBinary :: JsBinaryOp -> JsExpr -> JsExpr -> JsExpr
+foldBinary op a b = case op of
+  JsNotEq | isNothingExpr a && isNothingExpr b -> JsBool false
+  JsEq | isNothingExpr a && isNothingExpr b -> JsBool true
+  JsAdd -> foldStringAdd a b
+  _ -> JsBinary op a b
+
+foldStringAdd :: JsExpr -> JsExpr -> JsExpr
+foldStringAdd a b = case a of
+  JsString s1 -> case b of
+    JsString s2 -> JsString (s1 <> s2)
+    JsBinary JsAdd (JsString "") x -> JsBinary JsAdd (JsString s1) x
+    JsBinary JsAdd (JsString s2) x -> JsBinary JsAdd (JsString (s1 <> s2)) x
+    _ -> JsBinary JsAdd a b
+  JsBinary JsAdd x (JsString s1) -> case b of
+    JsString s2 -> JsBinary JsAdd x (JsString (s1 <> s2))
+    _ -> JsBinary JsAdd a b
+  _ -> JsBinary JsAdd a b
+
+isNothingExpr :: JsExpr -> Boolean
+isNothingExpr = case _ of
+  JsVar (Qualified (Just (ModuleName "Data.Maybe")) (JsUserIdent (Ident "Nothing"))) -> true
+  _ -> false
+
 stmtsToExpr :: Array JsStmt -> Maybe JsExpr
 stmtsToExpr stmts = case Array.uncons stmts of
   Just { head: JsReturn (Just e), tail: [] } -> Just e
   Just { head: JsConst bs, tail }
     | [ Tuple id rhs ] <- NonEmptyArray.toArray bs
-    , isSimpleAtom rhs -> do
+    , not (Set.member id (localRefsInExpr rhs))
+    , isSimpleAtom rhs || (countLocalRefsStmts id tail == 1 && isPureExpr rhs) -> do
         inner <- stmtsToExpr tail
         if Set.isEmpty (Set.intersection (localRefsInExpr rhs) (allBoundInExpr inner)) then
           Just (substExpr id rhs inner)
         else Nothing
+  Just { head: JsIf (JsBool true) t _, tail: [] } -> stmtsToExpr t
+  Just { head: JsIf (JsBool true) t _, tail } ->
+    case stmtsToExpr t of
+      Just e -> Just e
+      Nothing -> stmtsToExpr tail
+  Just { head: JsIf (JsBool false) _ [], tail } -> stmtsToExpr tail
+  Just { head: JsIf (JsBool false) _ f, tail: [] } -> stmtsToExpr f
   Just { head: JsIf cond [ JsReturn (Just t) ] [ JsReturn (Just f) ], tail: [] } ->
     Just (JsTernary cond t f)
   Just { head: JsIf cond [ JsReturn (Just t) ] [], tail } -> do

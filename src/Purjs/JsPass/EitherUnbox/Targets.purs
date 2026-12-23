@@ -17,7 +17,12 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent, JsObjElem(..), JsStmt(..))
-import Purjs.JsPass.EitherUnbox.Uses (CurriedInfo, FnInfo)
+import Purjs.JsPass.EitherUnbox.Uses
+  ( CurriedInfo
+  , FnInfo
+  , matchDirectOrCurriedCall
+  , peelCurriedCall
+  )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 collectInternalEitherCallTargets
@@ -65,51 +70,69 @@ collectTargetStmt eligible curried acc = case _ of
 
 collectTargetExpr
   :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> Set JsIdent -> JsExpr -> Set JsIdent
-collectTargetExpr eligible curried acc = case _ of
-  JsCall (JsVar (Qualified Nothing id)) args ->
-    let
-      acc1 = case Map.lookup id eligible of
-        Just info | Array.length args == info.arity -> Set.insert id acc
-        _ -> case Map.lookup id curried of
+collectTargetExpr eligible curried acc expr = case matchDirectOrCurriedCall eligible curried expr of
+  Just { calleeId, info, args } ->
+    foldl
+      (\a (Tuple idx arg) -> collectTargetArg eligible curried info idx a arg)
+      (Set.insert calleeId acc)
+      (Array.mapWithIndex Tuple args)
+  Nothing -> case expr of
+    JsCall (JsVar (Qualified Nothing id)) args ->
+      let
+        acc1 = case Map.lookup id curried of
           Just ci | Map.member ci.targetId eligible -> Set.insert ci.targetId acc
           _ -> acc
-    in
-      case Map.lookup id eligible of
-        Just info -> foldl
-          ( \a (Tuple idx el) -> case el of
-              JsArrayVal (JsVar (Qualified Nothing argId))
-                | Set.member idx info.cbParams && Map.member argId eligible ->
-                    Set.insert argId a
-              _ -> collectTargetExpr eligible curried a (arrExpr el)
-          )
-          acc1
-          (Array.mapWithIndex Tuple args)
-        Nothing -> foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc1 args
-  JsRuntimeCall _ args -> foldl (collectTargetExpr eligible curried) acc args
-  JsArray elems -> foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc elems
-  JsObject elems -> foldl (\a el -> collectTargetExpr eligible curried a (objExpr el)) acc elems
-  JsProp e _ -> collectTargetExpr eligible curried acc e
-  JsIndex a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a) b
-  JsCall fn args ->
-    foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el))
-      (collectTargetExpr eligible curried acc fn)
-      args
-  JsNew fn args ->
-    foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el))
-      (collectTargetExpr eligible curried acc fn)
-      args
-  JsArrow _ b -> foldl (collectTargetStmt eligible curried) acc b
-  JsUnary _ e -> collectTargetExpr eligible curried acc e
-  JsBinary _ a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a) b
-  JsTernary c t f ->
-    collectTargetExpr eligible curried
-      (collectTargetExpr eligible curried (collectTargetExpr eligible curried acc c) t)
-      f
-  JsAssign a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a) b
-  JsSeq es -> foldl (collectTargetExpr eligible curried) acc es
-  JsPure e -> collectTargetExpr eligible curried acc e
-  JsComment _ e -> collectTargetExpr eligible curried acc e
-  _ -> acc
+      in
+        foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc1 args
+    JsRuntimeCall _ args -> foldl (collectTargetExpr eligible curried) acc args
+    JsArray elems -> foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc elems
+    JsObject elems -> foldl (\a el -> collectTargetExpr eligible curried a (objExpr el)) acc elems
+    JsProp e _ -> collectTargetExpr eligible curried acc e
+    JsIndex a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a) b
+    JsCall fn args ->
+      foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el))
+        (collectTargetExpr eligible curried acc fn)
+        args
+    JsNew fn args ->
+      foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el))
+        (collectTargetExpr eligible curried acc fn)
+        args
+    JsArrow _ b -> foldl (collectTargetStmt eligible curried) acc b
+    JsUnary _ e -> collectTargetExpr eligible curried acc e
+    JsBinary _ a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a)
+      b
+    JsTernary c t f ->
+      collectTargetExpr eligible curried
+        (collectTargetExpr eligible curried (collectTargetExpr eligible curried acc c) t)
+        f
+    JsAssign a b -> collectTargetExpr eligible curried (collectTargetExpr eligible curried acc a) b
+    JsSeq es -> foldl (collectTargetExpr eligible curried) acc es
+    JsPure e -> collectTargetExpr eligible curried acc e
+    JsComment _ e -> collectTargetExpr eligible curried acc e
+    _ -> acc
+
+collectTargetArg
+  :: Map JsIdent FnInfo
+  -> Map JsIdent CurriedInfo
+  -> FnInfo
+  -> Int
+  -> Set JsIdent
+  -> JsExpr
+  -> Set JsIdent
+collectTargetArg eligible curried info idx acc arg = case Map.lookup idx info.cbParams of
+  Just expectedArity -> case arg of
+    JsVar (Qualified Nothing argId)
+      | expectedArity == 1 && Map.member argId eligible -> Set.insert argId acc
+    _ -> case peelCurriedCall curried arg of
+      Just part
+        | part.arity - Array.length part.args == expectedArity
+        , Just ti <- Map.lookup part.targetId eligible ->
+            foldl
+              (\a (Tuple pIdx pArg) -> collectTargetArg eligible curried ti pIdx a pArg)
+              (Set.insert part.targetId acc)
+              (Array.mapWithIndex Tuple part.args)
+      _ -> collectTargetExpr eligible curried acc arg
+  Nothing -> collectTargetExpr eligible curried acc arg
 
 arrExpr :: JsArrayElem -> JsExpr
 arrExpr = case _ of

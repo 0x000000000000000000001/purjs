@@ -9,6 +9,7 @@ module Purjs.JsPass.Pipeline
 import Prelude
 
 import Purjs.JsAst (JsStmt)
+import Purjs.JsPass.CtorRewrap as CtorRewrap
 import Purjs.JsPass.DeadLocal as DeadLocal
 import Purjs.JsPass.EitherUnbox as EitherUnbox
 import Purjs.JsPass.IifeSimplify as IifeSimplify
@@ -23,10 +24,13 @@ optimizeDecls :: Array JsStmt -> Array JsStmt
 optimizeDecls =
   LoopClean.run
     <<< DeadLocal.run
+    <<< IifeSimplify.run
     <<< ProductDeforest.run
     <<< IifeSimplify.run
     <<< MaybeDeforest.run
+    <<< CtorRewrap.run
     <<< EitherUnbox.run
+    <<< CtorRewrap.run
     <<< LoopClean.run
     <<< ScalarInduction.run
     <<< TcoRecordOpt.run
