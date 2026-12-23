@@ -18,11 +18,11 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsArrayElem(..)
-  , JsBinaryOp(..)
+  ( JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
   , JsStmt(..)
@@ -88,10 +88,12 @@ stmtsToExpr stmts = case Array.uncons stmts of
   Just { head: JsReturn (Just e), tail: [] } -> Just e
   Just { head: JsConst bs, tail }
     | [ Tuple id rhs ] <- NonEmptyArray.toArray bs
-    , not (Set.member id (localRefsInExpr rhs))
+    , rhsRefs <- localRefsInExpr rhs
+    , not (Set.member id rhsRefs)
+    , Set.isEmpty (Set.intersection rhsRefs (declaredInStmts tail))
     , isSimpleAtom rhs || (countLocalRefsStmts id tail == 1 && isPureExpr rhs) -> do
         inner <- stmtsToExpr tail
-        if Set.isEmpty (Set.intersection (localRefsInExpr rhs) (allBoundInExpr inner)) then
+        if Set.isEmpty (Set.intersection rhsRefs (allBoundInExpr inner)) then
           Just (substExpr id rhs inner)
         else Nothing
   Just { head: JsIf (JsBool true) t _, tail: [] } -> stmtsToExpr t
@@ -176,8 +178,8 @@ spliceIntoAcc forbidden acc body =
     }
 
 spliceInitIntoAcc
-  :: Set.Set JsIdent
-  -> Set.Set JsIdent
+  :: Set JsIdent
+  -> Set JsIdent
   -> FlattenAcc
   -> Array JsStmt
   -> JsExpr
@@ -304,57 +306,52 @@ inlineTailLocalCalls stmts =
         | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs
         , fnId == callId
         , countLocalRefsStmts fnId body == 0
-        , Just argExprs <- extractPlainArgs args
+        , Just argExprs <- BetaReduce.extractPlainArgs args
         , Array.length params == Array.length argExprs ->
             let
               prefix = Array.take (n - 2) stmts
               argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
-              outerDecls = Set.unions [ declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
-              outerUsed = Set.unions
-                [ outerDecls
-                , allDeclaredInStmts prefix
-                , localRefsInStmts prefix
-                , allDeclaredInStmts body
-                , localRefsInStmts body
-                , Set.fromFoldable params
-                ]
-              bound = bindParams outerDecls outerUsed params argExprs body
             in
-              prefix <> bound
+              if countLocalRefsStmts fnId prefix > 0 || Set.member fnId argRefs then stmts
+              else
+                let
+                  outerDecls = Set.unions
+                    [ declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
+                  outerUsed = Set.unions
+                    [ outerDecls
+                    , allDeclaredInStmts prefix
+                    , localRefsInStmts prefix
+                    , allDeclaredInStmts body
+                    , localRefsInStmts body
+                    , Set.fromFoldable params
+                    ]
+                in
+                  prefix <> bindTailParams outerDecls outerUsed params argExprs body
       _, _ -> stmts
-  where
-  extractPlainArgs elems =
-    let
-      vals = Array.mapMaybe
-        ( case _ of
-            JsArrayVal e -> Just e
-            JsArraySpread _ -> Nothing
-        )
-        elems
-    in
-      if Array.length vals == Array.length elems then Just vals else Nothing
 
-  bindParams decls0 used0 params argExprs body0 =
-    let
-      step acc (Tuple p arg) =
-        let
-          Tuple p' body' =
-            if not (Set.member p acc.decls) then Tuple p acc.body
-            else
-              let
-                fresh = pickFresh acc.used (identToString p <> "$i")
-              in
-                Tuple fresh (substStmts p (JsVar (Qualified Nothing fresh)) acc.body)
-        in
-          { decls: Set.insert p' acc.decls
-          , used: Set.insert p' acc.used
-          , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p' arg)))
-          , body: body'
-          }
-      paramRes = foldl step { decls: decls0, used: used0, binds: [], body: body0 }
-        (Array.zip params argExprs)
-    in
-      paramRes.binds <> renameCollidingDecls paramRes.decls paramRes.used paramRes.body
+bindTailParams
+  :: Set JsIdent -> Set JsIdent -> Array JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
+bindTailParams decls0 used0 params argExprs body0 =
+  let
+    step acc (Tuple p arg) =
+      let
+        Tuple p' body' =
+          if not (Set.member p acc.decls) then Tuple p acc.body
+          else
+            let
+              fresh = pickFresh acc.used (identToString p <> "$i")
+            in
+              Tuple fresh (substStmts p (JsVar (Qualified Nothing fresh)) acc.body)
+      in
+        { decls: Set.insert p' acc.decls
+        , used: Set.insert p' acc.used
+        , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p' arg)))
+        , body: body'
+        }
+    paramRes = foldl step { decls: decls0, used: used0, binds: [], body: body0 }
+      (Array.zip params argExprs)
+  in
+    paramRes.binds <> renameCollidingDecls paramRes.decls paramRes.used paramRes.body
 
 -- | Strip an optional trailing return from a statement-position IIFE body if
 -- | there are no early returns anywhere before the final statement.

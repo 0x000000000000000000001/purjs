@@ -14,12 +14,11 @@ module Purjs.JsPass.Scope
 import Prelude
 
 import Data.Array as Array
-import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst)
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsExpr(..)
@@ -187,49 +186,49 @@ renameCollidingInitAndExpr forbidden used0 init0 expr0 =
         { init: res.init, expr: res.expr }
 
 -- | Rename a top-level `const`/`let` binder `oldId` -> `newId` in a block and
--- | all non-shadowed references following its declaration.
+-- | all non-shadowed references throughout the block (including earlier
+-- | closures and its own RHS, matching JavaScript block-level lexical scoping).
 renameTopDecl :: JsIdent -> JsIdent -> Array JsStmt -> Array JsStmt
-renameTopDecl oldId newId = go 0 []
+renameTopDecl oldId newId = map rwStmt
   where
   repl = JsVar (Qualified Nothing newId)
 
-  go ix acc stmts = case Array.index stmts ix of
-    Nothing -> acc
-    Just stmt -> case stmt of
-      JsConst bs | Array.any (\(Tuple id _) -> id == oldId) (NonEmptyArray.toArray bs) ->
-        let
-          rewritten = foldl
-            ( \a (Tuple id e) ->
-                let
-                  e' = if a.seen then substExpr oldId repl e else e
-                  id' = if id == oldId then newId else id
-                in
-                  { seen: a.seen || id == oldId, items: Array.snoc a.items (Tuple id' e') }
-            )
-            { seen: false, items: [] }
-            (NonEmptyArray.toArray bs)
-          stmt' = case NonEmptyArray.fromArray rewritten.items of
-            Just ne -> JsConst ne
-            Nothing -> stmt
-          tail' = substStmts oldId repl (Array.drop (ix + 1) stmts)
-        in
-          Array.snoc acc stmt' <> tail'
-      JsLet bs | Array.any (\(Tuple id _) -> id == oldId) (NonEmptyArray.toArray bs) ->
-        let
-          rewritten = foldl
-            ( \a (Tuple id mb) ->
-                let
-                  mb' = if a.seen then map (substExpr oldId repl) mb else mb
-                  id' = if id == oldId then newId else id
-                in
-                  { seen: a.seen || id == oldId, items: Array.snoc a.items (Tuple id' mb') }
-            )
-            { seen: false, items: [] }
-            (NonEmptyArray.toArray bs)
-          stmt' = case NonEmptyArray.fromArray rewritten.items of
-            Just ne -> JsLet ne
-            Nothing -> stmt
-          tail' = substStmts oldId repl (Array.drop (ix + 1) stmts)
-        in
-          Array.snoc acc stmt' <> tail'
-      _ -> go (ix + 1) (Array.snoc acc stmt) stmts
+  rwStmt = case _ of
+    JsConst bs ->
+      JsConst $ map
+        (\(Tuple id e) -> Tuple (if id == oldId then newId else id) (substExpr oldId repl e))
+        bs
+    JsLet bs ->
+      JsLet $ map
+        ( \(Tuple id mb) ->
+            Tuple (if id == oldId then newId else id) (map (substExpr oldId repl) mb)
+        )
+        bs
+    JsExprStmt e -> JsExprStmt (substExpr oldId repl e)
+    JsReturn mb -> JsReturn (map (substExpr oldId repl) mb)
+    JsIf c t f ->
+      JsIf (substExpr oldId repl c) (substStmts oldId repl t) (substStmts oldId repl f)
+    JsWhile c b ->
+      JsWhile (substExpr oldId repl c) (substStmts oldId repl b)
+    JsFor r ->
+      let
+        initE' = substExpr oldId repl r.initExpr
+        endId' = map (\(Tuple id e) -> Tuple id (substExpr oldId repl e)) r.endIdent
+        shadowed = r.initIdent == oldId || (map fst r.endIdent == Just oldId)
+      in
+        if shadowed then JsFor r { initExpr = initE', endIdent = endId' }
+        else JsFor r
+          { initExpr = initE'
+          , endIdent = endId'
+          , cond = substExpr oldId repl r.cond
+          , step = substExpr oldId repl r.step
+          , body = substStmts oldId repl r.body
+          }
+    JsForIn r ->
+      let
+        objE' = substExpr oldId repl r.objExpr
+        body' = if r.keyIdent == oldId then r.body else substStmts oldId repl r.body
+      in
+        JsForIn r { objExpr = objE', body = body' }
+    JsContinue -> JsContinue
+    JsBreak -> JsBreak

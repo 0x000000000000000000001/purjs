@@ -41,7 +41,7 @@ import Purjs.JsPass.AstUtil
   , substStmts
   )
 import Purjs.JsPass.EitherUnbox.Uses (CurriedInfo, mkIsLeft, peelCurriedCall)
-import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
+import Purjs.JsPass.Scope (allBoundInStmts, pickFresh, renameTopDecl)
 import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -58,11 +58,11 @@ inlineCurriedPartialAliases curried
           | ix >= len = acc
           | otherwise = case A.index stmts ix of
               Nothing -> acc
-              Just stmt -> case matchAlias stmt (ix + 1) stmts of
+              Just stmt -> case matchAlias acc stmt (ix + 1) stmts of
                 Just rewritten -> acc <> rewriteBlock rewritten
                 Nothing -> go (ix + 1) (A.snoc acc stmt)
 
-      matchAlias stmt nextIx stmts = case stmt of
+      matchAlias prefix stmt nextIx stmts = case stmt of
         JsConst bs
           | [ Tuple id rhs ] <- NEA.toArray bs
           , Just part <- peelCurriedCall curried rhs
@@ -71,7 +71,8 @@ inlineCurriedPartialAliases curried
                 rest = A.drop nextIx stmts
               in
                 if
-                  countLocalRefsStmts id rest == 1
+                  countLocalRefsStmts id prefix == 0
+                    && countLocalRefsStmts id rest == 1
                     && not (usedInLoopOrArrow id rest)
                     && Set.isEmpty (Set.intersection (allBoundInStmts rest) (localRefsInExpr rhs)) then
                   Just (substStmts id rhs rest)
@@ -237,28 +238,6 @@ freshenTopDecls outerNames stmts =
           (Set.toUnfoldable clashes :: Array JsIdent)
       in
         res.stmts
-
-renameTopDecl :: JsIdent -> JsIdent -> Array JsStmt -> Array JsStmt
-renameTopDecl oldId newId = go 0 []
-  where
-  go ix acc stmts
-    | ix >= A.length stmts = acc
-    | otherwise = case A.index stmts ix of
-        Nothing -> acc
-        Just stmt -> case stmt of
-          JsConst bs | [ Tuple id rhs ] <- NEA.toArray bs, id == oldId ->
-            let
-              decl' = JsConst (NEA.singleton (Tuple newId rhs))
-              rest' = substStmts oldId (JsVar (Qualified Nothing newId)) (A.drop (ix + 1) stmts)
-            in
-              acc <> [ decl' ] <> rest'
-          JsLet bs | [ Tuple id mb ] <- NEA.toArray bs, id == oldId ->
-            let
-              decl' = JsLet (NEA.singleton (Tuple newId mb))
-              rest' = substStmts oldId (JsVar (Qualified Nothing newId)) (A.drop (ix + 1) stmts)
-            in
-              acc <> [ decl' ] <> rest'
-          _ -> go (ix + 1) (A.snoc acc stmt) stmts
 
 -- | Sink a single-use `const x = eligibleCall(...)` into an immediately
 -- | following `const y = (() => { ... })()` IIFE when `x` is only used inside

@@ -254,84 +254,47 @@ endsWithControlTransfer stmts = case Array.last stmts of
   _ -> false
 
 substStmts :: JsIdent -> JsExpr -> Array JsStmt -> Array JsStmt
-substStmts target replacement stmts = (foldl step { active: true, out: [] } stmts).out
+substStmts target replacement stmts =
+  if Set.member target (declaredInStmts stmts) then stmts
+  else map substStmt stmts
   where
-  step acc stmt
-    | not acc.active = acc { out = Array.snoc acc.out stmt }
-    | otherwise = case stmt of
-        JsConst bs ->
-          let
-            res = foldl
-              ( \a (Tuple id e) ->
-                  let
-                    e' = if a.active then substExpr target replacement e else e
-                    active' = a.active && id /= target
-                  in
-                    { active: active', items: Array.snoc a.items (Tuple id e') }
-              )
-              { active: true, items: [] }
-              (NonEmptyArray.toArray bs)
-          in
-            case NonEmptyArray.fromArray res.items of
-              Just bs' -> { active: res.active, out: Array.snoc acc.out (JsConst bs') }
-              Nothing -> acc
-        JsLet bs ->
-          let
-            res = foldl
-              ( \a (Tuple id mb) ->
-                  let
-                    mb' = if a.active then map (substExpr target replacement) mb else mb
-                    active' = a.active && id /= target
-                  in
-                    { active: active', items: Array.snoc a.items (Tuple id mb') }
-              )
-              { active: true, items: [] }
-              (NonEmptyArray.toArray bs)
-          in
-            case NonEmptyArray.fromArray res.items of
-              Just bs' -> { active: res.active, out: Array.snoc acc.out (JsLet bs') }
-              Nothing -> acc
-        JsExprStmt e ->
-          acc { out = Array.snoc acc.out (JsExprStmt (substExpr target replacement e)) }
-        JsReturn mb ->
-          acc { out = Array.snoc acc.out (JsReturn (map (substExpr target replacement) mb)) }
-        JsIf c t f ->
-          acc
-            { out = Array.snoc acc.out
-                ( JsIf (substExpr target replacement c)
-                    (substStmts target replacement t)
-                    (substStmts target replacement f)
-                )
-            }
-        JsWhile c b ->
-          acc
-            { out = Array.snoc acc.out
-                (JsWhile (substExpr target replacement c) (substStmts target replacement b))
-            }
-        JsFor r ->
-          let
-            initE' = substExpr target replacement r.initExpr
-            endId' = map (\(Tuple id e) -> Tuple id (substExpr target replacement e)) r.endIdent
-            shadowed = r.initIdent == target || (map fst r.endIdent == Just target)
-            r' =
-              if shadowed then r { initExpr = initE', endIdent = endId' }
-              else r
-                { initExpr = initE'
-                , endIdent = endId'
-                , cond = substExpr target replacement r.cond
-                , step = substExpr target replacement r.step
-                , body = substStmts target replacement r.body
-                }
-          in
-            acc { out = Array.snoc acc.out (JsFor r') }
-        JsForIn r ->
-          let
-            objE' = substExpr target replacement r.objExpr
-            body' = if r.keyIdent == target then r.body else substStmts target replacement r.body
-          in
-            acc { out = Array.snoc acc.out (JsForIn r { objExpr = objE', body = body' }) }
-        JsContinue -> acc { out = Array.snoc acc.out JsContinue }
-        JsBreak -> acc { out = Array.snoc acc.out JsBreak }
+  substStmt = case _ of
+    JsConst bs ->
+      JsConst (map (\(Tuple id e) -> Tuple id (substExpr target replacement e)) bs)
+    JsLet bs ->
+      JsLet (map (\(Tuple id mb) -> Tuple id (map (substExpr target replacement) mb)) bs)
+    JsExprStmt e ->
+      JsExprStmt (substExpr target replacement e)
+    JsReturn mb ->
+      JsReturn (map (substExpr target replacement) mb)
+    JsIf c t f ->
+      JsIf (substExpr target replacement c)
+        (substStmts target replacement t)
+        (substStmts target replacement f)
+    JsWhile c b ->
+      JsWhile (substExpr target replacement c) (substStmts target replacement b)
+    JsFor r ->
+      let
+        initE' = substExpr target replacement r.initExpr
+        endId' = map (\(Tuple id e) -> Tuple id (substExpr target replacement e)) r.endIdent
+        shadowed = r.initIdent == target || (map fst r.endIdent == Just target)
+      in
+        if shadowed then JsFor r { initExpr = initE', endIdent = endId' }
+        else JsFor r
+          { initExpr = initE'
+          , endIdent = endId'
+          , cond = substExpr target replacement r.cond
+          , step = substExpr target replacement r.step
+          , body = substStmts target replacement r.body
+          }
+    JsForIn r ->
+      let
+        objE' = substExpr target replacement r.objExpr
+        body' = if r.keyIdent == target then r.body else substStmts target replacement r.body
+      in
+        JsForIn r { objExpr = objE', body = body' }
+    JsContinue -> JsContinue
+    JsBreak -> JsBreak
 
 substExpr :: JsIdent -> JsExpr -> JsExpr -> JsExpr
 substExpr target replacement = go

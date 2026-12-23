@@ -35,6 +35,7 @@ import Purjs.JsPass.AstUtil
   ( isPureExpr
   , isSimpleAtom
   , localRefsInExpr
+  , localRefsInStmt
   , localRefsInStmts
   , mapBlocksBottomUp
   , mapExprsBottomUp
@@ -50,43 +51,54 @@ run = step <<< step
   step = mapExprsBottomUp simplifyObjSpreads <<< mapBlocksBottomUp false rewriteBlock
 
 rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts = go 0 []
+rewriteBlock stmts =
+  if not (Array.any isCandidateConst stmts) then stmts
+  else go 0 [] Set.empty
   where
   len = Array.length stmts
 
-  go ix acc
+  go ix acc accRefs
     | ix >= len = acc
     | otherwise = case Array.index stmts ix of
         Nothing -> acc
-        Just stmt
-          | not (isCandidateConst stmt) -> go (ix + 1) (Array.snoc acc stmt)
-          | otherwise ->
-              let
-                rest = Array.drop (ix + 1) stmts
-                ops =
-                  { onlySafe: onlySafeFieldReads false
-                  , countReads: countFieldReads
-                  , rewriteReads: rewriteFieldReads false
-                  }
-                mbRewritten =
-                  matchPureObjSpreadAlias stmt rest
-                    <|> matchTernaryRecordScalarize ops stmt rest
-                    <|> tryDeforestProduct stmt rest
-              in
-                case mbRewritten of
-                  Just rewritten -> acc <> rewriteBlock rewritten
-                  Nothing -> go (ix + 1) (Array.snoc acc stmt)
+        Just stmt -> case candidateConstId stmt of
+          Nothing -> go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+          Just id
+            | Set.member id accRefs ->
+                go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+            | otherwise ->
+                let
+                  rest = Array.drop (ix + 1) stmts
+                  ops =
+                    { onlySafe: onlySafeFieldReads false
+                    , countReads: countFieldReads
+                    , rewriteReads: rewriteFieldReads false
+                    }
+                  mbRewritten =
+                    matchPureObjSpreadAlias stmt rest
+                      <|> matchTernaryRecordScalarize ops stmt rest
+                      <|> tryDeforestProduct stmt rest
+                in
+                  case mbRewritten of
+                    Just rewritten -> acc <> rewriteBlock rewritten
+                    Nothing ->
+                      go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
 
 isCandidateConst :: JsStmt -> Boolean
-isCandidateConst = case _ of
-  JsConst bs | [ Tuple _ rhs ] <- NonEmptyArray.toArray bs -> case rhs of
-    JsObject _ -> true
-    JsTernary _ (JsObject _) _ -> true
-    JsTernary _ _ (JsObject _) -> true
-    JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args ->
-      SCU.take 1 ctorName == "$" && not (Array.null args)
-    _ -> false
-  _ -> false
+isCandidateConst stmt = case candidateConstId stmt of
+  Just _ -> true
+  Nothing -> false
+
+candidateConstId :: JsStmt -> Maybe JsIdent
+candidateConstId = case _ of
+  JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs -> case rhs of
+    JsObject _ -> Just id
+    JsTernary _ (JsObject _) _ -> Just id
+    JsTernary _ _ (JsObject _) -> Just id
+    JsCall (JsVar (Qualified _ (JsGenIdent ctorName))) args
+      | SCU.take 1 ctorName == "$" && not (Array.null args) -> Just id
+    _ -> Nothing
+  _ -> Nothing
 
 tryDeforestProduct :: JsStmt -> Array JsStmt -> Maybe (Array JsStmt)
 tryDeforestProduct stmt rest = case matchProductBind stmt of

@@ -100,7 +100,8 @@ tryRewriteConstCtorBind rewriteBlock stmts ix = do
     _ -> Nothing
   stmt1 <- Array.index stmts (ix + 1)
   Tuple tag1 body1 <- matchTagIf tmpId stmt1
-  case Array.index stmts (ix + 2) >>= matchTagIf tmpId of
+  if countLocalRefsStmts tmpId (Array.take ix stmts) > 0 then Nothing
+  else case Array.index stmts (ix + 2) >>= matchTagIf tmpId of
     Just (Tuple tag2 body2) ->
       let
         restStart = ix + 3
@@ -110,7 +111,10 @@ tryRewriteConstCtorBind rewriteBlock stmts ix = do
         afterIdx = if hasFail then restStart + 1 else restStart
         restStmts = Array.drop afterIdx stmts
       in
-        if countLocalRefsStmts tmpId restStmts > 0 then Nothing
+        if
+          countLocalRefsStmts tmpId restStmts > 0 || countLocalRefsStmts tmpId (Array.take ix stmts)
+            > 0 then
+          Nothing
         else if not (endsWithControlTransfer body1 && endsWithControlTransfer body2) && hasFail then
           Nothing
         else do
@@ -168,7 +172,8 @@ tryRewriteConstTagTernary constTags rewriteBlock stmts ix = do
       _ -> false
     afterIdx = if hasTrailingFail then restStart + 1 else restStart
     restStmts = Array.drop afterIdx stmts
-  if countLocalRefsStmts tmpId restStmts > 0 then Nothing
+  if countLocalRefsStmts tmpId restStmts > 0 || countLocalRefsStmts tmpId (Array.take ix stmts) > 0 then
+    Nothing
   else if not (endsWithControlTransfer body1 && endsWithControlTransfer body2) then Nothing
   else do
     Tuple bodyCtor0 bodyOther <-
@@ -258,6 +263,7 @@ tryRewriteIifeChain constTags rewriteBlock stmts ix = do
           in
             if
               countLocalRefsStmts tmpId restStmts > 0
+                || countLocalRefsStmts tmpId (Array.take ix stmts) > 0
                 || countLocalRefsStmts tmpId iifeBody == 0
                 || Set.member tmpId iifeBound
                 || not (Set.isEmpty (Set.intersection rhsRefs iifeBound)) then Nothing

@@ -6,6 +6,7 @@
 -- | allocate zero closures.
 module Purjs.JsPass.IifeSimplify.BetaReduce
   ( run
+  , extractPlainArgs
   ) where
 
 import Prelude

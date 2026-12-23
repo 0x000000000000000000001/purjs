@@ -769,20 +769,20 @@ emitSharedOutputs
   :: GenerateConfig -> Boolean -> Boolean -> Array ModuleOutcome -> Effect Unit
 emitSharedOutputs cfg emitModular emitBundle outcomes = do
   let
+    outDir = cfg.options.outputDir
     allHelpers = foldl (\acc o -> Set.union acc o.runtimeHelpers) Set.empty outcomes
-  when (emitModular && not (Set.isEmpty allHelpers)) do
-    mkdirAndWriteIfChanged cfg.options.outputDir
-      (joinPath cfg.options.outputDir RN.runtimeModuleFile)
-      (printRuntime allHelpers)
   when emitModular do
+    mkdirAndWriteIfChanged outDir (joinPath outDir "package.json") "{\"type\":\"module\"}\n"
+    unless (Set.isEmpty allHelpers) $
+      mkdirAndWriteIfChanged outDir (joinPath outDir RN.runtimeModuleFile) (printRuntime allHelpers)
     for_ cfg.targetMains \mn -> do
-      let modDir = joinPath cfg.options.outputDir mn
+      let modDir = joinPath outDir mn
       mkdirAndWriteIfChanged modDir (joinPath modDir "main.mjs") (printEntrypoint mn)
   when emitBundle do
     let blocks = Array.mapMaybe _.bundleBlock outcomes
     Profile.measureEffect cfg.profile "bundle" "" do
       for_ cfg.targetMains \mn -> do
-        let modDir = joinPath cfg.options.outputDir mn
+        let modDir = joinPath outDir mn
         mkdirAndWriteIfChanged modDir (joinPath modDir "main.bundle.mjs")
           (printBundleFromBlocks (ModuleName mn) blocks)
 
