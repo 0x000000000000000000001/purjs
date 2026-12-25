@@ -213,8 +213,8 @@ onlySafeFieldReads allowNothing target fieldMap = all checkStmt
         && all checkStmt r.body
     JsForIn r ->
       checkExpr r.objExpr && (r.keyIdent == target || all checkStmt r.body)
-    JsContinue -> true
-    JsBreak -> true
+    JsLabeled _ b -> all checkStmt b
+    _ -> true
 
   checkExpr = case _ of
     JsAssign (JsProp (JsVar (Qualified Nothing id)) _) _ | id == target -> false
@@ -278,8 +278,8 @@ countFieldReads target = foldl countStmt Map.empty
       merge acc $
         merge (countExpr r.objExpr)
           (if r.keyIdent == target then Map.empty else countFieldReads target r.body)
-    JsContinue -> acc
-    JsBreak -> acc
+    JsLabeled _ b -> merge acc (countFieldReads target b)
+    _ -> acc
 
   countExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop | id == target ->
@@ -331,8 +331,8 @@ rewriteFieldReads allowNothing target repl = map rwStmt
       { objExpr = rwExpr r.objExpr
       , body = if r.keyIdent == target then r.body else map rwStmt r.body
       }
-    JsContinue -> JsContinue
-    JsBreak -> JsBreak
+    JsLabeled l b -> JsLabeled l (map rwStmt b)
+    other -> other
 
   rwExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop

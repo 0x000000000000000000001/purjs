@@ -15,7 +15,6 @@ import Prelude
 
 import Data.Array as Array
 import Data.Char (toCharCode)
-import Data.Foldable (all)
 import Data.Int (toStringAs, hexadecimal)
 import Data.Maybe (Maybe(..))
 import Data.Number (isFinite, isNaN)
@@ -49,28 +48,30 @@ escapeIdent str
   | otherwise = escapeSpecial str
 
 escapeSpecial :: String -> String
-escapeSpecial str =
-  let
-    chars = SCU.toCharArray str
-  in
-    case Array.uncons chars of
-      Nothing -> "$$empty"
-      Just { head, tail } ->
-        escapeStart head <> String.joinWith "" (map escapePart tail)
-  where
-  escapeStart c
-    | isAsciiIdentStart c = SCU.singleton c
-    | otherwise = escapeChar c
+escapeSpecial str
+  | isSimpleJsIdent str = str
+  | otherwise =
+      let
+        chars = SCU.toCharArray str
+      in
+        case Array.uncons chars of
+          Nothing -> "$$empty"
+          Just { head, tail } ->
+            escapeStart head <> String.joinWith "" (map escapePart tail)
+      where
+      escapeStart c
+        | isAsciiIdentStart c = SCU.singleton c
+        | otherwise = escapeChar c
 
-  escapePart c
-    | isAsciiIdentPart c = SCU.singleton c
-    | otherwise = escapeChar c
+      escapePart c
+        | isAsciiIdentPart c = SCU.singleton c
+        | otherwise = escapeChar c
 
-  escapeChar c = case c of
-    '\'' -> "$p"
-    '.' -> "$d"
-    '-' -> "$m"
-    _ -> "$x" <> toStringAs hexadecimal (toCharCode c)
+      escapeChar c = case c of
+        '\'' -> "$p"
+        '.' -> "$d"
+        '-' -> "$m"
+        _ -> "$x" <> toStringAs hexadecimal (toCharCode c)
 
 isAsciiIdentStart :: Char -> Boolean
 isAsciiIdentStart c =
@@ -90,9 +91,9 @@ isAsciiIdentPart c =
     isAsciiIdentStart c || (code >= 48 && code <= 57)
 
 isSimpleJsIdent :: String -> Boolean
-isSimpleJsIdent s = case Array.uncons (SCU.toCharArray s) of
-  Nothing -> false
-  Just { head, tail } -> isAsciiIdentStart head && all isAsciiIdentPart tail
+isSimpleJsIdent s = case SCU.charAt 0 s of
+  Just c0 | isAsciiIdentStart c0 -> SCU.countPrefix isAsciiIdentPart s == SCU.length s
+  _ -> false
 
 -- | Returns Nothing if property can be accessed with dot notation (`a.prop`),
 -- | or Just a quoted JS string literal if bracket notation (`a["prop"]`) is needed.
@@ -101,35 +102,45 @@ escapeProp prop
   | isSimpleJsIdent prop = Nothing
   | otherwise = Just (escapeString prop)
 
+isCleanJsStringChar :: Char -> Boolean
+isCleanJsStringChar c =
+  let
+    code = toCharCode c
+  in
+    code >= 32 && c /= '\\' && c /= '"' && code /= 0x2028 && code /= 0x2029
+      && (code < 0xD800 || code > 0xDFFF)
+
 -- | Encode a PureScript string as an exact double-quoted JS string literal.
 escapeString :: String -> String
-escapeString str =
-  "\"" <> String.joinWith "" (map escapeUnit (SCU.toCharArray str)) <> "\""
-  where
-  escapeUnit c =
-    let
-      code = toCharCode c
-    in
-      case c of
-        '\\' -> "\\\\"
-        '"' -> "\\\""
-        '\n' -> "\\n"
-        '\r' -> "\\r"
-        '\t' -> "\\t"
-        _
-          | code == 8 -> "\\b"
-          | code == 12 -> "\\f"
-          | code < 32 || code == 0x2028 || code == 0x2029 || (code >= 0xD800 && code <= 0xDFFF) ->
-              "\\u" <> padHex4 (toStringAs hexadecimal code)
-          | otherwise -> SCU.singleton c
+escapeString str
+  | SCU.countPrefix isCleanJsStringChar str == SCU.length str = "\"" <> str <> "\""
+  | otherwise =
+      "\"" <> String.joinWith "" (map escapeUnit (SCU.toCharArray str)) <> "\""
+      where
+      escapeUnit c =
+        let
+          code = toCharCode c
+        in
+          case c of
+            '\\' -> "\\\\"
+            '"' -> "\\\""
+            '\n' -> "\\n"
+            '\r' -> "\\r"
+            '\t' -> "\\t"
+            _
+              | code == 8 -> "\\b"
+              | code == 12 -> "\\f"
+              | code < 32 || code == 0x2028 || code == 0x2029 || (code >= 0xD800 && code <= 0xDFFF) ->
+                  "\\u" <> padHex4 (toStringAs hexadecimal code)
+              | otherwise -> SCU.singleton c
 
-  padHex4 h =
-    case SCU.length h of
-      0 -> "0000"
-      1 -> "000" <> h
-      2 -> "00" <> h
-      3 -> "0" <> h
-      _ -> h
+      padHex4 h =
+        case SCU.length h of
+          0 -> "0000"
+          1 -> "000" <> h
+          2 -> "00" <> h
+          3 -> "0" <> h
+          _ -> h
 
 -- | Format an IEEE-754 Number preserving NaN, Infinity, -Infinity, and -0.
 formatNumber :: Number -> String

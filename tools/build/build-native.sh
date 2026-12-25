@@ -23,13 +23,18 @@ WORK="${PURJS_NATIVE_WORK:-/tmp/purjs-rust-native-build}"
 OUT_BIN="${PURJS_NATIVE_OUTPUT:-$ROOT/bin/purjs-native}"
 if [[ -z "${PURJS_NATIVE_LTO:-}" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    LTO_MODE="off"
+    if [[ -x "$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/ld64.lld" ]]; then
+      LTO_MODE="thin"
+    else
+      LTO_MODE="off"
+    fi
   else
     LTO_MODE="thin"
   fi
 else
   LTO_MODE="$PURJS_NATIVE_LTO"
 fi
+PGO_PROFILE="${PURJS_PGO_PROFILE:-}"
 TARGET="${PURJS_NATIVE_TARGET:-}"
 PROFILE_FLAG=""
 KEEP_WORKSPACE=0
@@ -60,8 +65,11 @@ while [[ $# -gt 0 ]]; do
     --output)
       [[ $# -ge 2 ]] || { echo "Error: --output requires a path" >&2; exit 1; }
       OUT_BIN="$2"; shift 2 ;;
+    --pgo-profile)
+      [[ $# -ge 2 ]] || { echo "Error: --pgo-profile requires a path" >&2; exit 1; }
+      PGO_PROFILE="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: build-native.sh [--dev] [--keep-workspace] [--rust-only] [--target <platform|triple>] [--output <path>]"
+      echo "Usage: build-native.sh [--dev] [--keep-workspace] [--rust-only] [--target <platform|triple>] [--pgo-profile <profdata>] [--output <path>]"
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
@@ -141,7 +149,7 @@ cp "$ROOT/Cargo.toml" "$WORK/Cargo.toml"
 } > "$WORK/spago.yaml"
 
 echo "=== Building purjs-native (mu + pbo + purjs -> Rust) ==="
-flags=(--rust-only --output "$WORK/output" --main Main)
+flags=(--rust-only --no-auto-par --output "$WORK/output" --main Main)
 if [[ -n "$PROFILE_FLAG" ]]; then
   flags=("$PROFILE_FLAG" "${flags[@]}")
 fi
@@ -180,7 +188,32 @@ else
   BUILT_BIN="$WORK/output/purust_output/target/$BUILT_SUBDIR/purust_output"
 fi
 
-CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" cargo "${CARGO_ARGS[@]}"
+EXTRA_RUSTFLAGS=""
+if [[ "$(uname -s)" == "Darwin" && "$LTO_MODE" != "off" && -z "$TARGET" ]]; then
+  GCC_LD_DIR="$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld"
+  if [[ -x "$GCC_LD_DIR/ld64.lld" ]]; then
+    TARGET="aarch64-apple-darwin"
+    CARGO_ARGS+=(--target "$TARGET")
+    BUILT_BIN="$WORK/output/purust_output/target/$TARGET/$BUILT_SUBDIR/purust_output"
+    EXTRA_RUSTFLAGS="-C link-arg=-B$GCC_LD_DIR -C link-arg=-fuse-ld=lld"
+  fi
+fi
+if [[ -n "$PGO_PROFILE" ]]; then
+  if [[ -z "$TARGET" && "$(uname -s)" == "Darwin" ]]; then
+    TARGET="aarch64-apple-darwin"
+    CARGO_ARGS+=(--target "$TARGET")
+    BUILT_BIN="$WORK/output/purust_output/target/$TARGET/$BUILT_SUBDIR/purust_output"
+  fi
+  EXTRA_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-Cprofile-use=$PGO_PROFILE -Cllvm-args=-pgo-warn-missing-function=false"
+fi
+
+if [[ -n "$EXTRA_RUSTFLAGS" && "$TARGET" == "aarch64-apple-darwin" ]]; then
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
+elif [[ -n "$EXTRA_RUSTFLAGS" ]]; then
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo "${CARGO_ARGS[@]}"
+else
+  CARGO_PROFILE_RELEASE_LTO="$LTO_MODE" cargo "${CARGO_ARGS[@]}"
+fi
 cp "$BUILT_BIN" "$tmp_bin"
 if [[ -z "$PROFILE_FLAG" ]] && command -v strip >/dev/null 2>&1; then
   strip "$tmp_bin" || true

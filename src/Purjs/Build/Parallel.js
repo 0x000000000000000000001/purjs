@@ -1,5 +1,13 @@
 export const defaultJobs = () => 1;
 
+export const newAsyncQueue = () => () => ({});
+
+export const enqueueAsync = (_q) => (action) => () => {
+  action();
+};
+
+export const awaitAsyncQueue = (_q) => () => {};
+
 export const newJobPool = () => () => ({ queue: [] });
 
 export const forkRaw = (_pool) => (action) => () => {

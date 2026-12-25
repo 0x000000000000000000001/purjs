@@ -1,5 +1,17 @@
 use purust_core::{PurustExceptionError, Value};
-use std::sync::Arc;
+use rustc_hash::FxHashSet;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static CREATED_DIRS: OnceLock<Mutex<FxHashSet<String>>> = OnceLock::new();
+
+fn ensure_dir_cached(dir_s: &str) {
+    let cache = CREATED_DIRS.get_or_init(|| Mutex::new(FxHashSet::default()));
+    if cache.lock().unwrap().contains(dir_s) {
+        return;
+    }
+    std::fs::create_dir_all(dir_s).expect("mkdirAll failed");
+    cache.lock().unwrap().insert(dir_s.to_owned());
+}
 
 pub fn Purjs_Build_FileEmission_isMissingFile(err: Value) -> bool {
     let msg = if let Value::Class(ref payload) = *err.resolve() {
@@ -39,11 +51,37 @@ pub fn Purjs_Build_FileEmission_mkdirAndWriteIfChanged(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir_s.as_ref()).expect("mkdirAll failed");
+                ensure_dir_cached(dir_s.as_ref());
             }
             Err(e) => panic!("{e}"),
         }
-        std::fs::write(path_s.as_ref(), next).expect("writeFile failed");
+        if let Err(e) = std::fs::write(path_s.as_ref(), next) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                std::fs::create_dir_all(dir_s.as_ref()).expect("mkdirAll failed");
+                std::fs::write(path_s.as_ref(), next).expect("writeFile failed");
+            } else {
+                panic!("writeFile failed: {e}");
+            }
+        }
+        Value::Unit
+    })))
+}
+
+pub fn Purjs_Build_FileEmission_writeFileDirect(
+    dir: purust_core::PursString,
+    file_path: purust_core::PursString,
+    contents: purust_core::PursString,
+) -> Value {
+    Value::Func1(purust_core::Func1::Shared(Arc::new(move |_| {
+        let dir_s = purust_core::purust_string_to_utf8_cow(dir.as_str());
+        let path_s = purust_core::purust_string_to_utf8_cow(file_path.as_str());
+        let body_s = purust_core::purust_string_to_utf8_cow(contents.as_str());
+        if let Err(e) = std::fs::create_dir(dir_s.as_ref()) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                std::fs::create_dir_all(dir_s.as_ref()).expect("mkdirAll failed");
+            }
+        }
+        std::fs::write(path_s.as_ref(), body_s.as_bytes()).expect("writeFile failed");
         Value::Unit
     })))
 }

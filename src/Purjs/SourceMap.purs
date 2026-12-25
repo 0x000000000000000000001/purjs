@@ -7,6 +7,7 @@ module Purjs.SourceMap
   , encodeVlq
   , buildSourceMapJson
   , extractBindingSpans
+  , extractMuBindingSpans
   , relativeSourcePath
   ) where
 
@@ -21,12 +22,13 @@ import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.String.Pattern (Pattern(..))
+import Mu.CoreFn.Types as Mu
 import Purjs.JsAst.Names (escapeString)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ann(..)
   , Bind(..)
   , Binding(..)
-  , Ident
+  , Ident(..)
   , Module(..)
   )
 
@@ -83,6 +85,24 @@ extractBindingSpans (Module m) = foldl addBind Map.empty m.decls
       Map.insert ident
         { line: max 0 (ann.span.start.line - 1)
         , column: max 0 (ann.span.start.column - 1)
+        }
+        acc
+    else
+      acc
+
+-- | Extract 0-indexed declaration start positions directly from a `Mu.Module`.
+extractMuBindingSpans :: Mu.Module -> BindingSpans
+extractMuBindingSpans mod = foldl addBind Map.empty mod.decls
+  where
+  addBind acc = case _ of
+    Mu.NonRec ann ident _ -> addOne acc ann ident
+    Mu.Rec bs -> foldl (\a b -> addOne a b.ann b.ident) acc bs
+
+  addOne acc ann ident =
+    if ann.sourceSpan.start.line > 0 then
+      Map.insert (Ident ident)
+        { line: max 0 (ann.sourceSpan.start.line - 1)
+        , column: max 0 (ann.sourceSpan.start.column - 1)
         }
         acc
     else

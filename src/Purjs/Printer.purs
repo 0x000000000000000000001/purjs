@@ -25,22 +25,25 @@ import Data.String.CodeUnits as SCU
 import Data.String.Pattern (Pattern(..))
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsArrayElem(..)
-  , JsBinaryOp(..)
-  , JsExpr(..)
-  , JsIdent(..)
+  ( JsIdent(..)
   , JsModule
-  , JsObjElem(..)
   , JsStmt(..)
-  , JsUnaryOp(..)
   , identToString
   )
-import Purjs.JsAst.Names (escapeIdent, escapeModuleIdent, escapeProp, escapeString, formatNumber)
+import Purjs.JsAst.Names (escapeIdent, escapeModuleIdent)
+import Purjs.Printer.Emit
+  ( accessProp
+  , buildModVarMap
+  , formatObjKey
+  , indentStr
+  , printModuleSections
+  , printStmtWith
+  )
 import Purjs.Printer.Runtime (printRuntime) as Runtime
 import Purjs.Printer.Runtime (printRuntime)
 import Purjs.RuntimeNames as RN
 import Purjs.SourceMap (BindingSpans, SourceMapping, buildSourceMapJson)
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..))
 
 type BundleModuleInput =
   { jsModule :: JsModule
@@ -65,13 +68,15 @@ printModuleWithSourceMap
   -> { code :: String, sourceMap :: String }
 printModuleWithSourceMap smCfg mod =
   let
+    modVars = buildModVarMap mod.imports
     headerLines = moduleHeaderLines mod
     allBodyStmts = mod.ctors <> mod.decls
     footerLines = moduleFooterLines mod
     bodyStartLine =
       if Array.null headerLines then 0
       else Array.length headerLines + 1
-    bodyAcc = Array.foldl (stepStmt bodyStartLine) { line: bodyStartLine, stmts: [], mappings: [] }
+    bodyAcc = Array.foldl (stepStmt modVars bodyStartLine)
+      { line: bodyStartLine, stmts: [], mappings: [] }
       allBodyStmts
     sections = Array.filter (not <<< Array.null)
       [ headerLines
@@ -85,9 +90,9 @@ printModuleWithSourceMap smCfg mod =
   in
     { code, sourceMap }
   where
-  stepStmt _ acc stmt =
+  stepStmt modVars _ acc stmt =
     let
-      rendered = printStmt 0 stmt
+      rendered = printStmtWith modVars 0 stmt
       lineCount = Array.length (String.split (Pattern "\n") rendered)
       newMappings = case stmtPrimaryIdent stmt of
         Just ident@(Ident rawName) -> case Map.lookup ident smCfg.bindingSpans of
@@ -184,16 +189,12 @@ moduleFooterLines mod =
 printModule :: JsModule -> String
 printModule mod =
   let
+    modVars = buildModVarMap mod.imports
     headerLines = moduleHeaderLines mod
-    bodyStmts = map (printStmt 0) (mod.ctors <> mod.decls)
+    bodyStmts = mod.ctors <> mod.decls
     footerLines = moduleFooterLines mod
-    sections = Array.filter (not <<< Array.null)
-      [ headerLines
-      , bodyStmts
-      , footerLines
-      ]
   in
-    String.joinWith "\n\n" (map (String.joinWith "\n") sections) <> "\n"
+    printModuleSections modVars headerLines bodyStmts footerLines
 
 groupReExports
   :: Array { mod :: ModuleName, ident :: Ident }
@@ -266,7 +267,7 @@ processBundleModule { jsModule: mod, foreignSource } =
         [ "const " <> RN.foreignNamespace <> " = (() => {\n" <> indentBlock 2 foreignParsed.body <>
             "\n})();"
         ]
-    bodyStmts = map (printStmt 0) (mod.ctors <> mod.decls)
+    bodyStmts = map (printStmtWith (buildModVarMap mod.imports) 0) (mod.ctors <> mod.decls)
     returnEntries =
       map (\id -> let s = identToString id in s <> ": " <> s) mod.localExports
         <> Array.concatMap
@@ -622,9 +623,6 @@ stripExportKeywords s =
         (String.split (Pattern "\n") s)
     )
 
-indentStr :: Int -> String
-indentStr n = String.joinWith "" (Array.replicate n " ")
-
 indentBlock :: Int -> String -> String
 indentBlock n s =
   let
@@ -632,285 +630,3 @@ indentBlock n s =
   in
     String.joinWith "\n"
       (map (\l -> if l == "" then "" else pad <> l) (String.split (Pattern "\n") s))
-
-printStmt :: Int -> JsStmt -> String
-printStmt ind =
-  let
-    pad = indentStr ind
-  in
-    case _ of
-      JsConst bs ->
-        let
-          items = map (\(Tuple id e) -> identToString id <> " = " <> printExpr ind 0 e)
-            (NonEmptyArray.toArray bs)
-        in
-          pad <> "const " <> String.joinWith ", " items <> ";"
-      JsLet bs ->
-        let
-          items = map
-            ( \(Tuple id mb) -> case mb of
-                Nothing -> identToString id
-                Just e -> identToString id <> " = " <> printExpr ind 0 e
-            )
-            (NonEmptyArray.toArray bs)
-        in
-          pad <> "let " <> String.joinWith ", " items <> ";"
-      JsExprStmt e ->
-        let
-          rendered = printExpr ind 0 e
-          needsParens = SCU.take 1 rendered == "{"
-        in
-          pad <> (if needsParens then "(" <> rendered <> ")" else rendered) <> ";"
-      JsReturn Nothing ->
-        pad <> "return;"
-      JsReturn (Just e) ->
-        pad <> "return " <> printExpr ind 0 e <> ";"
-      JsIf cond thenStmts elseStmts ->
-        let
-          header = pad <> "if (" <> printExpr ind 0 cond <> ") {\n"
-          thenBody = String.joinWith "\n" (map (printStmt (ind + 2)) thenStmts)
-          closeThen = "\n" <> pad <> "}"
-        in
-          if Array.null elseStmts then
-            header <> thenBody <> closeThen
-          else
-            case elseStmts of
-              [ nested@(JsIf _ _ _) ] ->
-                header <> thenBody <> closeThen <> " else " <> SCU.drop ind (printStmt ind nested)
-              _ ->
-                header <> thenBody <> closeThen <> " else {\n"
-                  <> String.joinWith "\n" (map (printStmt (ind + 2)) elseStmts)
-                  <> "\n"
-                  <> pad
-                  <> "}"
-      JsWhile cond body ->
-        pad <> "while (" <> printExpr ind 0 cond <> ") {\n"
-          <> String.joinWith "\n" (map (printStmt (ind + 2)) body)
-          <> "\n"
-          <> pad
-          <> "}"
-      JsFor r ->
-        let
-          initPart =
-            "let " <> identToString r.initIdent <> " = " <> printExpr ind 0 r.initExpr
-              <> case r.endIdent of
-                Nothing -> ""
-                Just (Tuple endId endExpr) ->
-                  ", " <> identToString endId <> " = " <> printExpr ind 0 endExpr
-        in
-          pad <> "for (" <> initPart <> "; " <> printExpr ind 0 r.cond <> "; "
-            <> printExpr ind 0 r.step
-            <> ") {\n"
-            <> String.joinWith "\n" (map (printStmt (ind + 2)) r.body)
-            <> "\n"
-            <> pad
-            <> "}"
-      JsForIn r ->
-        pad <> "for (const " <> identToString r.keyIdent <> " in " <> printExpr ind 0 r.objExpr
-          <> ") {\n"
-          <> String.joinWith "\n" (map (printStmt (ind + 2)) r.body)
-          <> "\n"
-          <> pad
-          <> "}"
-      JsContinue ->
-        pad <> "continue;"
-      JsBreak ->
-        pad <> "break;"
-
--- | Precedence levels (higher binds tighter).
--- | 0: seq/top, 1: assign/arrow/ternary, 2: ||, 3: &&, 4: |, 5: ^, 6: &,
--- | 7: ==/!=, 8: </<=/>/>=, 9: <</>>/>>>, 10: +/-, 11: */ / / %, 12: unary, 13: call/member, 14: atom
-printExpr :: Int -> Int -> JsExpr -> String
-printExpr ind minPrec = case _ of
-  JsVar (Qualified Nothing id) -> identToString id
-  JsVar (Qualified (Just (ModuleName mn)) id) -> escapeModuleIdent mn <> "." <> identToString id
-  JsForeignVar (Ident raw) -> RN.foreignNamespace <> accessProp raw
-  JsRuntimeRef helper -> wrapPrec minPrec 13 (RN.runtimeNamespace <> "." <> helper)
-  JsRuntimeCall helper args ->
-    let
-      s = RN.runtimeNamespace <> "." <> helper <> "("
-        <> String.joinWith ", " (map (printExpr ind 0) args)
-        <> ")"
-    in
-      wrapPrec minPrec 13 s
-  JsGlobal name -> name
-  JsInt n ->
-    if n < 0 then wrapPrec minPrec 12 (show n) else show n
-  JsNumber n ->
-    let
-      s = formatNumber n
-    in
-      if SCU.take 1 s == "-" then wrapPrec minPrec 12 s else s
-  JsString str -> escapeString str
-  JsBool true -> "true"
-  JsBool false -> "false"
-  JsNull -> "null"
-  JsUndefined -> "undefined"
-  JsArray elems ->
-    "[" <> String.joinWith ", " (map (printArrayElem ind) elems) <> "]"
-  JsObject elems ->
-    if Array.null elems then "{}"
-    else "{ " <> String.joinWith ", " (map (printObjElem ind) elems) <> " }"
-  JsProp obj prop ->
-    let
-      lhs = case obj of
-        JsInt _ -> "(" <> printExpr ind 0 obj <> ")"
-        JsNumber _ -> "(" <> printExpr ind 0 obj <> ")"
-        _ -> printExpr ind 13 obj
-    in
-      wrapPrec minPrec 13 (lhs <> accessProp prop)
-  JsIndex obj ix ->
-    wrapPrec minPrec 13 (printExpr ind 13 obj <> "[" <> printExpr ind 0 ix <> "]")
-  JsCall fn args ->
-    let
-      fnStr = case fn of
-        JsArrow _ _ -> "(" <> printExpr ind 0 fn <> ")"
-        _ -> printExpr ind 13 fn
-    in
-      wrapPrec minPrec 13
-        (fnStr <> "(" <> String.joinWith ", " (map (printArrayElem ind) args) <> ")")
-  JsNew fn args ->
-    wrapPrec minPrec 13
-      ( "new " <> printExpr ind 13 fn <> "(" <> String.joinWith ", " (map (printArrayElem ind) args)
-          <> ")"
-      )
-  JsArrow params body ->
-    let
-      paramStr = "(" <> String.joinWith ", " (map identToString params) <> ")"
-      rendered = case body of
-        [ JsReturn (Just e) ] ->
-          let
-            eStr = printExpr ind 1 e
-            wrapped = if needsArrowBodyParens e then "(" <> eStr <> ")" else eStr
-          in
-            paramStr <> " => " <> wrapped
-        [] ->
-          paramStr <> " => {}"
-        _ ->
-          paramStr <> " => {\n"
-            <> String.joinWith "\n" (map (printStmt (ind + 2)) body)
-            <> "\n"
-            <> indentStr ind
-            <> "}"
-    in
-      wrapPrec minPrec 1 rendered
-  JsUnary op e ->
-    let
-      operand = printExpr ind 12 e
-      sep =
-        if
-          (op == JsNegate && SCU.take 1 operand == "-")
-            || (op == JsPlus && SCU.take 1 operand == "+") then " "
-        else ""
-    in
-      wrapPrec minPrec 12 (unaryPrefix op <> sep <> operand)
-  JsBinary op a b ->
-    let
-      p = binPrec op
-      lhs = printExpr ind p a
-      rhs = printExpr ind (p + 1) b
-    in
-      wrapPrec minPrec p (lhs <> " " <> binSymbol op <> " " <> rhs)
-  JsTernary c t f ->
-    wrapPrec minPrec 1
-      (printExpr ind 2 c <> " ? " <> printExpr ind 1 t <> " : " <> printExpr ind 1 f)
-  JsAssign lhs rhs ->
-    wrapPrec minPrec 1 (printExpr ind 13 lhs <> " = " <> printExpr ind 1 rhs)
-  JsSeq es ->
-    "(" <> String.joinWith ", " (map (printExpr ind 1) es) <> ")"
-  JsPure e ->
-    "/*#__PURE__*/ " <> printExpr ind minPrec e
-  JsComment label e ->
-    printExpr ind minPrec e <> " /* " <> label <> " */"
-
-needsArrowBodyParens :: JsExpr -> Boolean
-needsArrowBodyParens = case _ of
-  JsObject _ -> true
-  JsPure e -> needsArrowBodyParens e
-  JsComment _ e -> needsArrowBodyParens e
-  _ -> false
-
-printArrayElem :: Int -> JsArrayElem -> String
-printArrayElem ind = case _ of
-  JsArrayVal e -> printExpr ind 0 e
-  JsArraySpread e -> "..." <> printExpr ind 0 e
-
-printObjElem :: Int -> JsObjElem -> String
-printObjElem ind = case _ of
-  JsObjSpread e -> "..." <> printExpr ind 0 e
-  JsObjProp k e -> case e of
-    JsVar (Qualified Nothing id) | identToString id == k && escapeProp k == Nothing ->
-      k
-    _ ->
-      formatObjKey k <> ": " <> printExpr ind 0 e
-
-formatObjKey :: String -> String
-formatObjKey k = case escapeProp k of
-  Nothing -> k
-  Just q -> q
-
-accessProp :: String -> String
-accessProp prop = case escapeProp prop of
-  Nothing -> "." <> prop
-  Just q -> "[" <> q <> "]"
-
-wrapPrec :: Int -> Int -> String -> String
-wrapPrec minPrec actual s
-  | actual < minPrec = "(" <> s <> ")"
-  | otherwise = s
-
-binPrec :: JsBinaryOp -> Int
-binPrec = case _ of
-  JsOr -> 2
-  JsAnd -> 3
-  JsBitOr -> 4
-  JsBitXor -> 5
-  JsBitAnd -> 6
-  JsEq -> 7
-  JsNotEq -> 7
-  JsLt -> 8
-  JsLte -> 8
-  JsGt -> 8
-  JsGte -> 8
-  JsInstanceOf -> 8
-  JsShl -> 9
-  JsShr -> 9
-  JsZshr -> 9
-  JsAdd -> 10
-  JsSub -> 10
-  JsMul -> 11
-  JsDiv -> 11
-  JsRem -> 11
-
-binSymbol :: JsBinaryOp -> String
-binSymbol = case _ of
-  JsOr -> "||"
-  JsAnd -> "&&"
-  JsBitOr -> "|"
-  JsBitXor -> "^"
-  JsBitAnd -> "&"
-  JsEq -> "==="
-  JsNotEq -> "!=="
-  JsLt -> "<"
-  JsLte -> "<="
-  JsGt -> ">"
-  JsGte -> ">="
-  JsInstanceOf -> "instanceof"
-  JsShl -> "<<"
-  JsShr -> ">>"
-  JsZshr -> ">>>"
-  JsAdd -> "+"
-  JsSub -> "-"
-  JsMul -> "*"
-  JsDiv -> "/"
-  JsRem -> "%"
-
-unaryPrefix :: JsUnaryOp -> String
-unaryPrefix = case _ of
-  JsNot -> "!"
-  JsBitNot -> "~"
-  JsNegate -> "-"
-  JsPlus -> "+"
-  JsDelete -> "delete "
-  JsTypeof -> "typeof "
-  JsVoid -> "void "

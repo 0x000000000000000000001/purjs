@@ -116,23 +116,13 @@ localRefsInStmt = case _ of
       Set.union s1 (Set.union s2 s3)
   JsForIn r ->
     Set.union (localRefsInExpr r.objExpr) (Set.delete r.keyIdent (localRefsInStmts r.body))
-  JsContinue -> Set.empty
-  JsBreak -> Set.empty
+  JsLabeled _ b -> localRefsInStmts b
+  _ -> Set.empty
 
 localRefsInExpr :: JsExpr -> Set JsIdent
 localRefsInExpr = case _ of
   JsVar (Qualified Nothing id) -> Set.singleton id
-  JsVar (Qualified (Just _) _) -> Set.empty
-  JsForeignVar _ -> Set.empty
-  JsRuntimeRef _ -> Set.empty
   JsRuntimeCall _ args -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty args
-  JsGlobal _ -> Set.empty
-  JsInt _ -> Set.empty
-  JsNumber _ -> Set.empty
-  JsString _ -> Set.empty
-  JsBool _ -> Set.empty
-  JsNull -> Set.empty
-  JsUndefined -> Set.empty
   JsArray elems -> foldl (\acc el -> Set.union acc (refsArrayElem el)) Set.empty elems
   JsObject elems -> foldl (\acc el -> Set.union acc (refsObjElem el)) Set.empty elems
   JsProp e _ -> localRefsInExpr e
@@ -141,11 +131,7 @@ localRefsInExpr = case _ of
     foldl (\acc el -> Set.union acc (refsArrayElem el)) (localRefsInExpr fn) args
   JsNew fn args ->
     foldl (\acc el -> Set.union acc (refsArrayElem el)) (localRefsInExpr fn) args
-  JsArrow params body ->
-    let
-      bound = Set.fromFoldable params
-    in
-      Set.difference (localRefsInStmts body) bound
+  JsArrow params body -> Set.difference (localRefsInStmts body) (Set.fromFoldable params)
   JsUnary _ e -> localRefsInExpr e
   JsBinary _ a b -> Set.union (localRefsInExpr a) (localRefsInExpr b)
   JsTernary c t f ->
@@ -154,6 +140,7 @@ localRefsInExpr = case _ of
   JsSeq es -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty es
   JsPure e -> localRefsInExpr e
   JsComment _ e -> localRefsInExpr e
+  _ -> Set.empty
   where
   refsArrayElem = case _ of
     JsArrayVal e -> localRefsInExpr e
@@ -186,8 +173,8 @@ countLocalRefsStmt target = case _ of
   JsForIn r ->
     countLocalRefsExpr target r.objExpr
       + if r.keyIdent == target then 0 else countLocalRefsStmts target r.body
-  JsContinue -> 0
-  JsBreak -> 0
+  JsLabeled _ b -> countLocalRefsStmts target b
+  _ -> 0
 
 countLocalRefsExpr :: JsIdent -> JsExpr -> Int
 countLocalRefsExpr target = case _ of
@@ -239,6 +226,7 @@ hasReturnInStmts = any hasRet
     JsWhile _ b -> hasReturnInStmts b
     JsFor r -> hasReturnInStmts r.body
     JsForIn r -> hasReturnInStmts r.body
+    JsLabeled _ b -> hasReturnInStmts b
     _ -> false
 
 -- | True if execution cannot fall through past the end of this statement list.
@@ -247,6 +235,7 @@ endsWithControlTransfer stmts = case Array.last stmts of
   Just (JsReturn _) -> true
   Just JsContinue -> true
   Just JsBreak -> true
+  Just (JsBreakLabel _) -> true
   Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
   Just (JsConst bs) | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs -> true
   Just (JsIf _ t f) ->
@@ -293,8 +282,8 @@ substStmts target replacement stmts =
         body' = if r.keyIdent == target then r.body else substStmts target replacement r.body
       in
         JsForIn r { objExpr = objE', body = body' }
-    JsContinue -> JsContinue
-    JsBreak -> JsBreak
+    JsLabeled l b -> JsLabeled l (substStmts target replacement b)
+    other -> other
 
 substExpr :: JsIdent -> JsExpr -> JsExpr -> JsExpr
 substExpr target replacement = go
@@ -355,8 +344,8 @@ mapBlocksBottomUp applyTopLevel f stmts =
       , body = descendBlock r.body
       }
     JsForIn r -> JsForIn r { objExpr = descendExpr r.objExpr, body = descendBlock r.body }
-    JsContinue -> JsContinue
-    JsBreak -> JsBreak
+    JsLabeled l b -> JsLabeled l (descendBlock b)
+    other -> other
 
   descendExpr = case _ of
     JsRuntimeCall h args -> JsRuntimeCall h (map descendExpr args)
@@ -403,6 +392,7 @@ mapExprsBottomUp f = map goStmt
       , body = map goStmt r.body
       }
     JsForIn r -> JsForIn r { objExpr = goExpr r.objExpr, body = map goStmt r.body }
+    JsLabeled l b -> JsLabeled l (map goStmt b)
     other -> other
 
   goExpr expr = f case expr of

@@ -13,3 +13,8 @@ export const mkdirAndWriteIfChanged = (dir) => (filePath) => (contents) => () =>
   }
   fs.writeFileSync(filePath, next);
 };
+
+export const writeFileDirect = (dir) => (filePath) => (contents) => () => {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(filePath, contents, 'utf8');
+};

@@ -1,6 +1,6 @@
 -- | Discover, compile and lazily restore typed source modules for purjs.
 module Purjs.Frontend.Compile
-  ( FrontendConfig
+  ( module ReExport
   , FrontendResult
   , LazyFrontendResult
   , runMuFrontend
@@ -11,16 +11,13 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Foldable (foldl, for_)
-import Data.List (List(..))
+import Data.Foldable (foldl)
+import Data.List (List)
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe)
-import Data.Set (Set)
+import Data.Maybe (Maybe(..))
 import Data.Set as Set
-import Data.String as String
-import Data.String.Pattern (Pattern(..))
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Aff, throwError)
@@ -29,31 +26,19 @@ import Effect.Console as Console
 import Effect.Exception (error)
 import Effect.Ref as Ref
 import Mu.Api as Mu
-import Purjs.Foreign.JsFiles (readForeignModuleRefsBatch)
 import Purjs.Frontend.MuBridge (muModuleToCoreFn)
 import Purjs.Frontend.MuHost as Host
-import Purjs.Frontend.Path (dedupPreserve)
-import Purjs.Frontend.SpagoSources (SpagoProject, discoverSpagoProject)
+import Purjs.Frontend.Scope (FrontendConfig) as ReExport
+import Purjs.Frontend.Scope
+  ( FrontendConfig
+  , baseCompileOptions
+  , buildScopePaths
+  , compileWithFastScopeEffect
+  , reportCompileResultEffect
+  , selectModuleEntries
+  )
 import PureScript.Backend.Optimizer.CoreFn (Ann, Module)
 import PureScript.Backend.Optimizer.CoreFn.Sort (sortModules)
-
-type FrontendConfig =
-  { workspaceDir :: String
-  , spagoMode :: Boolean
-  , spagoTest :: Boolean
-  , spagoPackage :: Maybe String
-  , sources :: Array String
-  , outputDir :: String
-  , emitTcorefn :: Boolean
-  , forceBuild :: Boolean
-  , jsonErrors :: Boolean
-  , censorCodes :: Array String
-  , strictWarnings :: Boolean
-  , mainModule :: Maybe String
-  , pruneToMain :: Boolean
-  , quiet :: Boolean
-  , verbose :: Boolean
-  }
 
 type FrontendResult =
   { modules :: List (Module Ann)
@@ -66,13 +51,6 @@ type LazyFrontendResult =
   , compiledMap :: Map String (Module Ann)
   , materializeKeys :: Array String -> Aff (Map String (Module Ann))
   , materializeOne :: String -> Effect (Either String (Module Ann))
-  }
-
-type ScopePaths =
-  { scopeKey :: String
-  , scopePath :: String
-  , fastScopePath :: String
-  , pkgNameStr :: String
   }
 
 -- | Run `mu` and eagerly materialize all reachable modules (used when backend
@@ -96,9 +74,13 @@ runMuFrontendLazy :: FrontendConfig -> Aff LazyFrontendResult
 runMuFrontendLazy config = do
   let
     paths = buildScopePaths config
-    muOpts = compileOptions config paths
-  runCtx <- compileWithFastScope config paths muOpts
-  res <- requireCompileResult config runCtx.proj runCtx.muRes
+    muOpts = baseCompileOptions config paths
+  runCtx <- liftEffect (compileWithFastScopeEffect config paths muOpts) >>= case _ of
+    Left err -> throwError (error err)
+    Right ctx -> pure ctx
+  res <- liftEffect (reportCompileResultEffect config runCtx.proj runCtx.muRes) >>= case _ of
+    Left err -> throwError (error err)
+    Right r -> pure r
   targetEntries <- liftEffect (selectModuleEntries config res.moduleEntries)
   let
     targetSet = Set.fromFoldable (map _.name targetEntries)
@@ -107,7 +89,7 @@ runMuFrontendLazy config = do
     compiledMap = mergeConvertedModules Map.empty targetCompiled
     reachablePaths = map _.path targetEntries
   when
-    ( config.spagoMode && Array.null config.sources && paths.scopeKey /= ""
+    ( not config.noCache && config.spagoMode && Array.null config.sources && paths.scopeKey /= ""
         && (not runCtx.usedFast || Array.length reachablePaths /= Array.length runCtx.proj.files)
     )
     ( liftEffect $ void $
@@ -130,8 +112,7 @@ runMuFrontendLazy config = do
           <> " total)"
           <> (if config.emitTcorefn then " [+tcorefn]" else " [in-memory]")
       )
-  let
-    entryPaths = Map.fromFoldable (map (\e -> Tuple e.name e.path) targetEntries)
+  let entryPaths = Map.fromFoldable (map (\e -> Tuple e.name e.path) targetEntries)
   mat <- liftEffect $ makeMaterializer muOpts entryPaths compiledMap
   pure
     { orderedKeys: targetOrderedKeys
@@ -140,147 +121,6 @@ runMuFrontendLazy config = do
     , materializeKeys: mat.materializeKeys
     , materializeOne: mat.materializeOne
     }
-
-buildScopePaths :: FrontendConfig -> ScopePaths
-buildScopePaths config =
-  let
-    cacheDir = config.outputDir <> "/.mu-cache"
-    scopeKey = case config.mainModule of
-      Just mainMod | config.pruneToMain && mainMod /= "" -> mainMod
-      _ -> ""
-  in
-    { scopeKey
-    , scopePath: cacheDir <> "/prune-scope.txt"
-    , fastScopePath: cacheDir <> "/spago-fast-v1.json"
-    , pkgNameStr: fromMaybe "" config.spagoPackage
-    }
-
-compileOptions :: FrontendConfig -> ScopePaths -> Mu.CompileOptions
-compileOptions config paths =
-  let
-    prePruneFilter =
-      if paths.scopeKey == "" then Nothing
-      else Just
-        { scopeKey: paths.scopeKey
-        , select: \nodes -> reachableNamesWithForeign paths.scopeKey nodes
-        }
-  in
-    (Mu.defaultCompileOptions config.outputDir)
-      { cacheDir = Just (config.outputDir <> "/.mu-cache")
-      , emitCoreFnJson = config.emitTcorefn
-      , skipSourceUsage = not config.emitTcorefn
-      , quiet = true
-      , expandGlobs = false
-      , forceAll = config.forceBuild
-      , pruneFilter = prePruneFilter
-      }
-
-compileWithFastScope
-  :: FrontendConfig
-  -> ScopePaths
-  -> Mu.CompileOptions
-  -> Aff
-       { proj :: SpagoProject
-       , muRes :: Either (Array Mu.Diagnostic) Mu.CompileResult
-       , usedFast :: Boolean
-       }
-compileWithFastScope config paths muOpts = do
-  fastHit <-
-    if
-      config.spagoMode && Array.null config.sources && not config.forceBuild && paths.scopeKey /= "" then
-      liftEffect $ Host.tryFastSpagoScope paths.fastScopePath paths.scopePath paths.scopeKey
-        "spago.yaml"
-        "spago.lock"
-        config.spagoTest
-        paths.pkgNameStr
-    else pure { ok: false, files: [], packageDirs: [], censorWarnings: [] }
-  if fastHit.ok then do
-    hasForeignModRefs <- liftEffect (anyFileHasForeignRefs fastHit.files)
-    if hasForeignModRefs then compileFull
-    else do
-      resFast <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts fastHit.files)
-      case resFast of
-        Right res -> pure
-          { proj:
-              { files: fastHit.files
-              , packageDirs: fastHit.packageDirs
-              , censorWarnings: fastHit.censorWarnings
-              }
-          , muRes: Right res
-          , usedFast: true
-          }
-        Left _ -> compileFull
-  else compileFull
-  where
-  compileFull = do
-    proj <- discoverSources config
-    muRes0 <- liftEffect (Mu.compileFilesWithHost Host.muHost muOpts proj.files)
-    muRes <- case muRes0 of
-      Right res -> do
-        missing <- liftEffect (hasMissingForeignTargets res.moduleEntries)
-        if missing then
-          liftEffect
-            (Mu.compileFilesWithHost Host.muHost (muOpts { pruneFilter = Nothing }) proj.files)
-        else pure muRes0
-      Left _ -> pure muRes0
-    pure { proj, muRes, usedFast: false }
-
-discoverSources :: FrontendConfig -> Aff SpagoProject
-discoverSources config = do
-  project <-
-    if config.spagoMode then do
-      res <- liftEffect
-        ( discoverSpagoProject
-            { includeTests: config.spagoTest
-            , packageName: config.spagoPackage
-            , workspaceDir: config.workspaceDir
-            }
-        )
-      case res of
-        Left err -> throwError (error err)
-        Right proj -> pure proj
-    else pure { files: [], packageDirs: [], censorWarnings: [] }
-  explicitFiles <-
-    if Array.null config.sources then pure []
-    else liftEffect (Host.expandGlobs config.sources)
-  let allFiles = dedupPreserve (project.files <> explicitFiles)
-  when (Array.null allFiles) $
-    throwError (error "purjs: no PureScript source files found for --spago/--sources")
-  pure (project { files = allFiles })
-
-requireCompileResult
-  :: FrontendConfig
-  -> SpagoProject
-  -> Either (Array Mu.Diagnostic) Mu.CompileResult
-  -> Aff Mu.CompileResult
-requireCompileResult config project = case _ of
-  Left diags -> do
-    liftEffect do
-      if config.jsonErrors then
-        Host.printLine (Mu.diagnosticsToPursJson [] diags)
-      else
-        for_ diags \d -> Host.printErrLine (Mu.formatDiagnosticText d)
-    throwError (error ("mu frontend failed with " <> show (Array.length diags) <> " error(s)"))
-  Right res -> do
-    let
-      censorSet = Set.fromFoldable (config.censorCodes <> project.censorWarnings)
-      filteredWarnings =
-        if Set.member "all" censorSet then []
-        else Array.filter (\w -> not (Set.member w.code censorSet)) res.warnings
-    liftEffect do
-      -- Matches `purs --json-errors`: always emit a valid JSON payload on stdout.
-      if config.jsonErrors then
-        Host.printLine (Mu.diagnosticsToPursJson filteredWarnings [])
-      else
-        for_ filteredWarnings \w -> Host.printErrLine (Mu.formatDiagnosticText w)
-    when (config.strictWarnings && not (Array.null filteredWarnings)) $
-      throwError
-        ( error
-            ( "mu frontend failed under --strict with " <> show (Array.length filteredWarnings) <>
-                " warning(s)"
-            )
-        )
-    pure res
 
 makeMaterializer
   :: Mu.CompileOptions
@@ -392,14 +232,6 @@ materializeOneParallel lock sessionRef loadedRef ensureSession materializeBatchS
                     Host.withMuLock lock \_ -> Ref.modify_ (Map.insert name mod) loadedRef
                     pure (Right mod)
 
-selectModuleEntries
-  :: FrontendConfig -> Array Mu.ModuleManifestEntry -> Effect (Array Mu.ModuleManifestEntry)
-selectModuleEntries config entries = case config.mainModule of
-  Just mainMod | config.pruneToMain && mainMod /= "" -> do
-    keep <- reachableFromEntriesWithForeign mainMod entries
-    pure (Array.filter (\e -> Set.member e.name keep) entries)
-  _ -> pure entries
-
 mergeConvertedModules
   :: Map String (Module Ann) -> Array Mu.CompiledModuleMem -> Map String (Module Ann)
 mergeConvertedModules initial modules =
@@ -407,60 +239,3 @@ mergeConvertedModules initial modules =
     pairs = Host.parMap (\m -> Tuple m.modKey (muModuleToCoreFn m.coreModule)) modules
   in
     foldl (\acc (Tuple key value) -> Map.insert key value acc) initial pairs
-
-reachableNamesWithForeign
-  :: String -> Array { name :: String, path :: String, depsCsv :: String } -> Effect (Set String)
-reachableNamesWithForeign root nodes = do
-  let
-    baseDepMap = foldl
-      ( \acc n -> Map.insert n.name (Array.filter (_ /= "") (String.split (Pattern ",") n.depsCsv))
-          acc
-      )
-      Map.empty
-      nodes
-    pathMap = foldl (\acc n -> Map.insert n.name n.path acc) Map.empty nodes
-  reachableFromDepMapWithForeign root baseDepMap pathMap
-
-reachableFromEntriesWithForeign
-  :: String -> Array Mu.ModuleManifestEntry -> Effect (Set String)
-reachableFromEntriesWithForeign root entries = do
-  let
-    baseDepMap = foldl (\acc e -> Map.insert e.name e.deps acc) Map.empty entries
-    pathMap = foldl (\acc e -> Map.insert e.name e.path acc) Map.empty entries
-  reachableFromDepMapWithForeign root baseDepMap pathMap
-
-reachableFromDepMapWithForeign
-  :: String -> Map String (Array String) -> Map String String -> Effect (Set String)
-reachableFromDepMapWithForeign root depMap pathMap =
-  if not (Map.member root depMap) then pure (Map.keys depMap)
-  else do
-    refsByPath <- readForeignModuleRefsBatch (Array.fromFoldable (Map.values pathMap))
-    pure (go refsByPath Set.empty (List.singleton root))
-  where
-  go refsByPath visited = case _ of
-    Nil -> visited
-    Cons cur rest ->
-      if Set.member cur visited then go refsByPath visited rest
-      else
-        let
-          visited' = Set.insert cur visited
-          baseDeps = fromMaybe [] (Map.lookup cur depMap)
-          foreignDeps = case Map.lookup cur pathMap of
-            Nothing -> []
-            Just p -> fromMaybe [] (Map.lookup p refsByPath)
-          allDeps = baseDeps <> foreignDeps
-          next = foldl (\q d -> if Set.member d visited' then q else Cons d q) rest allDeps
-        in
-          go refsByPath visited' next
-
-hasMissingForeignTargets :: Array Mu.ModuleManifestEntry -> Effect Boolean
-hasMissingForeignTargets entries = do
-  let known = Set.fromFoldable (map _.name entries)
-  refsByPath <- readForeignModuleRefsBatch (map _.path entries)
-  pure $ Array.any (\refs -> Array.any (\r -> not (Set.member r known)) refs)
-    (Array.fromFoldable (Map.values refsByPath))
-
-anyFileHasForeignRefs :: Array String -> Effect Boolean
-anyFileHasForeignRefs files = do
-  refsByPath <- readForeignModuleRefsBatch files
-  pure (not (Map.isEmpty refsByPath))

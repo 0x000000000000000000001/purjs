@@ -7,6 +7,7 @@ module Purjs.Build.Profile
   , begin
   , finish
   , withProfile
+  , withProfileEffect
   , measureAff
   , measureEffect
   , measurePure
@@ -76,3 +77,19 @@ withProfile true action = generalBracket (liftEffect create)
   report status profile = liftEffect do
     json <- reportJson profile status
     Console.error $ "[purjs] build-profile: " <> json
+
+withProfileEffect
+  :: forall a. Boolean -> (Profile -> Effect (Either String a)) -> Effect (Either String a)
+withProfileEffect false action = action disabled
+withProfileEffect true action = do
+  profile <- create
+  res <- Exception.try (action profile)
+  let
+    status = case res of
+      Right (Right _) -> "completed"
+      _ -> "failed"
+  json <- reportJson profile status
+  Console.error $ "[purjs] build-profile: " <> json
+  case res of
+    Left err -> Exception.throwException err
+    Right v -> pure v

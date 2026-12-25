@@ -225,8 +225,8 @@ mutatedVarsInStmts = foldl (\acc s -> Set.union acc (mutatedInStmt s)) Set.empty
         )
     JsForIn r ->
       Set.insert r.keyIdent (Set.union (mutatedInExpr r.objExpr) (mutatedVarsInStmts r.body))
-    JsContinue -> Set.empty
-    JsBreak -> Set.empty
+    JsLabeled _ b -> mutatedVarsInStmts b
+    _ -> Set.empty
 
   mutatedInExpr = case _ of
     JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedInExpr rhs)

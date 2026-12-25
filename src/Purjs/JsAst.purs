@@ -138,6 +138,8 @@ data JsStmt
       }
   | JsContinue
   | JsBreak
+  | JsLabeled String (Array JsStmt)
+  | JsBreakLabel String
 
 derive instance Eq JsStmt
 
@@ -219,6 +221,8 @@ collectStmtUsage = case _ of
     mergeUsage (collectExprUsage r.objExpr) (collectStmtsUsage r.body)
   JsContinue -> emptyUsage
   JsBreak -> emptyUsage
+  JsLabeled _ b -> collectStmtsUsage b
+  JsBreakLabel _ -> emptyUsage
 
 maybeUsage :: Maybe JsExpr -> JsUsage
 maybeUsage = case _ of

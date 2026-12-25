@@ -1,7 +1,64 @@
 use purust_core::{Func1, Value};
 use rustc_hash::FxHashMap;
-use std::sync::Mutex;
+use std::cell::UnsafeCell;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_general_category::{get_general_category, GeneralCategory};
+
+struct SpinLock<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Send for SpinLock<T> {}
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+
+struct SpinGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> SpinLock<T> {
+    #[inline(always)]
+    fn new(val: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(val),
+        }
+    }
+    #[inline(always)]
+    fn lock(&self) -> SpinGuard<'_, T> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        SpinGuard { lock: self }
+    }
+}
+
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for SpinGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
 
 pub struct NumberResult {
     pub ok: bool,
@@ -19,12 +76,12 @@ struct PtrMemoInner {
 }
 
 pub struct NativePtrMemo {
-    inner: Mutex<PtrMemoInner>,
+    inner: SpinLock<PtrMemoInner>,
 }
 
 pub fn newNativePtrMemo(_cap: i64) -> NativePtrMemo {
     NativePtrMemo {
-        inner: Mutex::new(PtrMemoInner {
+        inner: SpinLock::new(PtrMemoInner {
             small: Vec::with_capacity(4),
             map: None,
         }),
@@ -36,7 +93,7 @@ pub fn nativePtrMemoApply(m: &NativePtrMemo, f: Func1<Value, Value>, v: Value) -
         return f(v);
     };
     {
-        let st = m.inner.lock().unwrap();
+        let st = m.inner.lock();
         if let Some(ref mp) = st.map {
             if let Some((_, val)) = mp.get(&id) {
                 return val.clone();
@@ -50,7 +107,7 @@ pub fn nativePtrMemoApply(m: &NativePtrMemo, f: Func1<Value, Value>, v: Value) -
         }
     }
     let res = f(v.clone());
-    let mut st = m.inner.lock().unwrap();
+    let mut st = m.inner.lock();
     if let Some(ref mut mp) = st.map {
         mp.insert(id, (v, res.clone()));
         return res;
@@ -75,18 +132,18 @@ pub fn nativePtrMemoApply(m: &NativePtrMemo, f: Func1<Value, Value>, v: Value) -
 }
 
 pub struct NativeStrInterner {
-    by_str: Mutex<FxHashMap<String, String>>,
+    by_str: SpinLock<FxHashMap<String, String>>,
 }
 
 pub fn newNativeStrInterner(cap_hint: i64) -> NativeStrInterner {
     let cap = (cap_hint.max(16)) as usize;
     NativeStrInterner {
-        by_str: Mutex::new(FxHashMap::with_capacity_and_hasher(cap, Default::default())),
+        by_str: SpinLock::new(FxHashMap::with_capacity_and_hasher(cap, Default::default())),
     }
 }
 
 pub fn nativeStrIntern(m: &NativeStrInterner, s: &str) -> String {
-    let mut map = m.by_str.lock().unwrap();
+    let mut map = m.by_str.lock();
     if let Some(id) = map.get(s) {
         return id.clone();
     }

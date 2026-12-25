@@ -772,19 +772,18 @@ emitSharedOutputs cfg emitModular emitBundle outcomes = do
     outDir = cfg.options.outputDir
     allHelpers = foldl (\acc o -> Set.union acc o.runtimeHelpers) Set.empty outcomes
   when emitModular do
-    mkdirAndWriteIfChanged outDir (joinPath outDir "package.json") "{\"type\":\"module\"}\n"
-    unless (Set.isEmpty allHelpers) $
-      mkdirAndWriteIfChanged outDir (joinPath outDir RN.runtimeModuleFile) (printRuntime allHelpers)
-    for_ cfg.targetMains \mn -> do
-      let modDir = joinPath outDir mn
-      mkdirAndWriteIfChanged modDir (joinPath modDir "main.mjs") (printEntrypoint mn)
+    let w f c = mkdirAndWriteIfChanged outDir (joinPath outDir f) c
+    w "package.json" "{\"type\":\"module\"}\n"
+    unless cfg.options.devMode $ w ".purjs-dev-stamp" "release\n"
+    unless (Set.isEmpty allHelpers) $ w RN.runtimeModuleFile (printRuntime allHelpers)
+    for_ cfg.targetMains \mn ->
+      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.mjs")
+        (printEntrypoint mn)
   when emitBundle do
     let blocks = Array.mapMaybe _.bundleBlock outcomes
-    Profile.measureEffect cfg.profile "bundle" "" do
-      for_ cfg.targetMains \mn -> do
-        let modDir = joinPath outDir mn
-        mkdirAndWriteIfChanged modDir (joinPath modDir "main.bundle.mjs")
-          (printBundleFromBlocks (ModuleName mn) blocks)
+    Profile.measureEffect cfg.profile "bundle" "" $ for_ cfg.targetMains \mn ->
+      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.bundle.mjs")
+        (printBundleFromBlocks (ModuleName mn) blocks)
 
 makeBuildOptions
   :: GenerateConfig

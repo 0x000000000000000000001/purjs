@@ -1,6 +1,7 @@
 use purust_core::{Func1, Func2, Value};
 use rustc_hash::FxHashMap;
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -59,10 +60,58 @@ struct MuWorkerPool {
 
 std::thread_local! {
     static IN_MU_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_SUB_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static MU_POOL: OnceLock<MuWorkerPool> = OnceLock::new();
+static SUB_POOL: OnceLock<SubWorkerPool> = OnceLock::new();
+static ACTIVE_DAG_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static BATCH_IMMORTAL: AtomicBool = AtomicBool::new(false);
+
+type SubTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct SubWorkerPool {
+    num_workers: usize,
+    queue: Arc<(Mutex<VecDeque<SubTask>>, Condvar)>,
+}
+
+impl SubWorkerPool {
+    fn global() -> &'static Self {
+        SUB_POOL.get_or_init(|| {
+            let num_workers = perf_core_count().saturating_sub(1).max(1);
+            let queue: Arc<(Mutex<VecDeque<SubTask>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::with_capacity(64)), Condvar::new()));
+            for wid in 0..num_workers {
+                let q = queue.clone();
+                std::thread::Builder::new()
+                    .name(format!("purjs-sub-{wid}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn(move || {
+                        IN_SUB_POOL.with(|c| c.set(true));
+                        loop {
+                            let task = {
+                                let (lock, cvar) = &*q;
+                                let mut g = lock.lock().unwrap();
+                                while g.is_empty() {
+                                    g = cvar.wait(g).unwrap();
+                                }
+                                g.pop_front().unwrap()
+                            };
+                            task();
+                        }
+                    })
+                    .expect("spawn purjs sub worker");
+            }
+            SubWorkerPool { num_workers, queue }
+        })
+    }
+
+    fn push(&self, t: SubTask) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock().unwrap().push_back(t);
+        cvar.notify_one();
+    }
+}
 
 pub fn enableBatchMode() {
     let enabled = std::env::var("MU_NO_IMMORTAL").ok().as_deref() != Some("1");
@@ -201,8 +250,68 @@ pub fn parMap(f: Func1<Value, Value>, xs: &[Value]) -> Vec<Value> {
     if n == 0 {
         return Vec::new();
     }
-    if n == 1 {
-        return vec![f(xs[0].clone())];
+    if n == 1 || IN_SUB_POOL.with(|c| c.get()) {
+        return xs.iter().map(|x| f(x.clone())).collect();
+    }
+    if IN_MU_POOL.with(|c| c.get()) {
+        let pool = MuWorkerPool::global();
+        let active = ACTIVE_DAG_WORKERS.load(Ordering::Relaxed);
+        let idle = pool.num_workers.saturating_sub(active);
+        if idle == 0 {
+            return xs.iter().map(|x| f(x.clone())).collect();
+        }
+        let sub = SubWorkerPool::global();
+        let helper_count = idle.min(n - 1).min(sub.num_workers);
+        struct SubBatch {
+            xs: Vec<Value>,
+            f: Func1<Value, Value>,
+            next: AtomicUsize,
+            out: Vec<Mutex<Option<Value>>>,
+            remaining: Mutex<usize>,
+            done_cv: Condvar,
+        }
+        let batch = Arc::new(SubBatch {
+            xs: xs.to_vec(),
+            f,
+            next: AtomicUsize::new(0),
+            out: (0..n).map(|_| Mutex::new(None)).collect(),
+            remaining: Mutex::new(helper_count),
+            done_cv: Condvar::new(),
+        });
+        fn drain(b: &SubBatch) {
+            let n = b.xs.len();
+            loop {
+                let i = b.next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return;
+                }
+                let val = (b.f)(b.xs[i].clone());
+                *b.out[i].lock().unwrap() = Some(val);
+            }
+        }
+        for _ in 0..helper_count {
+            let b = batch.clone();
+            sub.push(Box::new(move || {
+                drain(&b);
+                let mut rem = b.remaining.lock().unwrap();
+                *rem -= 1;
+                if *rem == 0 {
+                    b.done_cv.notify_one();
+                }
+            }));
+        }
+        drain(&batch);
+        {
+            let mut rem = batch.remaining.lock().unwrap();
+            while *rem > 0 {
+                rem = batch.done_cv.wait(rem).unwrap();
+            }
+        }
+        return batch
+            .out
+            .iter()
+            .map(|slot| slot.lock().unwrap().take().unwrap())
+            .collect();
     }
     let pool = MuWorkerPool::global();
     let workers = pool.num_workers.min(n);
@@ -386,7 +495,16 @@ pub fn runDag(
                 let snap = g.shared_env.clone();
                 (node, snap)
             };
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    ACTIVE_DAG_WORKERS.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            ACTIVE_DAG_WORKERS.fetch_add(1, Ordering::Relaxed);
+            let _active_guard = ActiveGuard;
             let res = worker_fn(snap, node as i64);
+            drop(_active_guard);
             let is_err = is_err_fn(res.clone());
             let mut g = state.lock().unwrap();
             if is_err {

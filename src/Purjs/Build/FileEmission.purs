@@ -2,6 +2,7 @@
 module Purjs.Build.FileEmission
   ( isMissingFile
   , mkdirAndWriteIfChanged
+  , writeFileDirect
   , writeTextFileIfChanged
   ) where
 
@@ -19,6 +20,7 @@ import Node.FS.Aff as FS
 
 foreign import isMissingFile :: Error -> Boolean
 foreign import mkdirAndWriteIfChanged :: String -> String -> String -> Effect Unit
+foreign import writeFileDirect :: String -> String -> String -> Effect Unit
 
 writeTextFileIfChanged :: String -> String -> Aff Unit
 writeTextFileIfChanged path contents = do

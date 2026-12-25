@@ -405,7 +405,7 @@ stepLet
 stepLet env fuel ident lvl val body
   | fuel <= 0 = pure (NeutralExpr (Let ident lvl val body))
   | local lvl body = pure val
-  | not (hasFreeLevel lvl body) && isPureVal env val = pure body
+  | isPureVal env val && not (hasFreeLevel lvl body) = pure body
   | isAtomicSub val body = do
       let subbed = replaceLevelWithExpr lvl val body
       simplifyExpr env (fuel - 1) subbed
@@ -460,17 +460,14 @@ tryInlineProjected
   -> NeutralExpr
   -> State Int NeutralExpr
 tryInlineProjected env fuel ident lvl val body =
-  let
-    fvs = freeLevels val
-  in
-    if
-      isPureVal env val
-        && bounded Budget.inlineBody val
-        && onlyProjectedOrTagChecked lvl fvs body then do
-      subbed <- replaceWithFreshM lvl val body
-      simplifyExpr env (fuel - 1) subbed
-    else
-      pure (NeutralExpr (Let ident lvl val body))
+  if
+    isPureVal env val
+      && bounded Budget.inlineBody val
+      && onlyProjectedOrTagChecked lvl (freeLevels val) body then do
+    subbed <- replaceWithFreshM lvl val body
+    simplifyExpr env (fuel - 1) subbed
+  else
+    pure (NeutralExpr (Let ident lvl val body))
 
 tryInlineLambda
   :: SimplifyEnv
@@ -480,26 +477,25 @@ tryInlineLambda
   -> NeutralExpr
   -> NeutralExpr
   -> State Int NeutralExpr
-tryInlineLambda env fuel ident lvl val body =
-  let
-    uses = countLevelCap (Budget.smallInlineMaxUses + 1) lvl body
-    fvs = freeLevels val
-    canInline =
-      bounded Budget.inlineBody val
-        &&
-          ( (uses == 1 && not (capturesAny lvl fvs body))
-              ||
-                ( not (hasLetRec val) && uses <= Budget.smallInlineMaxUses
-                    && exprSizeCap Budget.smallInlineMaxNodes val < Budget.smallInlineMaxNodes
-                    && allUsesAreCalls lvl fvs body
-                )
-          )
-  in
-    if canInline then do
-      subbed <- replaceWithFreshM lvl val body
-      simplifyExpr env (fuel - 1) subbed
-    else
+tryInlineLambda env fuel ident lvl val body
+  | not (bounded Budget.inlineBody val) =
       pure (NeutralExpr (Let ident lvl val body))
+  | otherwise =
+      let
+        uses = countLevelCap (Budget.smallInlineMaxUses + 1) lvl body
+        canInline =
+          if uses == 1 then not (capturesAny lvl (freeLevels val) body)
+          else
+            uses > 0 && uses <= Budget.smallInlineMaxUses
+              && not (hasLetRec val)
+              && exprSizeCap Budget.smallInlineMaxNodes val < Budget.smallInlineMaxNodes
+              && allUsesAreCalls lvl (freeLevels val) body
+      in
+        if canInline then do
+          subbed <- replaceWithFreshM lvl val body
+          simplifyExpr env (fuel - 1) subbed
+        else
+          pure (NeutralExpr (Let ident lvl val body))
 
 replaceWithFreshM :: Level -> NeutralExpr -> NeutralExpr -> State Int NeutralExpr
 replaceWithFreshM target replacement = go

@@ -1,9 +1,13 @@
 -- | Host-backed parallelism primitives (Rust threads on native, sequential on JS).
 module Purjs.Build.Parallel
-  ( JobPool
+  ( AsyncQueue
+  , JobPool
   , Future
   , FutureMap
   , defaultJobs
+  , newAsyncQueue
+  , enqueueAsync
+  , awaitAsyncQueue
   , newJobPool
   , forkRaw
   , completeJob
@@ -22,6 +26,7 @@ import Prelude
 
 import Effect (Effect)
 
+foreign import data AsyncQueue :: Type
 foreign import data JobPool :: Type
 foreign import data AnyFuture :: Type
 foreign import data AnyFutureMap :: Type
@@ -33,6 +38,9 @@ newtype FutureMap :: Type -> Type
 newtype FutureMap a = FutureMap AnyFutureMap
 
 foreign import defaultJobs :: Effect Int
+foreign import newAsyncQueue :: Int -> Effect AsyncQueue
+foreign import enqueueAsync :: AsyncQueue -> Effect Unit -> Effect Unit
+foreign import awaitAsyncQueue :: AsyncQueue -> Effect Unit
 foreign import newJobPool :: Int -> Effect JobPool
 foreign import forkRaw :: JobPool -> Effect Unit -> Effect Unit
 foreign import completeJobImpl :: forall a. JobPool -> a -> Effect Unit

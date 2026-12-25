@@ -223,6 +223,7 @@ atMostOneAssignPerPath accId = goBlock
     JsWhile _ b -> not (blockAssigns b)
     JsFor r -> not (blockAssigns r.body)
     JsForIn r -> not (blockAssigns r.body)
+    JsLabeled _ b -> goBlock b
     _ -> true
 
   blockAssigns bs = Array.any stmtAssigns bs
@@ -233,6 +234,7 @@ atMostOneAssignPerPath accId = goBlock
     JsWhile _ b -> blockAssigns b
     JsFor r -> blockAssigns r.body
     JsForIn r -> blockAssigns r.body
+    JsLabeled _ b -> blockAssigns b
     _ -> false
 
 -- | Ensure `aliasId` (the snapshot of `accId` taken at loop head) is NEVER
@@ -323,8 +325,8 @@ verifySafeUsage accId targets keySet = all checkStmt
         && all checkStmt r.body
     JsForIn r ->
       checkExpr r.objExpr && (Set.member r.keyIdent targets || all checkStmt r.body)
-    JsContinue -> true
-    JsBreak -> true
+    JsLabeled _ b -> all checkStmt b
+    _ -> true
 
   checkExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop | Set.member id targets ->
@@ -481,62 +483,40 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
         , stmts: [ JsExprStmt (JsAssign (JsVar (Qualified Nothing plan.accId)) (rwExpr rhs)) ]
         }
 
+  emitOne acc s = acc { stmts = Array.snoc acc.stmts s }
+  rwSub acc b wrap =
+    let
+      rb = rewriteLoopStmts plan acc.nextTmp b
+    in
+      { nextTmp: rb.nextTmp, stmts: Array.snoc acc.stmts (wrap rb.stmts) }
+
   step acc stmt = case stmt of
     JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) rhs) | id == plan.accId ->
       let
         emitted = emitAssignRhs acc.nextTmp rhs
       in
         { nextTmp: emitted.nextTmp, stmts: acc.stmts <> emitted.stmts }
-    JsConst bs ->
-      acc { stmts = Array.snoc acc.stmts (JsConst (map (\(Tuple id e) -> Tuple id (rwExpr e)) bs)) }
-    JsLet bs ->
-      acc
-        { stmts = Array.snoc acc.stmts
-            (JsLet (map (\(Tuple id mb) -> Tuple id (map rwExpr mb)) bs))
-        }
-    JsExprStmt e ->
-      acc { stmts = Array.snoc acc.stmts (JsExprStmt (rwExpr e)) }
-    JsReturn mb ->
-      acc { stmts = Array.snoc acc.stmts (JsReturn (map rwReturnExpr mb)) }
+    JsConst bs -> emitOne acc (JsConst (map (\(Tuple id e) -> Tuple id (rwExpr e)) bs))
+    JsLet bs -> emitOne acc (JsLet (map (\(Tuple id mb) -> Tuple id (map rwExpr mb)) bs))
+    JsExprStmt e -> emitOne acc (JsExprStmt (rwExpr e))
+    JsReturn mb -> emitOne acc (JsReturn (map rwReturnExpr mb))
     JsIf c t f ->
       let
         rt = rewriteLoopStmts plan acc.nextTmp t
         rf = rewriteLoopStmts plan rt.nextTmp f
       in
-        { nextTmp: rf.nextTmp
-        , stmts: Array.snoc acc.stmts (JsIf (rwExpr c) rt.stmts rf.stmts)
-        }
-    JsWhile c b ->
-      let
-        rb = rewriteLoopStmts plan acc.nextTmp b
-      in
-        { nextTmp: rb.nextTmp
-        , stmts: Array.snoc acc.stmts (JsWhile (rwExpr c) rb.stmts)
-        }
-    JsFor r ->
-      let
-        rb = rewriteLoopStmts plan acc.nextTmp r.body
-      in
-        { nextTmp: rb.nextTmp
-        , stmts: Array.snoc acc.stmts
-            ( JsFor r
-                { initExpr = rwExpr r.initExpr
-                , endIdent = map (\(Tuple id e) -> Tuple id (rwExpr e)) r.endIdent
-                , cond = rwExpr r.cond
-                , step = rwExpr r.step
-                , body = rb.stmts
-                }
-            )
-        }
-    JsForIn r ->
-      let
-        rb = rewriteLoopStmts plan acc.nextTmp r.body
-      in
-        { nextTmp: rb.nextTmp
-        , stmts: Array.snoc acc.stmts (JsForIn r { objExpr = rwExpr r.objExpr, body = rb.stmts })
-        }
-    JsContinue -> acc { stmts = Array.snoc acc.stmts JsContinue }
-    JsBreak -> acc { stmts = Array.snoc acc.stmts JsBreak }
+        { nextTmp: rf.nextTmp, stmts: Array.snoc acc.stmts (JsIf (rwExpr c) rt.stmts rf.stmts) }
+    JsWhile c b -> rwSub acc b (JsWhile (rwExpr c))
+    JsFor r -> rwSub acc r.body \b -> JsFor r
+      { initExpr = rwExpr r.initExpr
+      , endIdent = map (\(Tuple id e) -> Tuple id (rwExpr e)) r.endIdent
+      , cond = rwExpr r.cond
+      , step = rwExpr r.step
+      , body = b
+      }
+    JsForIn r -> rwSub acc r.body (\b -> JsForIn r { objExpr = rwExpr r.objExpr, body = b })
+    JsLabeled l b -> rwSub acc b (JsLabeled l)
+    other -> emitOne acc other
 
   rwExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop

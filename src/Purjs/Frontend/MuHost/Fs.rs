@@ -1,10 +1,11 @@
 use purust_core::{Func1, Value};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::io::Write;
+use std::cell::Cell;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 pub struct ReadResult {
@@ -53,6 +54,186 @@ pub struct MuLock {
     mu: Mutex<()>,
 }
 
+struct FsJob {
+    func: *const (dyn Fn(usize) + Sync),
+    workers: usize,
+    done_lock: *const Mutex<usize>,
+    done_cv: *const Condvar,
+    panic: *const Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+unsafe impl Send for FsJob {}
+
+struct FsPoolState {
+    epoch: u64,
+    job: Option<FsJob>,
+}
+
+struct FsWorkerPool {
+    num_workers: usize,
+    dispatch_lock: Mutex<()>,
+    state: Arc<(Mutex<FsPoolState>, Condvar)>,
+}
+
+std::thread_local! {
+    static IN_FS_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+static FS_POOL: OnceLock<FsWorkerPool> = OnceLock::new();
+
+impl FsWorkerPool {
+    fn global() -> &'static Self {
+        FS_POOL.get_or_init(|| {
+            let num_workers = std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(2)
+                .clamp(2, 8);
+            let state = Arc::new((
+                Mutex::new(FsPoolState { epoch: 0, job: None }),
+                Condvar::new(),
+            ));
+            for wid in 0..num_workers {
+                let st = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name(format!("purjs-fs-{wid}"))
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        IN_FS_POOL.with(|c| c.set(true));
+                        let mut seen_epoch = 0u64;
+                        let (lock, cv) = &*st;
+                        loop {
+                            let job = {
+                                let mut g = lock.lock().unwrap();
+                                while g.epoch == seen_epoch {
+                                    g = cv.wait(g).unwrap();
+                                }
+                                seen_epoch = g.epoch;
+                                match g.job.as_ref() {
+                                    Some(j) if wid < j.workers => Some(FsJob {
+                                        func: j.func,
+                                        workers: j.workers,
+                                        done_lock: j.done_lock,
+                                        done_cv: j.done_cv,
+                                        panic: j.panic,
+                                    }),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(j) = job {
+                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    || unsafe { (&*j.func)(wid) },
+                                ));
+                                if let Err(p) = res {
+                                    let mut pg = unsafe { (&*j.panic).lock().unwrap() };
+                                    if pg.is_none() {
+                                        *pg = Some(p);
+                                    }
+                                }
+                                let mut rem = unsafe { (&*j.done_lock).lock().unwrap() };
+                                *rem -= 1;
+                                if *rem == 0 {
+                                    unsafe { (&*j.done_cv).notify_one() };
+                                }
+                            }
+                        }
+                    })
+                    .expect("spawn purjs fs worker");
+            }
+            FsWorkerPool {
+                num_workers,
+                dispatch_lock: Mutex::new(()),
+                state,
+            }
+        })
+    }
+
+    fn run<F: Fn(usize) + Sync>(&self, workers: usize, f: F) {
+        let w = workers.min(self.num_workers);
+        if w <= 1 {
+            f(0);
+            return;
+        }
+        if IN_FS_POOL.with(|c| c.get()) {
+            std::thread::scope(|s| {
+                for wid in 0..w {
+                    let f_ref = &f;
+                    s.spawn(move || f_ref(wid));
+                }
+            });
+            return;
+        }
+        let _dispatch = self.dispatch_lock.lock().unwrap();
+        let f_dyn: &(dyn Fn(usize) + Sync) = &f;
+        let f_ptr: *const (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(f_dyn) };
+        let done_lock = Mutex::new(w);
+        let done_cv = Condvar::new();
+        let panic_slot: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
+        {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            g.job = Some(FsJob {
+                func: f_ptr,
+                workers: w,
+                done_lock: &done_lock,
+                done_cv: &done_cv,
+                panic: &panic_slot,
+            });
+            g.epoch += 1;
+            cv.notify_all();
+        }
+        {
+            let mut rem = done_lock.lock().unwrap();
+            while *rem > 0 {
+                rem = done_cv.wait(rem).unwrap();
+            }
+        }
+        {
+            let (lock, _) = &*self.state;
+            lock.lock().unwrap().job = None;
+        }
+        if let Some(p) = panic_slot.into_inner().unwrap() {
+            std::panic::resume_unwind(p);
+        }
+    }
+}
+
+fn parallel_collect<T: Send, F: Fn(usize) -> T + Sync>(
+    n: usize,
+    seq_threshold: usize,
+    f: F,
+) -> Vec<T> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if n <= seq_threshold {
+        return (0..n).map(f).collect();
+    }
+    let pool = FsWorkerPool::global();
+    let workers = pool.num_workers.min(n);
+    let next = AtomicUsize::new(0);
+    let buckets: Vec<Mutex<Vec<(usize, T)>>> = (0..workers)
+        .map(|_| Mutex::new(Vec::with_capacity(n / workers + 8)))
+        .collect();
+    pool.run(workers, |wid| {
+        let mut local = Vec::with_capacity(n / workers + 8);
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            local.push((i, f(i)));
+        }
+        *buckets[wid].lock().unwrap() = local;
+    });
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for b in buckets {
+        for (i, val) in b.into_inner().unwrap() {
+            slots[i] = Some(val);
+        }
+    }
+    slots.into_iter().map(|s| s.unwrap()).collect()
+}
+
 fn parallel_for<F: Fn(usize) + Sync>(n: usize, seq_threshold: usize, f: F) {
     if n == 0 {
         return;
@@ -63,49 +244,53 @@ fn parallel_for<F: Fn(usize) + Sync>(n: usize, seq_threshold: usize, f: F) {
         }
         return;
     }
-    let workers = std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(1)
-        .min(8)
-        .min(n);
+    let pool = FsWorkerPool::global();
+    let workers = pool.num_workers.min(n);
     let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let next_ref = &next;
-            let f_ref = &f;
-            s.spawn(move || loop {
-                let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    return;
-                }
-                f_ref(i);
-            });
+    pool.run(workers, |_wid| loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= n {
+            return;
         }
+        f(i);
     });
 }
 
+fn read_file_fast(path: &str) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if len > 0 {
+        let mut buf = vec![0u8; len];
+        if f.read_exact(&mut buf).is_ok() {
+            return String::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+        }
+        // Fallback if file shrank or wasn't regular
+        let mut f2 = std::fs::File::open(path)?;
+        let mut s = String::new();
+        f2.read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    let mut s = String::new();
+    f.read_to_string(&mut s)?;
+    Ok(s)
+}
+
 pub fn readTextFile(path: &str) -> ReadResult {
-    match std::fs::read_to_string(path) {
+    match read_file_fast(path) {
         Ok(value) => ReadResult { ok: true, value, error: String::new() },
         Err(e) => ReadResult { ok: false, value: String::new(), error: e.to_string() },
     }
 }
 
 pub fn readTextFilesPar(paths: &[String]) -> Vec<ReadFileItem> {
-    let n = paths.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let out: Vec<Mutex<Option<ReadFileItem>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    parallel_for(n, 4, |i| {
+    parallel_collect(paths.len(), 4, |i| {
         let p = &paths[i];
-        let item = match std::fs::read_to_string(p) {
+        match read_file_fast(p) {
             Ok(value) => ReadFileItem { path: p.clone(), ok: true, value, error: String::new() },
             Err(e) => ReadFileItem { path: p.clone(), ok: false, value: String::new(), error: e.to_string() },
-        };
-        *out[i].lock().unwrap() = Some(item);
-    });
-    out.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
+        }
+    })
 }
 
 pub fn writeTextFile(path: &str, content: &str) -> WriteResult {
@@ -116,14 +301,9 @@ pub fn writeTextFile(path: &str, content: &str) -> WriteResult {
 }
 
 pub fn statFilesPar(paths: &[String]) -> Vec<StatItem> {
-    let n = paths.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let out: Vec<Mutex<Option<StatItem>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    parallel_for(n, 8, |i| {
+    parallel_collect(paths.len(), 8, |i| {
         let p = &paths[i];
-        let item = match std::fs::metadata(p) {
+        match std::fs::metadata(p) {
             Ok(info) => {
                 let mtime_ns = info
                     .modified()
@@ -144,10 +324,8 @@ pub fn statFilesPar(paths: &[String]) -> Vec<StatItem> {
                 mtimeNs: String::new(),
                 size: 0,
             },
-        };
-        *out[i].lock().unwrap() = Some(item);
-    });
-    out.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
+        }
+    })
 }
 
 pub fn writeFilesPar(items: &[WriteFileItem]) -> WriteResult {
@@ -155,7 +333,7 @@ pub fn writeFilesPar(items: &[WriteFileItem]) -> WriteResult {
     if n == 0 {
         return WriteResult { ok: true, error: String::new() };
     }
-    let mut dirs = HashSet::new();
+    let mut dirs = FxHashSet::default();
     for it in items {
         if let Some(d) = Path::new(&it.path).parent() {
             if dirs.insert(d.to_path_buf()) {
@@ -381,13 +559,14 @@ pub fn flushAsyncOutputWriter(_x: Value) -> WriteResult {
     WriteResult { ok: true, error: String::new() }
 }
 
-fn match_wildcard(pat: &str, text: &str) -> bool {
-    glob::Pattern::new(pat)
-        .map(|p| p.matches(text))
-        .unwrap_or(false)
+enum SuffixMatcher<'a> {
+    Any,
+    EndsWith(&'a str),
+    BaseGlob(Option<glob::Pattern>),
+    RelGlob(Option<glob::Pattern>),
 }
 
-fn expand_double_star(pat: &str, idx: usize, add: &mut impl FnMut(String)) {
+fn expand_double_star_vec(pat: &str, idx: usize) -> Vec<String> {
     let raw_prefix = &pat[..idx];
     let prefix = raw_prefix.trim_end_matches('/');
     let prefix = if prefix.is_empty() {
@@ -395,18 +574,25 @@ fn expand_double_star(pat: &str, idx: usize, add: &mut impl FnMut(String)) {
     } else {
         prefix
     };
+    let root_path = Path::new(prefix);
     let suffix = pat[idx + 2..].trim_start_matches('/');
     let has_slash = suffix.contains('/');
-    let Ok(real_root) = std::fs::canonicalize(prefix) else { return; };
-    let mut visited = HashSet::new();
-    visited.insert(real_root);
+    let matcher = if suffix.is_empty() {
+        SuffixMatcher::Any
+    } else if !has_slash && suffix.starts_with('*') && !suffix[1..].contains(['*', '?', '[']) {
+        SuffixMatcher::EndsWith(&suffix[1..])
+    } else if !has_slash {
+        SuffixMatcher::BaseGlob(glob::Pattern::new(suffix).ok())
+    } else {
+        SuffixMatcher::RelGlob(glob::Pattern::new(suffix).ok())
+    };
+    let mut visited: Option<FxHashSet<PathBuf>> = None;
     let mut matched = Vec::new();
     fn walk(
         root: &Path,
         dir: &Path,
-        suffix: &str,
-        has_slash: bool,
-        visited: &mut HashSet<PathBuf>,
+        matcher: &SuffixMatcher<'_>,
+        visited: &mut Option<FxHashSet<PathBuf>>,
         matched: &mut Vec<String>,
     ) {
         let Ok(rd) = std::fs::read_dir(dir) else { return; };
@@ -414,15 +600,22 @@ fn expand_double_star(pat: &str, idx: usize, add: &mut impl FnMut(String)) {
             let full = ent.path();
             let Ok(ft) = ent.file_type() else { continue; };
             if ft.is_dir() {
-                walk(root, &full, suffix, has_slash, visited, matched);
+                walk(root, &full, matcher, visited, matched);
                 continue;
             }
             if ft.is_symlink() {
                 let Ok(meta) = std::fs::metadata(&full) else { continue; };
                 if meta.is_dir() {
+                    let set = visited.get_or_insert_with(|| {
+                        let mut s = FxHashSet::default();
+                        if let Ok(rr) = std::fs::canonicalize(root) {
+                            s.insert(rr);
+                        }
+                        s
+                    });
                     if let Ok(real_dir) = std::fs::canonicalize(&full) {
-                        if visited.insert(real_dir) {
-                            walk(root, &full, suffix, has_slash, visited, matched);
+                        if set.insert(real_dir) {
+                            walk(root, &full, matcher, visited, matched);
                         }
                     }
                     continue;
@@ -431,55 +624,59 @@ fn expand_double_star(pat: &str, idx: usize, add: &mut impl FnMut(String)) {
                     continue;
                 }
             }
-            let rel = full.strip_prefix(root).unwrap_or(&full);
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            let base = ent.file_name().to_string_lossy().into_owned();
-            let ok = if suffix.is_empty() {
-                true
-            } else if !has_slash {
-                match_wildcard(suffix, &base)
-            } else if match_wildcard(suffix, &rel_s) {
-                true
-            } else {
-                rel_s.match_indices('/').any(|(i, _)| match_wildcard(suffix, &rel_s[i + 1..]))
+            let ok = match matcher {
+                SuffixMatcher::Any => true,
+                SuffixMatcher::EndsWith(ext) => {
+                    ent.file_name().to_str().is_some_and(|b| b.ends_with(ext))
+                }
+                SuffixMatcher::BaseGlob(Some(gp)) => {
+                    gp.matches(&ent.file_name().to_string_lossy())
+                }
+                SuffixMatcher::BaseGlob(None) | SuffixMatcher::RelGlob(None) => false,
+                SuffixMatcher::RelGlob(Some(gp)) => {
+                    let rel = full.strip_prefix(root).unwrap_or(&full);
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    gp.matches(&rel_s)
+                        || rel_s.match_indices('/').any(|(i, _)| gp.matches(&rel_s[i + 1..]))
+                }
             };
             if ok {
                 matched.push(full.to_string_lossy().into_owned());
             }
         }
     }
-    walk(Path::new(prefix), Path::new(prefix), suffix, has_slash, &mut visited, &mut matched);
+    walk(root_path, root_path, &matcher, &mut visited, &mut matched);
     matched.sort();
-    for m in matched {
-        add(m);
+    matched
+}
+
+fn expand_single_glob(pat: &str) -> Vec<String> {
+    if !pat.contains(['*', '?', '[']) {
+        return vec![pat.to_owned()];
     }
+    if let Some(idx) = pat.find("**") {
+        return expand_double_star_vec(pat, idx);
+    }
+    if let Ok(paths) = glob::glob(pat) {
+        let mut ms: Vec<String> = paths
+            .filter_map(Result::ok)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        ms.sort();
+        return ms;
+    }
+    Vec::new()
 }
 
 pub fn expandGlobs(patterns: &[String]) -> Vec<String> {
-    let mut seen = HashSet::with_capacity(patterns.len() * 4);
-    let mut out = Vec::with_capacity(patterns.len() * 4);
-    let mut add = |p: String| {
-        if seen.insert(p.clone()) {
-            out.push(p);
-        }
-    };
-    for pat in patterns {
-        if !pat.contains(['*', '?', '[']) {
-            add(pat.clone());
-            continue;
-        }
-        if let Some(idx) = pat.find("**") {
-            expand_double_star(pat, idx, &mut add);
-            continue;
-        }
-        if let Ok(paths) = glob::glob(pat) {
-            let mut ms: Vec<String> = paths
-                .filter_map(Result::ok)
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            ms.sort();
-            for m in ms {
-                add(m);
+    let per_pat = parallel_collect(patterns.len(), 2, |i| expand_single_glob(&patterns[i]));
+    let total: usize = per_pat.iter().map(Vec::len).sum();
+    let mut seen = FxHashSet::with_capacity_and_hasher(total, Default::default());
+    let mut out = Vec::with_capacity(total);
+    for batch in per_pat {
+        for p in batch {
+            if seen.insert(p.clone()) {
+                out.push(p);
             }
         }
     }

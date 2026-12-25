@@ -24,6 +24,7 @@ import Effect.Class (liftEffect)
 import Effect.Console as Console
 import Effect.Exception (error, message)
 import Main.Generate as Generate
+import Main.Generate.DevDirect as DevDirect
 import Main.Init as Init
 import Main.Options (Options)
 import Main.Options as Options
@@ -36,7 +37,11 @@ import Purjs.Build.Profile as Profile
 import Purjs.Build.StubCache as StubCache
 import Purjs.CodeGen.Directives (loadPurjsDirectives, purjsDirectivesHash)
 import Purjs.Foreign.Contracts (verifyContracts)
-import Purjs.Foreign.JsFiles (extractForeignModuleRefs, resolveForeignJs)
+import Purjs.Foreign.JsFiles
+  ( extractForeignModuleRefs
+  , newForeignScanCache
+  , resolveForeignJs
+  )
 import Purjs.Foreign.PureFfi (extractPureFfiRules, hashPureFfiRules)
 import Purjs.Frontend.Compile
   ( FrontendConfig
@@ -88,15 +93,28 @@ run = do
         exitFailure
       Right options -> do
         MuDag.enableBatchMode
-        let
-          runOnce =
-            Metrics.measureWith options.quiet "backend total" \_ ->
-              Profile.withProfile options.profileBuild \profile ->
-                compile profile options
-          action =
-            if options.watch then Watch.runWatch options runOnce
-            else runOnce
-        runAff_ onComplete action
+        useDevFast <-
+          if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
+            useMuFrontend options
+          else pure false
+        if useDevFast && not options.watch then
+          DevDirect.runDevBuild options >>= case _ of
+            Right _ -> exitSuccess
+            Left err -> do
+              Console.error ("[purjs] error: " <> err)
+              exitFailure
+        else do
+          let
+            runOnce =
+              if useDevFast then DevDirect.runDevBuildAff options
+              else
+                Metrics.measureWith options.quiet "backend total" \_ ->
+                  Profile.withProfile options.profileBuild \profile ->
+                    compile profile options
+            action =
+              if options.watch then Watch.runWatch options runOnce
+              else runOnce
+          runAff_ onComplete action
   where
   onComplete = case _ of
     Right _ -> exitSuccess
@@ -189,6 +207,7 @@ loadInputs profile jobs options = do
 
 loadMuInputs :: Options -> Aff LoadedInputs
 loadMuInputs options = do
+  foreignCache <- liftEffect newForeignScanCache
   let
     detailed = options.verbose || options.profileBuild
     lazyEligible = not options.noCache && not options.emitTcorefn
@@ -201,6 +220,7 @@ loadMuInputs options = do
       , outputDir: options.outputDir
       , emitTcorefn: options.emitTcorefn
       , forceBuild: options.forceBuild
+      , noCache: options.noCache
       , jsonErrors: options.jsonErrors
       , censorCodes: options.censorCodes
       , strictWarnings: options.strictWarnings
@@ -208,6 +228,8 @@ loadMuInputs options = do
       , pruneToMain: isJust options.mainModule && not options.emitTcorefn
       , quiet: options.quiet
       , verbose: detailed
+      , foreignCache: Just foreignCache
+      , onModuleCompiled: Nothing
       }
   Metrics.measureDetailed options.quiet detailed "mu frontend" \_ ->
     if not lazyEligible then do

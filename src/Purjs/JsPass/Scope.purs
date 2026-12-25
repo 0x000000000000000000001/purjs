@@ -47,6 +47,7 @@ allDeclaredInStmts = foldl step Set.empty
     JsWhile _ b -> Set.union acc (allDeclaredInStmts b)
     JsFor r -> Set.union acc (Set.insert r.initIdent (allDeclaredInStmts r.body))
     JsForIn r -> Set.union acc (Set.insert r.keyIdent (allDeclaredInStmts r.body))
+    JsLabeled _ b -> Set.union acc (allDeclaredInStmts b)
     _ -> acc
 
 -- | Collect every identifier declared or bound anywhere in `stmts`, including
@@ -80,6 +81,8 @@ allBoundInStmts = foldl step Set.empty
       Set.unions [ acc, Set.singleton r.keyIdent, allBoundInExpr r.objExpr, allBoundInStmts r.body ]
     JsContinue -> acc
     JsBreak -> acc
+    JsLabeled _ b -> Set.union acc (allBoundInStmts b)
+    JsBreakLabel _ -> acc
 
 -- | Collect every identifier declared or bound inside `expr` (including arrows).
 allBoundInExpr :: JsExpr -> Set JsIdent
@@ -232,3 +235,5 @@ renameTopDecl oldId newId = map rwStmt
         JsForIn r { objExpr = objE', body = body' }
     JsContinue -> JsContinue
     JsBreak -> JsBreak
+    JsLabeled l b -> JsLabeled l (substStmts oldId repl b)
+    JsBreakLabel l -> JsBreakLabel l

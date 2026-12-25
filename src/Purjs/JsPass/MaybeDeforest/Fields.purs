@@ -145,6 +145,8 @@ onlyFieldReads target = all checkStmt
       checkExpr r.objExpr && (r.keyIdent == target || all checkStmt r.body)
     JsContinue -> true
     JsBreak -> true
+    JsLabeled _ b -> all checkStmt b
+    JsBreakLabel _ -> true
 
   checkExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop | id == target ->
@@ -291,6 +293,8 @@ countFieldReads target = foldl countStmt Map.empty
           (if r.keyIdent == target then Map.empty else countFieldReads target r.body)
     JsContinue -> acc
     JsBreak -> acc
+    JsLabeled _ b -> merge acc (countFieldReads target b)
+    JsBreakLabel _ -> acc
 
   countExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop
@@ -346,6 +350,8 @@ rewriteStmts target repl = map rwStmt
       }
     JsContinue -> JsContinue
     JsBreak -> JsBreak
+    JsLabeled l b -> JsLabeled l (map rwStmt b)
+    JsBreakLabel l -> JsBreakLabel l
 
   rwExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop
