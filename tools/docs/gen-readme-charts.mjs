@@ -229,13 +229,19 @@ const CHARTS = [
 const esc = (s) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+function hasPartialCoverage(label) {
+  const m = label.match(/\((\d+)\/(\d+)\)/);
+  return Boolean(m && Number(m[1]) < Number(m[2]));
+}
+
 function assignColor(v, minVal, maxVal, isLog = false) {
   if (maxVal <= minVal || maxVal <= 0) return 'green';
   const span = (maxVal - minVal) / maxVal;
-  const t =
+  const rawT =
     isLog && minVal > 0 && v > 0
       ? ((Math.log10(v) - Math.log10(minVal)) / (Math.log10(maxVal) - Math.log10(minVal))) * span
       : (v - minVal) / maxVal;
+  const t = Math.max(0, rawT);
   if (t < 0.2) return 'green';
   if (t < 0.4) return 'lime';
   if (t < 0.6) return 'yellow';
@@ -265,11 +271,14 @@ function buildLinearMinorTicks(ticks, maxVal, plotWidth) {
 function renderSvg(chart) {
   const th = DSO_THEME;
   const isRatio = chart.unit === 'x';
-  const minVal = Math.min(...chart.rows.map((r) => r.value));
+  const completeRows = chart.rows.filter((r) => !hasPartialCoverage(r.label));
+  const colorMinVal = Math.min(
+    ...(completeRows.length > 0 ? completeRows : chart.rows).map((r) => r.value),
+  );
   const maxVal = Math.max(...chart.rows.map((r) => r.value));
   const coloredRows = chart.rows.map((r) => ({
     ...r,
-    color: assignColor(r.value, minVal, maxVal, Boolean(chart.isLog)),
+    color: assignColor(r.value, colorMinVal, maxVal, Boolean(chart.isLog)),
   }));
   const width = 860;
   const padTop = chart.title ? 40 : 24;
