@@ -13,6 +13,7 @@ import Purjs.JsPass.DeadLocal as DeadLocal
 import Purjs.JsPass.EitherUnbox as EitherUnbox
 import Purjs.JsPass.Features (scanFeatures)
 import Purjs.JsPass.IifeSimplify as IifeSimplify
+import Purjs.JsPass.IifeSimplify.InlineLocal as InlineLocal
 import Purjs.JsPass.LoopClean as LoopClean
 import Purjs.JsPass.MaybeDeforest as MaybeDeforest
 import Purjs.JsPass.OrdDeforest as OrdDeforest
@@ -48,10 +49,12 @@ optimizeDecls stmts =
     s14 = if runRewrap0 then CtorRewrap.run s13 else s13
     s15 = if f.hasEitherCtor then EitherUnbox.run s14 else s14
     s16 = if f.hasEitherCtor then CtorRewrap.run s15 else s15
-    late = mid1 || f.hasWhile || runRewrap0 || f.hasEitherCtor
+    runInlineLocal = f.hasLocalConst && f.hasArrowCall
+    late = mid1 || f.hasWhile || runRewrap0 || f.hasEitherCtor || runInlineLocal
     s17 = if late then MaybeDeforest.run s16 else s16
     s18 = if late then IifeSimplify.run s17 else s17
-    s19 = if late then ProductDeforest.run s18 else s18
+    s18b = if runInlineLocal then InlineLocal.inlineConstLocalCalls s18 else s18
+    s19 = if late then ProductDeforest.run s18b else s18b
     s20 = if late then IifeSimplify.run s19 else s19
     s21 = if late then DeadLocal.run s20 else s20
     s22 = if late then LoopClean.run s21 else s21

@@ -22,11 +22,11 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsBinaryOp(..)
+  ( JsArrayElem(..)
+  , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
   , JsStmt(..)
-  , identToString
   )
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
@@ -41,13 +41,12 @@ import Purjs.JsPass.AstUtil
   , mapBlocksBottomUp
   , mapExprsBottomUp
   , substExpr
-  , substStmts
   )
 import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
+import Purjs.JsPass.IifeSimplify.InlineLocal (inlineTailLocalCalls)
 import Purjs.JsPass.Scope
   ( allBoundInExpr
   , allDeclaredInStmts
-  , pickFresh
   , renameCollidingDecls
   , renameCollidingInitAndExpr
   )
@@ -61,6 +60,9 @@ simplifyIifeExpr = case _ of
   JsBinary op a b -> foldBinary op a b
   JsTernary (JsBool true) t _ -> t
   JsTernary (JsBool false) _ f -> f
+  JsCall (JsProp (JsCall (JsProp s "charAt") [ JsArrayVal idx ]) "charCodeAt")
+    [ JsArrayVal (JsInt 0) ] ->
+    JsCall (JsProp s "charCodeAt") [ JsArrayVal idx ]
   JsCall (JsArrow [] body) [] ->
     case stmtsToExpr body of
       Just e -> e
@@ -291,68 +293,6 @@ flattenConstStep otherRefs acc stmt id = case _ of
             (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs e))))
   _ ->
     emitPlain acc stmt
-
--- | Inline `const fn = (p1, ...) => { <non-recursive body> }; return fn(a1, ...);`
--- | when `fn` is defined immediately before its sole tail call (typical result
--- | after TCO converts a local `go` into a `while (true)` loop).
-inlineTailLocalCalls :: Array JsStmt -> Array JsStmt
-inlineTailLocalCalls stmts =
-  let
-    n = Array.length stmts
-  in
-    if n < 2 then stmts
-    else case Array.index stmts (n - 2), Array.index stmts (n - 1) of
-      Just (JsConst bs), Just (JsReturn (Just (JsCall (JsVar (Qualified Nothing callId)) args)))
-        | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs
-        , fnId == callId
-        , countLocalRefsStmts fnId body == 0
-        , Just argExprs <- BetaReduce.extractPlainArgs args
-        , Array.length params == Array.length argExprs ->
-            let
-              prefix = Array.take (n - 2) stmts
-              argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
-            in
-              if countLocalRefsStmts fnId prefix > 0 || Set.member fnId argRefs then stmts
-              else
-                let
-                  outerDecls = Set.unions
-                    [ declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
-                  outerUsed = Set.unions
-                    [ outerDecls
-                    , allDeclaredInStmts prefix
-                    , localRefsInStmts prefix
-                    , allDeclaredInStmts body
-                    , localRefsInStmts body
-                    , Set.fromFoldable params
-                    ]
-                in
-                  prefix <> bindTailParams outerDecls outerUsed params argExprs
-                    (BetaReduce.ensureReturn body)
-      _, _ -> stmts
-
-bindTailParams
-  :: Set JsIdent -> Set JsIdent -> Array JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
-bindTailParams decls0 used0 params argExprs body0 =
-  let
-    step acc (Tuple p arg) =
-      let
-        Tuple p' body' =
-          if not (Set.member p acc.decls) then Tuple p acc.body
-          else
-            let
-              fresh = pickFresh acc.used (identToString p <> "$i")
-            in
-              Tuple fresh (substStmts p (JsVar (Qualified Nothing fresh)) acc.body)
-      in
-        { decls: Set.insert p' acc.decls
-        , used: Set.insert p' acc.used
-        , binds: Array.snoc acc.binds (JsConst (NonEmptyArray.singleton (Tuple p' arg)))
-        , body: body'
-        }
-    paramRes = foldl step { decls: decls0, used: used0, binds: [], body: body0 }
-      (Array.zip params argExprs)
-  in
-    paramRes.binds <> renameCollidingDecls paramRes.decls paramRes.used paramRes.body
 
 -- | Strip an optional trailing return from a statement-position IIFE body if
 -- | there are no early returns anywhere before the final statement.

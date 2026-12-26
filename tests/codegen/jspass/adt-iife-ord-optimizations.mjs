@@ -557,3 +557,163 @@ test('Data.Array.ST.Partial direct indexing and OrdDeforest min/max/clamp preser
     assert.equal(patchedLines[0], '2034');
   });
 });
+
+test('charAt+toCharCode fusion, Maybe if/else deforestation, and single-use local loop inlining inside ST.while', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: charlooptest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - integers',
+        '    - maybe',
+        '    - numbers',
+        '    - partial',
+        '    - st',
+        '    - strings',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST as ST',
+        'import Control.Monad.ST.Ref as STRef',
+        'import Data.Array as Array',
+        'import Data.Array.ST as STArray',
+        'import Data.Char (toCharCode)',
+        'import Data.Int.Bits ((.&.))',
+        'import Data.Maybe (Maybe(..), fromMaybe)',
+        'import Data.Number (isNaN, nan)',
+        'import Data.String.CodeUnits as SCU',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        'import Partial.Unsafe (unsafePartial)',
+        '',
+        'hashCase :: String -> Int',
+        'hashCase s = go 0 5381',
+        '  where',
+        '  len = SCU.length s',
+        '  go i h',
+        '    | i >= len = h',
+        '    | otherwise = case toCharCode <$> SCU.charAt i s of',
+        '        Just c -> go (i + 1) (((h * 31) + c) .&. 536870911)',
+        '        Nothing -> h',
+        '',
+        'hashFromMaybe :: String -> Int',
+        'hashFromMaybe s = go 0 5381',
+        '  where',
+        '  len = SCU.length s',
+        '  go i h',
+        '    | i >= len = h',
+        '    | otherwise =',
+        '        let c = fromMaybe 0 (toCharCode <$> SCU.charAt i s)',
+        '        in go (i + 1) (((h * 31) + c) .&. 536870911)',
+        '',
+        'scanRun :: Array Int -> Int -> Int -> Int',
+        'scanRun input endPos start = go start',
+        '  where',
+        '  go i',
+        '    | i >= endPos = i',
+        '    | otherwise =',
+        '        let b = unsafePartial (Array.unsafeIndex input i)',
+        '        in if b == 44 || b == 10 then i else go (i + 1)',
+        '',
+        'whileWithScanner :: Array Int -> Int',
+        'whileWithScanner input = ST.run do',
+        '  posRef <- STRef.new 0',
+        '  accRef <- STRef.new 0',
+        '  let endPos = Array.length input',
+        '  ST.while ((_ < endPos) <$> STRef.read posRef) do',
+        '    p <- STRef.read posRef',
+        '    let i = p * 2',
+        '    let b = unsafePartial (Array.unsafeIndex input p)',
+        '    if b == 44 then void (STRef.write (p + 1) posRef)',
+        '    else do',
+        '      let runEnd = scanRun input endPos (p + 1)',
+        '      void (STRef.modify (_ + (runEnd - p) + (i - i)) accRef)',
+        '      void (STRef.write runEnd posRef)',
+        '  STRef.read accRef',
+        '',
+        'whileWithEscapingClosures :: Int -> Array Int',
+        'whileWithEscapingClosures n = ST.run do',
+        '  fns <- STArray.new',
+        '  r <- STRef.new 0',
+        '  ST.while ((_ < n) <$> STRef.read r) do',
+        '    k <- STRef.read r',
+        '    let addK x = x + k',
+        '    void (STArray.push addK fns)',
+        '    void (STRef.write (k + 1) r)',
+        '  frozen <- STArray.unsafeFreeze fns',
+        '  pure (map (\\f -> f 10) frozen)',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  let astral = "A\\x01F600Z"',
+        '  let codes = map (\\idx -> fromMaybe (-1) (toCharCode <$> SCU.charAt idx astral)) [ -1, 0, 1, 2, 3, 4 ]',
+        '  log (show (hashCase "hello/world") <> "|" <> show (hashFromMaybe "hello/world") <> "|" <> show (hashCase "") <> "|" <> show (hashFromMaybe astral) <> "|" <> show (hashCase astral == hashFromMaybe astral))',
+        '  log (show codes)',
+        '  log (show (whileWithScanner [ 65, 66, 44, 67, 68, 69, 10 ]) <> "|" <> show (whileWithEscapingClosures 4) <> "|" <> show (isNaN nan))',
+        '',
+      ].join('\n'),
+    );
+
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--bundle', '--output', 'out-rel', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--dev', '--output', 'out-dev', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+
+    const relOut = execFileSync(process.execPath, [path.join(tmp, 'out-rel/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+    const devOut = execFileSync(process.execPath, [path.join(tmp, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+
+    assert.equal(relOut, devOut);
+    assert.equal(bundleOut, devOut);
+    const lines = relOut.trim().split('\n');
+    assert.equal(lines[1], '[-1,65,55357,56832,90,-1]');
+    assert.equal(lines[2], '6|[10,11,12,13]|true');
+
+    const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
+    // charAt + toCharCode fused directly to charCodeAt with zero 1-char substring allocation.
+    assert.match(relJs, /\.charCodeAt\(/);
+    assert.doesNotMatch(relJs, /\.charAt\(/);
+    // Inner scanner in whileWithScanner is inlined directly with zero arrow closure allocation.
+    const whileFnMatch = relJs.match(/const whileWithScanner = [\s\S]*?return accRef;\n\};/);
+    assert.ok(whileFnMatch, 'whileWithScanner should be emitted');
+    assert.doesNotMatch(whileFnMatch[0], /const go = \(/);
+  });
+});

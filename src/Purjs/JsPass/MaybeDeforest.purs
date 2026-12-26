@@ -83,15 +83,17 @@ tryRewriteAt constTags stmts ix = case tryRewriteConstCtorBind (rewriteBlock con
     Just r -> Just r
     Nothing -> case tryRewriteTwoIfs stmts ix of
       Just r -> Just r
-      Nothing -> case tryRewriteConstTagTernary constTags (rewriteBlock constTags) stmts ix of
+      Nothing -> case tryRewriteIfElse stmts ix of
         Just r -> Just r
-        Nothing -> case tryRewriteSingleIf constTags stmts ix of
+        Nothing -> case tryRewriteConstTagTernary constTags (rewriteBlock constTags) stmts ix of
           Just r -> Just r
-          Nothing -> case tryRewriteCompoundAndIf stmts ix of
+          Nothing -> case tryRewriteSingleIf constTags stmts ix of
             Just r -> Just r
-            Nothing -> case tryRewriteIifeChain constTags (rewriteBlock constTags) stmts ix of
+            Nothing -> case tryRewriteCompoundAndIf stmts ix of
               Just r -> Just r
-              Nothing -> tryRewriteCtorIifeConsumer (rewriteBlock constTags) stmts ix
+              Nothing -> case tryRewriteIifeChain constTags (rewriteBlock constTags) stmts ix of
+                Just r -> Just r
+                Nothing -> tryRewriteCtorIifeConsumer (rewriteBlock constTags) stmts ix
 
 tryRewriteTernaryChain :: ConstTagMap -> Array JsStmt -> Int -> Maybe RewriteStep
 tryRewriteTernaryChain constTags stmts ix = do
@@ -223,6 +225,38 @@ expandSelfReturn target repl = map go
     JsReturn (Just (JsVar (Qualified Nothing id))) | id == target -> JsReturn (Just repl)
     JsIf c t f -> JsIf c (map go t) (map go f)
     other -> other
+
+tryRewriteIfElse :: Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteIfElse stmts ix = do
+  stmt0 <- Array.index stmts ix
+  Tuple tmpId (Tuple cond (Tuple rawT (Tuple rawF (Tuple ctorT ctorF)))) <-
+    matchTernaryCtorBindWithRaw stmt0
+  if ctorT.tag == ctorF.tag then Nothing
+  else case Array.index stmts (ix + 1) of
+    Just (JsIf guard body1 body2) | not (Array.null body2) -> do
+      tag1 <- matchGuardTag tmpId guard
+      let restStmts = Array.drop (ix + 2) stmts
+      if countLocalRefsStmts tmpId restStmts > 0 then Nothing
+      else do
+        Tuple bodyT0 bodyF0 <-
+          if tag1 == ctorT.tag then Just (Tuple body1 body2)
+          else if tag1 == ctorF.tag then Just (Tuple body2 body1)
+          else Nothing
+        let
+          bodyT = if isPureExpr rawT then expandSelfReturn tmpId rawT bodyT0 else bodyT0
+          bodyF = if isPureExpr rawF then expandSelfReturn tmpId rawF bodyF0 else bodyF0
+        if
+          not (onlyFieldReads tmpId bodyT && onlyFieldReads tmpId bodyF)
+            || hasTopDeclCapture tmpId ctorT.fields bodyT
+            || hasTopDeclCapture tmpId ctorF.fields bodyF then Nothing
+        else Just
+          { nextIx: ix + 2
+          , emitted:
+              [ JsIf cond (replaceFieldReads false tmpId ctorT.fields bodyT)
+                  (replaceFieldReads false tmpId ctorF.fields bodyF)
+              ]
+          }
+    _ -> Nothing
 
 matchTernaryCtorBindWithRaw
   :: JsStmt
