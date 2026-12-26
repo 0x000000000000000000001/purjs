@@ -1397,3 +1397,151 @@ test('OrdDeforest AST unit: expression-level JsAssign mutations, guarded fall-th
   assert.equal(evalFn(fn3cAfter, 'f3c(1, 5)'), 42);
   assert.match(emit(fn3cAfter), /const \$c\$l\$1 = /);
 });
+
+test('Scope.pickFresh and renameColliding* check rendered JS names across JsIdent constructors, and MaybeDeforest avoids m_f1 shadowing/SyntaxError', async () => {
+  const Scope = await import(path.join(ROOT, 'output/Purjs.JsPass.Scope/index.js'));
+  const JsAst = await import(path.join(ROOT, 'output/Purjs.JsAst/index.js'));
+  const DataSet = await import(path.join(ROOT, 'output/Data.Set/index.js'));
+  const DataMaybe = await import(path.join(ROOT, 'output/Data.Maybe/index.js'));
+  const DataTuple = await import(path.join(ROOT, 'output/Data.Tuple/index.js'));
+  const NonEmptyArray = await import(path.join(ROOT, 'output/Data.Array.NonEmpty/index.js'));
+  const CoreFn = await import(
+    path.join(ROOT, 'output/PureScript.Backend.Optimizer.CoreFn/index.js')
+  );
+
+  const ordIdent = JsAst.ordJsIdent;
+  const setFrom = (ids) => ids.reduce((s, id) => DataSet.insert(ordIdent)(id)(s), DataSet.empty);
+  const localVarId = (id) =>
+    JsAst.JsVar.create(CoreFn.Qualified.create(DataMaybe.Nothing.value)(id));
+
+  // 1. pickFresh collides across JsUserIdent and JsSuffixedIdent by rendered JS name.
+  const userMf1 = JsAst.JsUserIdent.create('m_f1');
+  const suffCl = JsAst.JsSuffixedIdent.create('c')('l');
+  const usedMixed = setFrom([userMf1, suffCl]);
+  assert.equal(JsAst.identToString(Scope.pickFresh(usedMixed)('m_f1')), 'm_f1$1');
+  assert.equal(JsAst.identToString(Scope.pickFresh(usedMixed)('c$l')), 'c$l$1');
+
+  // 2. renameCollidingDecls and renameCollidingInitAndExpr detect rendered-name collisions
+  //    between JsUserIdent("x") in forbidden and JsGenIdent("x") in body/init.
+  const userX = JsAst.JsUserIdent.create('x');
+  const genX = JsAst.JsGenIdent.create('x');
+  const declGenX = JsAst.JsConst.create(
+    NonEmptyArray.singleton(DataTuple.Tuple.create(genX)(JsAst.JsInt.create(7))),
+  );
+  const renamedBody = Scope.renameCollidingDecls(setFrom([userX]))(setFrom([userX]))([
+    declGenX,
+    JsAst.JsReturn.create(DataMaybe.Just.create(localVarId(genX))),
+  ]);
+  assert.notEqual(JsAst.identToString(NonEmptyArray.head(renamedBody[0].value0).value0), 'x');
+  const renamedInit = Scope.renameCollidingInitAndExpr(setFrom([userX]))(setFrom([userX]))([
+    declGenX,
+  ])(localVarId(genX));
+  const renamedInitId = JsAst.identToString(NonEmptyArray.head(renamedInit.init[0].value0).value0);
+  assert.notEqual(renamedInitId, 'x');
+  assert.equal(JsAst.identToString(renamedInit.expr.value0.value1), renamedInitId);
+
+  // 3. E2E PureScript regressions for all 3 m_f1 MaybeDeforest probes vs official purs 0.15.15.
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: mf1collision',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - maybe',
+        '    - arrays',
+        '    - st',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST as ST',
+        'import Data.Array.ST as STArray',
+        'import Data.Maybe (Maybe(..))',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        '',
+        '-- Case 1: outer m_f1 must not be shadowed by hoisted field temp from m <- STArray.peek',
+        'probeSilentShadow :: Array Int -> Int',
+        'probeSilentShadow xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m_f1 <- STArray.length arr',
+        '  m <- STArray.peek 0 arr',
+        '  case m of',
+        '    Just v -> do',
+        '      void (STArray.poke 0 99 arr)',
+        '      pure (v + m_f1)',
+        '    Nothing -> pure m_f1',
+        '',
+        '-- Case 2: m_f1 declared inside the Just branch must not collide with hoisted temp',
+        'probeSameBranch :: Array Int -> Int',
+        'probeSameBranch xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m <- STArray.peek 0 arr',
+        '  case m of',
+        '    Just v -> do',
+        '      void (STArray.poke 0 99 arr)',
+        '      m_f1 <- STArray.length arr',
+        '      pure (v + m_f1)',
+        '    Nothing -> pure (-1)',
+        '',
+        '-- Case 3: earlier m_f1 dead after m must not cause SyntaxError in tryRewriteSingleIf',
+        'probeMf1Collision :: Array Int -> Int',
+        'probeMf1Collision xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m_f1 <- STArray.length arr',
+        '  void (STArray.push m_f1 arr)',
+        '  m <- STArray.peek 0 arr',
+        '  case m of',
+        '    Nothing -> pure (-1)',
+        '    Just v -> do',
+        '      void (STArray.poke 0 99 arr)',
+        '      pure (v * 3)',
+        '',
+        'main :: Effect Unit',
+        'main = log $ show (probeSilentShadow [ 10, 20 ])',
+        '  <> "|" <> show (probeSameBranch [ 10, 20 ])',
+        '  <> "|" <> show (probeMf1Collision [ 10, 20 ])',
+        '  <> "|" <> show (probeSilentShadow [])',
+        '',
+      ].join('\n'),
+    );
+
+    const outputs = {};
+    for (const [dir, flags] of [
+      ['out-rel', ['--main', 'Main', '--bundle', '-q']],
+      ['out-dev', ['--main', 'Main', '--dev', '-q']],
+    ]) {
+      execFileSync(process.execPath, [PURJS_JS, ...flags, '--output', dir], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      outputs[dir] = execFileSync(process.execPath, [path.join(tmp, dir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      });
+    }
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+
+    assert.equal(outputs['out-rel'], '12|12|30|0\n');
+    assert.equal(outputs['out-dev'], '12|12|30|0\n');
+    assert.equal(bundleOut, '12|12|30|0\n');
+  });
+});

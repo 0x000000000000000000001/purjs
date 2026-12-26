@@ -15,6 +15,8 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 7. `0b2e51c` `perf(jspass): deforest Ord IIFEs in JsFor/JsLet/JsIf headers and fuse adjacent charAt+charCodeAt`
 8. `6b17599` `docs(report): add FIX_REPORT.md for blitz-fix/purjs`
 9. `84deaae` `fix(jspass): harden charAt fusion, Maybe/Product/Ord deforestation, stmtsToExpr, and local-arrow gate`
+10. `98c9526` `docs(report): update FIX_REPORT.md with Stage 3 adversarial hardening fixes`
+11. `HEAD` `fix(jspass): check rendered JS names in Scope and pass enclosing scope into MaybeDeforest`
 
 ---
 
@@ -177,6 +179,19 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 
 ---
 
+## 8. `[P0 Sign-Off Fix]` Rendered-Name Collision Check in `Scope` and Enclosing-Scope Threading in `MaybeDeforest`
+
+- **Files:** `src/Purjs/JsPass/Scope.purs`, `src/Purjs/JsPass/MaybeDeforest/Fields.purs`, `src/Purjs/JsPass/MaybeDeforest.purs`, `src/Purjs/JsPass/MaybeDeforest/IifeCtor.purs`, `src/Purjs/JsPass/MaybeDeforest/IifeConsumer.purs`, `tests/codegen/jspass/adt-iife-ord-optimizations.mjs`
+- **Issue caught by Stage 4 adversarial sign-off:**
+  - `Scope.pickFresh`, `Scope.pickFreshSuffixed`, `renameCollidingDecls`, and `renameCollidingInitAndExpr` checked `Set JsIdent` membership/intersection by ADT constructor instead of rendered JS name (`identToString`), so `JsGenIdent "m_f1"` did not collide with `JsUserIdent (Ident "m_f1")` and `JsGenIdent "c$l"` did not collide with `JsSuffixedIdent (Ident "c") "l"`.
+  - `MaybeDeforest/Fields.purs` (`replaceGeneral`) emitted `<target>_f1` (a valid PureScript user identifier) and seeded `initUsed` only from the inner branch rather than the enclosing function/block scope, causing silent shadowing (`20` vs `12`) and `SyntaxError: Identifier 'm_f1' has already been declared` on valid PureScript code binding `m` and `m_f1` around `STArray.peek`.
+- **Fix:**
+  1. Switched `Scope.pickFresh`, `Scope.pickFreshSuffixed`, `renameCollidingDecls`, and `renameCollidingInitAndExpr` to compare rendered JS names via `Set.map identToString`, and seeded `renameColliding*`'s `initUsed` with `forbidden` and `allBoundInStmts`.
+  2. Switched `MaybeDeforest/Fields.purs` hoisted temporaries from `"_f"` to `"$f"` and threaded enclosing top-level/function/block `used` identifiers through `MaybeDeforest`, `IifeCtor`, and `IifeConsumer` into `replaceFieldReads`.
+  3. Added AST unit tests (mixed `JsUserIdent`/`JsSuffixedIdent`/`JsGenIdent` collisions) and E2E tests covering all 3 `m_f1` probes (`12|12|30|0` across `--release`, `--bundle`, and `--dev`).
+
+---
+
 ## Verification Summary
 
 ### Compiler Test Suites (all run with `CARGO_BUILD_JOBS=2 GOMAXPROCS=2 RAYON_NUM_THREADS=2`)
@@ -191,7 +206,7 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 | `npm run check:shell` | PASS (4 shell scripts checked) |
 | `tools/check/check-commit-msg.mjs` | PASS (all commits valid, zero em-dashes) |
 | `npm run test:golden` | PASS (7 files across 4 cases match) |
-| `npm run test:codegen` | PASS (38/38 tests passing, 0 failed) |
+| `npm run test:codegen` | PASS (39/39 tests passing, 0 failed) |
 | `test:passing` (`--release`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 70.1s) |
 | `test:passing` (`--dev`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 62.0s) |
 

@@ -25,12 +25,14 @@ import Purjs.JsAst
   )
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
+  , declaredInStmts
   , endsWithControlTransfer
   , isImmutablePureExpr
   , isLiteralExpr
   , isPureExpr
   , isSimpleAtom
   , localRefsInExpr
+  , localRefsInStmts
   , mapBlocksBottomUp
   , mutatedVarsInStmts
   )
@@ -63,6 +65,7 @@ run :: Array JsStmt -> Array JsStmt
 run stmts =
   let
     constTags = collectConstTagFns stmts
+    topDecls = declaredInStmts stmts
     topMut = foldl
       ( \acc s -> case s of
           JsLet bs -> foldl (\a (Tuple id _) -> Set.insert id a) acc bs
@@ -75,8 +78,9 @@ run stmts =
       ( \stmt ->
           let
             mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
+            fnUsed = Set.unions [ topDecls, allBoundInStmts [ stmt ], localRefsInStmts [ stmt ] ]
           in
-            case mapBlocksBottomUp false (rewriteBlock constTags mutated) [ stmt ] of
+            case mapBlocksBottomUp false (rewriteBlock constTags mutated fnUsed) [ stmt ] of
               [ s' ] -> s'
               _ -> stmt
       )
@@ -87,46 +91,49 @@ type RewriteStep =
   , emitted :: Array JsStmt
   }
 
-rewriteBlock :: ConstTagMap -> Set JsIdent -> Array JsStmt -> Array JsStmt
-rewriteBlock constTags mutated stmts = go 0 []
+rewriteBlock :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
+rewriteBlock constTags mutated enclosingUsed stmts = go 0 []
   where
   len = Array.length stmts
+  blkUsed = Set.unions [ enclosingUsed, allBoundInStmts stmts, localRefsInStmts stmts ]
 
   go ix acc
     | ix >= len = acc
-    | otherwise = case tryRewriteAt constTags mutated stmts ix of
+    | otherwise = case tryRewriteAt constTags mutated blkUsed stmts ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
         Nothing -> case Array.index stmts ix of
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
-tryRewriteAt :: ConstTagMap -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteAt constTags mutated stmts ix =
-  case tryRewriteConstCtorBind mutated (rewriteBlock constTags mutated) stmts ix of
-    Just r -> Just r
-    Nothing -> case tryRewriteTernaryChain constTags mutated stmts ix of
+tryRewriteAt
+  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteAt constTags mutated used stmts ix =
+  let
+    rw = rewriteBlock constTags mutated used
+  in
+    case tryRewriteConstCtorBind mutated used rw stmts ix of
       Just r -> Just r
-      Nothing -> case tryRewriteTwoIfs mutated stmts ix of
+      Nothing -> case tryRewriteTernaryChain constTags mutated used stmts ix of
         Just r -> Just r
-        Nothing -> case tryRewriteIfElse mutated stmts ix of
+        Nothing -> case tryRewriteTwoIfs mutated used stmts ix of
           Just r -> Just r
-          Nothing ->
-            case
-              tryRewriteConstTagTernary constTags mutated (rewriteBlock constTags mutated) stmts ix
-              of
-              Just r -> Just r
-              Nothing -> case tryRewriteSingleIf constTags mutated stmts ix of
+          Nothing -> case tryRewriteIfElse mutated used stmts ix of
+            Just r -> Just r
+            Nothing ->
+              case tryRewriteConstTagTernary constTags mutated used rw stmts ix of
                 Just r -> Just r
-                Nothing -> case tryRewriteCompoundAndIf mutated stmts ix of
+                Nothing -> case tryRewriteSingleIf constTags mutated used stmts ix of
                   Just r -> Just r
-                  Nothing ->
-                    case tryRewriteIifeChain constTags (rewriteBlock constTags mutated) stmts ix of
-                      Just r -> Just r
-                      Nothing ->
-                        tryRewriteCtorIifeConsumer mutated (rewriteBlock constTags mutated) stmts ix
+                  Nothing -> case tryRewriteCompoundAndIf mutated used stmts ix of
+                    Just r -> Just r
+                    Nothing ->
+                      case tryRewriteIifeChain constTags rw stmts ix of
+                        Just r -> Just r
+                        Nothing -> tryRewriteCtorIifeConsumer mutated used rw stmts ix
 
-tryRewriteTernaryChain :: ConstTagMap -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteTernaryChain constTags mutated stmts ix = do
+tryRewriteTernaryChain
+  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteTernaryChain constTags mutated used stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
   if ctorT.tag == ctorF.tag then Nothing
@@ -153,7 +160,7 @@ tryRewriteTernaryChain constTags mutated stmts ix = do
           let newStmt = JsConst (NonEmptyArray.singleton (Tuple dstId (JsTernary newCond eT' eF')))
           Just
             { nextIx: Array.length stmts
-            , emitted: rewriteBlock constTags mutated (Array.cons newStmt restStmts)
+            , emitted: rewriteBlock constTags mutated used (Array.cons newStmt restStmts)
             }
     _ -> Nothing
 
@@ -195,8 +202,8 @@ inlineTernaryFields mutated target fields expr =
         [ JsReturn (Just expr') ] -> Just expr'
         _ -> Nothing
 
-tryRewriteCompoundAndIf :: Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteCompoundAndIf mutated stmts ix = do
+tryRewriteCompoundAndIf :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteCompoundAndIf mutated used stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
   if ctorT.tag == ctorF.tag then Nothing
@@ -218,12 +225,13 @@ tryRewriteCompoundAndIf mutated stmts ix = do
           Nothing
         else do
           let
-            rewritten = replaceFieldReads mutated true tmpId ifCtor.fields [ JsIf guard2 body1 [] ]
+            rewritten =
+              replaceFieldReads mutated used true tmpId ifCtor.fields [ JsIf guard2 body1 [] ]
           Just { nextIx: ix + 2, emitted: [ JsIf ifCond rewritten [] ] }
     _ -> Nothing
 
-tryRewriteTwoIfs :: Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteTwoIfs mutated stmts ix = do
+tryRewriteTwoIfs :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteTwoIfs mutated used stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple rawT (Tuple rawF (Tuple ctorT ctorF)))) <-
     matchTernaryCtorBindWithRaw stmt0
@@ -259,8 +267,8 @@ tryRewriteTwoIfs mutated stmts ix = do
       else Just
         { nextIx: afterIdx
         , emitted:
-            [ JsIf cond (replaceFieldReads mutated false tmpId ctorT.fields bodyT)
-                (replaceFieldReads mutated false tmpId ctorF.fields bodyF)
+            [ JsIf cond (replaceFieldReads mutated used false tmpId ctorT.fields bodyT)
+                (replaceFieldReads mutated used false tmpId ctorF.fields bodyF)
             ]
         }
 
@@ -279,8 +287,8 @@ expandSelfReturn target repl = map go
     JsIf c t f -> JsIf c (map go t) (map go f)
     other -> other
 
-tryRewriteIfElse :: Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteIfElse mutated stmts ix = do
+tryRewriteIfElse :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteIfElse mutated used stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple rawT (Tuple rawF (Tuple ctorT ctorF)))) <-
     matchTernaryCtorBindWithRaw stmt0
@@ -305,8 +313,8 @@ tryRewriteIfElse mutated stmts ix = do
         else Just
           { nextIx: ix + 2
           , emitted:
-              [ JsIf cond (replaceFieldReads mutated false tmpId ctorT.fields bodyT)
-                  (replaceFieldReads mutated false tmpId ctorF.fields bodyF)
+              [ JsIf cond (replaceFieldReads mutated used false tmpId ctorT.fields bodyT)
+                  (replaceFieldReads mutated used false tmpId ctorF.fields bodyF)
               ]
           }
     _ -> Nothing
@@ -321,8 +329,9 @@ matchTernaryCtorBindWithRaw = case _ of
     Just (Tuple id (Tuple cond (Tuple t (Tuple f (Tuple ct cf)))))
   _ -> Nothing
 
-tryRewriteSingleIf :: ConstTagMap -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteSingleIf constTags mutated stmts ix = do
+tryRewriteSingleIf
+  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteSingleIf constTags mutated used stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple ctorT ctorF)) <- matchTernaryCtorBind stmt0
   if ctorT.tag == ctorF.tag then Nothing
@@ -345,11 +354,11 @@ tryRewriteSingleIf constTags mutated stmts ix = do
           hoistAllFall = case restStmts of
             [ JsReturn _ ] -> false
             _ -> true
-          body1' = replaceFieldReads mutated false tmpId ifCtor.fields body1
-          rest' = replaceFieldReads mutated hoistAllFall tmpId fallCtor.fields restStmts
+          body1' = replaceFieldReads mutated used false tmpId ifCtor.fields body1
+          rest' = replaceFieldReads mutated used hoistAllFall tmpId fallCtor.fields restStmts
         Just
           { nextIx: Array.length stmts
-          , emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock constTags mutated rest'
+          , emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock constTags mutated used rest'
           }
 
 matchTernaryCtorBind :: JsStmt -> Maybe (Tuple JsIdent (Tuple JsExpr (Tuple CtorApp CtorApp)))

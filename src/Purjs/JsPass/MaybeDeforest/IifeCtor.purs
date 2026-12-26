@@ -94,8 +94,13 @@ uniformReturnTag stmts = do
     _ -> Just acc
 
 tryRewriteConstCtorBind
-  :: Set JsIdent -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteConstCtorBind mutated rewriteBlock stmts ix = do
+  :: Set JsIdent
+  -> Set JsIdent
+  -> (Array JsStmt -> Array JsStmt)
+  -> Array JsStmt
+  -> Int
+  -> Maybe RewriteStep
+tryRewriteConstCtorBind mutated used rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId ctor <- case stmt0 of
     JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs ->
@@ -103,6 +108,15 @@ tryRewriteConstCtorBind mutated rewriteBlock stmts ix = do
     _ -> Nothing
   stmt1 <- Array.index stmts (ix + 1)
   Tuple tag1 body1 <- matchTagIf tmpId stmt1
+  let
+    emitBranch nextIx branch =
+      if not (onlyFieldReads tmpId branch) || hasTopDeclCapture tmpId ctor.fields branch then
+        Just { nextIx, emitted: Array.cons stmt0 (rewriteBlock branch) }
+      else
+        Just
+          { nextIx
+          , emitted: rewriteBlock (replaceFieldReads mutated used false tmpId ctor.fields branch)
+          }
   if countLocalRefsStmts tmpId (Array.take ix stmts) > 0 then Nothing
   else case Array.index stmts (ix + 2) >>= matchTagIf tmpId of
     Just (Tuple tag2 body2) ->
@@ -114,10 +128,7 @@ tryRewriteConstCtorBind mutated rewriteBlock stmts ix = do
         afterIdx = if hasFail then restStart + 1 else restStart
         restStmts = Array.drop afterIdx stmts
       in
-        if
-          countLocalRefsStmts tmpId restStmts > 0 || countLocalRefsStmts tmpId (Array.take ix stmts)
-            > 0 then
-          Nothing
+        if countLocalRefsStmts tmpId restStmts > 0 then Nothing
         else if not (endsWithControlTransfer body1 && endsWithControlTransfer body2) && hasFail then
           Nothing
         else do
@@ -125,43 +136,23 @@ tryRewriteConstCtorBind mutated rewriteBlock stmts ix = do
             if ctor.tag == tag1 then Just body1
             else if ctor.tag == tag2 then Just body2
             else Nothing
-          if not (onlyFieldReads tmpId chosen) || hasTopDeclCapture tmpId ctor.fields chosen then
-            Just { nextIx: afterIdx, emitted: Array.cons stmt0 (rewriteBlock chosen) }
-          else
-            Just
-              { nextIx: afterIdx
-              , emitted: rewriteBlock (replaceFieldReads mutated false tmpId ctor.fields chosen)
-              }
+          emitBranch afterIdx chosen
     Nothing ->
       let
         restStmts = Array.drop (ix + 2) stmts
       in
         if not (endsWithControlTransfer body1) then Nothing
-        else if ctor.tag == tag1 then
-          if not (onlyFieldReads tmpId body1) || hasTopDeclCapture tmpId ctor.fields body1 then
-            Just { nextIx: Array.length stmts, emitted: Array.cons stmt0 (rewriteBlock body1) }
-          else
-            Just
-              { nextIx: Array.length stmts
-              , emitted: rewriteBlock (replaceFieldReads mutated false tmpId ctor.fields body1)
-              }
-        else if
-          not (onlyFieldReads tmpId restStmts) || hasTopDeclCapture tmpId ctor.fields restStmts then
-          Just { nextIx: Array.length stmts, emitted: Array.cons stmt0 (rewriteBlock restStmts) }
-        else
-          Just
-            { nextIx: Array.length stmts
-            , emitted: rewriteBlock (replaceFieldReads mutated false tmpId ctor.fields restStmts)
-            }
+        else emitBranch (Array.length stmts) (if ctor.tag == tag1 then body1 else restStmts)
 
 tryRewriteConstTagTernary
   :: ConstTagMap
+  -> Set JsIdent
   -> Set JsIdent
   -> (Array JsStmt -> Array JsStmt)
   -> Array JsStmt
   -> Int
   -> Maybe RewriteStep
-tryRewriteConstTagTernary constTags mutated rewriteBlock stmts ix = do
+tryRewriteConstTagTernary constTags mutated used rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId (Tuple cond (Tuple eT eF)) <- matchTernaryBind stmt0
   info <- matchOneSided constTags cond eT eF
@@ -197,7 +188,8 @@ tryRewriteConstTagTernary constTags mutated rewriteBlock stmts ix = do
         || hasTopDeclCapture tmpId info.ctor.fields bodyCtor then Nothing
     else
       let
-        ctorBranch = rewriteBlock (replaceFieldReads mutated false tmpId info.ctor.fields bodyCtor)
+        ctorBranch =
+          rewriteBlock (replaceFieldReads mutated used false tmpId info.ctor.fields bodyCtor)
         otherBranch =
           if countLocalRefsStmts tmpId bodyOther == 0 && info.otherPure then bodyOther
           else Array.cons (JsConst (NonEmptyArray.singleton (Tuple tmpId info.otherExpr))) bodyOther

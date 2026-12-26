@@ -49,8 +49,13 @@ type RewriteStep =
 -- | Deforest `const tmp = (() => { <all-ctor returns> })();` followed by
 -- | `if (tmp !== Nothing) { body1 } rest` (or two tag `if`s) with zero blowup.
 tryRewriteCtorIifeConsumer
-  :: Set JsIdent -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteCtorIifeConsumer mutated rewriteBlock stmts ix = do
+  :: Set JsIdent
+  -> Set JsIdent
+  -> (Array JsStmt -> Array JsStmt)
+  -> Array JsStmt
+  -> Int
+  -> Maybe RewriteStep
+tryRewriteCtorIifeConsumer mutated used rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId iifeBody <- matchIifeBind stmt0
   stmt1 <- Array.index stmts (ix + 1)
@@ -70,7 +75,7 @@ tryRewriteCtorIifeConsumer mutated rewriteBlock stmts ix = do
             || not (endsWithControlTransfer body1 && endsWithControlTransfer body2)
             || not (onlyFieldReads tmpId body1 && onlyFieldReads tmpId body2) then Nothing
         else
-          specializeIifeReturns mutated rewriteBlock tmpId iifeBody
+          specializeIifeReturns mutated used rewriteBlock tmpId iifeBody
             [ Tuple tag1 body1, Tuple tag2 body2 ]
             (Array.length stmts)
     Nothing ->
@@ -84,21 +89,23 @@ tryRewriteCtorIifeConsumer mutated rewriteBlock stmts ix = do
           let
             fallTag = if tag1 == 1 then 0 else 1
           in
-            specializeIifeReturns mutated rewriteBlock tmpId iifeBody
+            specializeIifeReturns mutated used rewriteBlock tmpId iifeBody
               [ Tuple tag1 body1, Tuple fallTag restStmts ]
               (Array.length stmts)
 
 specializeIifeReturns
   :: Set JsIdent
+  -> Set JsIdent
   -> (Array JsStmt -> Array JsStmt)
   -> JsIdent
   -> Array JsStmt
   -> Array (Tuple Int (Array JsStmt))
   -> Int
   -> Maybe RewriteStep
-specializeIifeReturns mutated rewriteBlock tmpId iifeBody arms nextIx = do
+specializeIifeReturns mutated used rewriteBlock tmpId iifeBody arms nextIx = do
   let
     iifeBound = allBoundInStmts iifeBody
+    usedAll = Set.union used iifeBound
     armMap = Map.fromFoldable arms
     armsRefs = foldl
       ( \s (Tuple _ b) ->
@@ -108,7 +115,7 @@ specializeIifeReturns mutated rewriteBlock tmpId iifeBody arms nextIx = do
       arms
   if not (Set.isEmpty (Set.intersection iifeBound (Set.delete tmpId armsRefs))) then Nothing
   else do
-    spec <- mapReturns (resolveReturn mutated tmpId armMap) iifeBody
+    spec <- mapReturns (resolveReturn mutated usedAll tmpId armMap) iifeBody
     let
       counts = foldl (\m k -> Map.insertWith (+) k 1 m) Map.empty spec.keys
       okCounts = Array.all
@@ -124,11 +131,12 @@ specializeIifeReturns mutated rewriteBlock tmpId iifeBody arms nextIx = do
 
 resolveReturn
   :: Set JsIdent
+  -> Set JsIdent
   -> JsIdent
   -> Map Int (Array JsStmt)
   -> JsExpr
   -> Maybe { key :: String, body :: Array JsStmt, origBody :: Array JsStmt }
-resolveReturn mutated tmpId armMap retExpr = do
+resolveReturn mutated used tmpId armMap retExpr = do
   ctor <- extractCtorApp retExpr
   armBody <- Map.lookup ctor.tag armMap
   let safeNested fs = Array.all (\e -> isImmutablePureExpr mutated e && isSimpleAtom e) fs
@@ -167,14 +175,14 @@ resolveReturn mutated tmpId armMap retExpr = do
           if hasTopDeclCapture tmpId ctor.fields armBody then Nothing
           else Just
             { key: show ctor.tag
-            , body: replaceFieldReads mutated false tmpId ctor.fields armBody
+            , body: replaceFieldReads mutated used false tmpId ctor.fields armBody
             , origBody: armBody
             }
     _, _ ->
       if hasTopDeclCapture tmpId ctor.fields armBody then Nothing
       else Just
         { key: show ctor.tag
-        , body: replaceFieldReads mutated false tmpId ctor.fields armBody
+        , body: replaceFieldReads mutated used false tmpId ctor.fields armBody
         , origBody: armBody
         }
 

@@ -191,8 +191,14 @@ refInsideLoopOrArrow target ix = any checkStmt
     _ -> false
 
 replaceFieldReads
-  :: Set JsIdent -> Boolean -> JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
-replaceFieldReads mutated hoistNonLit target fields body =
+  :: Set JsIdent
+  -> Set JsIdent
+  -> Boolean
+  -> JsIdent
+  -> Array JsExpr
+  -> Array JsStmt
+  -> Array JsStmt
+replaceFieldReads mutated enclosingUsed hoistNonLit target fields body =
   let
     counts = countFieldReads target body
     f1 = JsProp (JsVar (Qualified Nothing target)) "_1"
@@ -204,22 +210,23 @@ replaceFieldReads mutated hoistNonLit target fields body =
           Just { head: JsConst bs, tail }
             | [ Tuple dst e ] <- NonEmptyArray.toArray bs, e == f1 ->
                 Array.cons (JsConst (NonEmptyArray.singleton (Tuple dst fieldExpr))) tail
-          _ -> replaceGeneral mutated hoistNonLit target fields counts body
-      _, _ -> replaceGeneral mutated hoistNonLit target fields counts body
+          _ -> replaceGeneral mutated enclosingUsed hoistNonLit target fields counts body
+      _, _ -> replaceGeneral mutated enclosingUsed hoistNonLit target fields counts body
 
 replaceGeneral
   :: Set JsIdent
+  -> Set JsIdent
   -> Boolean
   -> JsIdent
   -> Array JsExpr
   -> Map Int Int
   -> Array JsStmt
   -> Array JsStmt
-replaceGeneral mutated hoistNonLit target fields counts body =
+replaceGeneral mutated enclosingUsed hoistNonLit target fields counts body =
   let
     innerBound = allBoundInStmts body
     fieldRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty fields
-    initUsed = Set.unions [ innerBound, localRefsInStmts body, fieldRefs ]
+    initUsed = Set.unions [ enclosingUsed, innerBound, localRefsInStmts body, fieldRefs ]
     step acc ix = case Array.index fields ix of
       Nothing -> acc
       Just fieldExpr ->
@@ -242,7 +249,7 @@ replaceGeneral mutated hoistNonLit target fields counts body =
             acc { repl = Map.insert ix fieldExpr acc.repl }
           else
             let
-              tmp = pickFresh acc.used (identToString target <> "_f" <> show (ix + 1))
+              tmp = pickFresh acc.used (identToString target <> "$f" <> show (ix + 1))
             in
               { used: Set.insert tmp acc.used
               , prefix: Array.snoc acc.prefix

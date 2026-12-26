@@ -116,28 +116,33 @@ allBoundInExpr = case _ of
 pickFresh :: Set JsIdent -> String -> JsIdent
 pickFresh used base = go 0
   where
+  usedNames = Set.map identToString used
   go n =
     let
-      cand = JsGenIdent (if n == 0 then base else base <> "$" <> show n)
+      cand = if n == 0 then base else base <> "$" <> show n
     in
-      if Set.member cand used then go (n + 1) else cand
+      if Set.member cand usedNames then go (n + 1) else JsGenIdent cand
 
 pickFreshSuffixed :: Set JsIdent -> JsIdent -> JsIdent
 pickFreshSuffixed used base = go 0
   where
+  usedNames = Set.map identToString used
   prefix = identToString base <> "$i"
   go n =
     let
-      cand = JsGenIdent (prefix <> show n)
+      cand = prefix <> show n
     in
-      if Set.member cand used then go (n + 1) else cand
+      if Set.member cand usedNames then go (n + 1) else JsGenIdent cand
 
 -- | Alpha-rename any top-level declaration in `body0` that collides with `forbidden`.
 renameCollidingDecls :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
 renameCollidingDecls forbidden used0 body0 =
   let
-    collisions = Array.fromFoldable (Set.intersection forbidden (declaredInStmts body0))
-    initUsed = Set.union used0 (Set.union (allDeclaredInStmts body0) (localRefsInStmts body0))
+    forbiddenNames = Set.map identToString forbidden
+    collisions = Array.filter
+      (\id -> Set.member (identToString id) forbiddenNames)
+      (Array.fromFoldable (declaredInStmts body0))
+    initUsed = Set.unions [ forbidden, used0, allBoundInStmts body0, localRefsInStmts body0 ]
   in
     if Array.null collisions then body0
     else
@@ -163,10 +168,14 @@ renameCollidingInitAndExpr
   -> { init :: Array JsStmt, expr :: JsExpr }
 renameCollidingInitAndExpr forbidden used0 init0 expr0 =
   let
-    collisions = Array.fromFoldable (Set.intersection forbidden (declaredInStmts init0))
+    forbiddenNames = Set.map identToString forbidden
+    collisions = Array.filter
+      (\id -> Set.member (identToString id) forbiddenNames)
+      (Array.fromFoldable (declaredInStmts init0))
     initUsed = Set.unions
-      [ used0
-      , allDeclaredInStmts init0
+      [ forbidden
+      , used0
+      , allBoundInStmts init0
       , localRefsInStmts init0
       , localRefsInExpr expr0
       ]
