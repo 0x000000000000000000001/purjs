@@ -1,19 +1,20 @@
--- | Shared AST traversal, purity, free-variable, and substitution utilities for Purjs.JsPass.
+-- | Shared AST analysis, purity, mutation, control-flow, and traversal
+-- | utilities for `Purjs.JsPass`.
 module Purjs.JsPass.AstUtil
   ( isPureExpr
+  , isLiteralExpr
+  , isImmutablePureExpr
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmt
   , localRefsInStmts
   , countLocalRefsExpr
   , countLocalRefsStmts
-  , declaredInStmts
+  , mutatedVarsInStmts
   , hasReturnInStmts
   , endsWithControlTransfer
-  , substExpr
-  , substStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , cannotFallThrough
+  , module Walk
   ) where
 
 import Prelude
@@ -24,15 +25,23 @@ import Data.Foldable (all, any, foldl)
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Tuple (Tuple(..), fst)
+import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
+  , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
   , JsUnaryOp(..)
   )
+import Purjs.JsPass.AstUtil.Walk
+  ( declaredInStmts
+  , mapBlocksBottomUp
+  , mapExprsBottomUp
+  , substExpr
+  , substStmts
+  ) as Walk
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 -- | Conservatively true when evaluating the expression has no observable side
@@ -51,6 +60,7 @@ isPureExpr = case _ of
   JsUndefined -> true
   JsArrow _ _ -> true
   JsPure _ -> true
+  JsIntrinsic _ args -> all isPureExpr args
   JsComment _ e -> isPureExpr e
   JsArray elems -> all isPureArrayElem elems
   JsObject elems -> all isPureObjElem elems
@@ -69,6 +79,45 @@ isPureExpr = case _ of
   isPureObjElem = case _ of
     JsObjProp _ e -> isPureExpr e
     JsObjSpread e -> isPureExpr e
+
+-- | True for compile-time constant primitive literals.
+isLiteralExpr :: JsExpr -> Boolean
+isLiteralExpr = case _ of
+  JsInt _ -> true
+  JsNumber _ -> true
+  JsString _ -> true
+  JsBool _ -> true
+  JsNull -> true
+  JsUndefined -> true
+  JsComment _ e -> isLiteralExpr e
+  _ -> false
+
+-- | True when `e` is pure, cannot throw, reads no mutable heap state
+-- | (`JsIndex`, `JsProp`, `JsCall`, `JsNew`), allocates no mutable container,
+-- | and references no identifier in `mutated`.
+isImmutablePureExpr :: Set JsIdent -> JsExpr -> Boolean
+isImmutablePureExpr mutated = go
+  where
+  go = case _ of
+    JsVar (Qualified Nothing id) -> not (Set.member id mutated)
+    JsVar (Qualified (Just _) _) -> true
+    JsForeignVar _ -> true
+    JsRuntimeRef _ -> true
+    JsGlobal _ -> true
+    JsInt _ -> true
+    JsNumber _ -> true
+    JsString _ -> true
+    JsBool _ -> true
+    JsNull -> true
+    JsUndefined -> true
+    JsIntrinsic _ args -> all go args
+    JsUnary JsDelete _ -> false
+    JsUnary _ e -> go e
+    JsBinary JsInstanceOf _ _ -> false
+    JsBinary _ a b -> go a && go b
+    JsTernary c t f -> go c && go t && go f
+    JsComment _ e -> go e
+    _ -> false
 
 -- | True for zero-cost atomic expressions safe to duplicate freely.
 isSimpleAtom :: JsExpr -> Boolean
@@ -123,6 +172,7 @@ localRefsInExpr :: JsExpr -> Set JsIdent
 localRefsInExpr = case _ of
   JsVar (Qualified Nothing id) -> Set.singleton id
   JsRuntimeCall _ args -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty args
+  JsIntrinsic _ args -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty args
   JsArray elems -> foldl (\acc el -> Set.union acc (refsArrayElem el)) Set.empty elems
   JsObject elems -> foldl (\acc el -> Set.union acc (refsObjElem el)) Set.empty elems
   JsProp e _ -> localRefsInExpr e
@@ -181,6 +231,7 @@ countLocalRefsExpr target = case _ of
   JsVar (Qualified Nothing id) -> if id == target then 1 else 0
   JsVar (Qualified (Just _) _) -> 0
   JsRuntimeCall _ args -> foldl (\acc e -> acc + countLocalRefsExpr target e) 0 args
+  JsIntrinsic _ args -> foldl (\acc e -> acc + countLocalRefsExpr target e) 0 args
   JsArray elems -> foldl (\acc el -> acc + countArr el) 0 elems
   JsObject elems -> foldl (\acc el -> acc + countObj el) 0 elems
   JsProp e _ -> countLocalRefsExpr target e
@@ -207,14 +258,69 @@ countLocalRefsExpr target = case _ of
     JsObjProp _ e -> countLocalRefsExpr target e
     JsObjSpread e -> countLocalRefsExpr target e
 
--- | Top-level `const`/`let` names declared directly in a statement list.
-declaredInStmts :: Array JsStmt -> Set JsIdent
-declaredInStmts = foldl step Set.empty
+-- | Collect all local identifiers declared with `let`/loop headers or assigned
+-- | anywhere inside statements or nested expressions (including `JsConst`,
+-- | `JsReturn`, `JsSeq`, `JsCall`, and nested `JsArrow`).
+mutatedVarsInStmts :: Array JsStmt -> Set JsIdent
+mutatedVarsInStmts = foldl (\acc s -> Set.union acc (mutatedInStmt s)) Set.empty
   where
-  step acc = case _ of
-    JsConst bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
-    JsLet bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
-    _ -> acc
+  mutatedInStmt = case _ of
+    JsConst bs -> foldl (\a (Tuple _ e) -> Set.union a (mutatedInExpr e)) Set.empty bs
+    JsLet bs ->
+      foldl
+        ( \a (Tuple id mb) ->
+            Set.insert id (maybe a (\e -> Set.union a (mutatedInExpr e)) mb)
+        )
+        Set.empty
+        bs
+    JsExprStmt e -> mutatedInExpr e
+    JsReturn Nothing -> Set.empty
+    JsReturn (Just e) -> mutatedInExpr e
+    JsIf c t f ->
+      Set.unions [ mutatedInExpr c, mutatedVarsInStmts t, mutatedVarsInStmts f ]
+    JsWhile c b -> Set.union (mutatedInExpr c) (mutatedVarsInStmts b)
+    JsFor r ->
+      Set.insert r.initIdent
+        ( Set.unions
+            [ mutatedInExpr r.initExpr
+            , maybe Set.empty (\(Tuple _ e) -> mutatedInExpr e) r.endIdent
+            , mutatedInExpr r.cond
+            , mutatedInExpr r.step
+            , mutatedVarsInStmts r.body
+            ]
+        )
+    JsForIn r ->
+      Set.insert r.keyIdent (Set.union (mutatedInExpr r.objExpr) (mutatedVarsInStmts r.body))
+    JsLabeled _ b -> mutatedVarsInStmts b
+    _ -> Set.empty
+
+  mutatedInExpr = case _ of
+    JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedInExpr rhs)
+    JsAssign lhs rhs -> Set.union (mutatedInExpr lhs) (mutatedInExpr rhs)
+    JsRuntimeCall _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
+    JsIntrinsic _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
+    JsArray elems -> foldl (\a el -> Set.union a (mutArr el)) Set.empty elems
+    JsObject elems -> foldl (\a el -> Set.union a (mutObj el)) Set.empty elems
+    JsProp e _ -> mutatedInExpr e
+    JsIndex a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
+    JsCall fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
+    JsNew fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
+    JsArrow _ body -> mutatedVarsInStmts body
+    JsUnary _ e -> mutatedInExpr e
+    JsBinary _ a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
+    JsTernary c t f -> Set.unions [ mutatedInExpr c, mutatedInExpr t, mutatedInExpr f ]
+    JsSeq es -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty es
+    JsPure e -> mutatedInExpr e
+    JsComment _ e -> mutatedInExpr e
+    _ -> Set.empty
+
+  mutArr = case _ of
+    JsArrayVal e -> mutatedInExpr e
+    JsArraySpread e -> mutatedInExpr e
+
+  mutObj = case _ of
+    JsObjProp _ e -> mutatedInExpr e
+    JsObjSpread e -> mutatedInExpr e
 
 -- | True if any `JsReturn` occurs directly in the statements (not inside nested `JsArrow`).
 hasReturnInStmts :: Array JsStmt -> Boolean
@@ -242,181 +348,18 @@ endsWithControlTransfer stmts = case Array.last stmts of
     not (Array.null f) && endsWithControlTransfer t && endsWithControlTransfer f
   _ -> false
 
-substStmts :: JsIdent -> JsExpr -> Array JsStmt -> Array JsStmt
-substStmts target replacement stmts =
-  if Set.member target (declaredInStmts stmts) then stmts
-  else map substStmt stmts
-  where
-  substStmt = case _ of
-    JsConst bs ->
-      JsConst (map (\(Tuple id e) -> Tuple id (substExpr target replacement e)) bs)
-    JsLet bs ->
-      JsLet (map (\(Tuple id mb) -> Tuple id (map (substExpr target replacement) mb)) bs)
-    JsExprStmt e ->
-      JsExprStmt (substExpr target replacement e)
-    JsReturn mb ->
-      JsReturn (map (substExpr target replacement) mb)
-    JsIf c t f ->
-      JsIf (substExpr target replacement c)
-        (substStmts target replacement t)
-        (substStmts target replacement f)
-    JsWhile c b ->
-      JsWhile (substExpr target replacement c) (substStmts target replacement b)
-    JsFor r ->
-      let
-        initE' = substExpr target replacement r.initExpr
-        endId' = map (\(Tuple id e) -> Tuple id (substExpr target replacement e)) r.endIdent
-        shadowed = r.initIdent == target || (map fst r.endIdent == Just target)
-      in
-        if shadowed then JsFor r { initExpr = initE', endIdent = endId' }
-        else JsFor r
-          { initExpr = initE'
-          , endIdent = endId'
-          , cond = substExpr target replacement r.cond
-          , step = substExpr target replacement r.step
-          , body = substStmts target replacement r.body
-          }
-    JsForIn r ->
-      let
-        objE' = substExpr target replacement r.objExpr
-        body' = if r.keyIdent == target then r.body else substStmts target replacement r.body
-      in
-        JsForIn r { objExpr = objE', body = body' }
-    JsLabeled l b -> JsLabeled l (substStmts target replacement b)
-    other -> other
+-- | True if execution cannot fall through past the end of `stmts`, including
+-- | non-breaking `while (true)` TCO loops and exhaustive `if`/`else` chains.
+cannotFallThrough :: Array JsStmt -> Boolean
+cannotFallThrough stmts =
+  endsWithControlTransfer stmts || case Array.last stmts of
+    Just (JsWhile (JsBool true) b) -> not (hasUnlabeledBreak b)
+    Just (JsIf _ t f) -> not (Array.null f) && cannotFallThrough t && cannotFallThrough f
+    _ -> false
 
-substExpr :: JsIdent -> JsExpr -> JsExpr -> JsExpr
-substExpr target replacement = go
-  where
-  go = case _ of
-    JsVar (Qualified Nothing id) | id == target -> replacement
-    JsRuntimeCall h args -> JsRuntimeCall h (map go args)
-    JsArray elems -> JsArray (map goArr elems)
-    JsObject elems -> JsObject (map goObj elems)
-    JsProp e p -> JsProp (go e) p
-    JsIndex a b -> JsIndex (go a) (go b)
-    JsCall fn args -> JsCall (go fn) (map goArr args)
-    JsNew fn args -> JsNew (go fn) (map goArr args)
-    JsArrow params body ->
-      if Array.elem target params then JsArrow params body
-      else JsArrow params (substStmts target replacement body)
-    JsUnary op e -> JsUnary op (go e)
-    JsBinary op a b -> JsBinary op (go a) (go b)
-    JsTernary c t f -> JsTernary (go c) (go t) (go f)
-    JsAssign a b -> JsAssign (go a) (go b)
-    JsSeq es -> JsSeq (map go es)
-    JsPure e -> JsPure (go e)
-    JsComment l e -> JsComment l (go e)
-    other -> other
-
-  goArr = case _ of
-    JsArrayVal e -> JsArrayVal (go e)
-    JsArraySpread e -> JsArraySpread (go e)
-
-  goObj = case _ of
-    JsObjProp k e -> JsObjProp k (go e)
-    JsObjSpread e -> JsObjSpread (go e)
-
--- | Apply a statement-block rewrite bottom-up across all nested function bodies
--- | and control-flow blocks (does NOT apply `f` to the top-level module list
--- | itself unless requested via `applyTopLevel`).
-mapBlocksBottomUp :: Boolean -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Array JsStmt
-mapBlocksBottomUp applyTopLevel f stmts =
-  let
-    descended = map descendStmt stmts
-  in
-    if applyTopLevel then f descended else descended
-  where
-  descendBlock bs = f (map descendStmt bs)
-
-  descendStmt = case _ of
-    JsConst bs -> JsConst (map (\(Tuple id e) -> Tuple id (descendExpr e)) bs)
-    JsLet bs -> JsLet (map (\(Tuple id mb) -> Tuple id (map descendExpr mb)) bs)
-    JsExprStmt e -> JsExprStmt (descendExpr e)
-    JsReturn mb -> JsReturn (map descendExpr mb)
-    JsIf c t el -> JsIf (descendExpr c) (descendBlock t) (descendBlock el)
-    JsWhile c b -> JsWhile (descendExpr c) (descendBlock b)
-    JsFor r -> JsFor r
-      { initExpr = descendExpr r.initExpr
-      , endIdent = map (\(Tuple id e) -> Tuple id (descendExpr e)) r.endIdent
-      , cond = descendExpr r.cond
-      , step = descendExpr r.step
-      , body = descendBlock r.body
-      }
-    JsForIn r -> JsForIn r { objExpr = descendExpr r.objExpr, body = descendBlock r.body }
-    JsLabeled l b -> JsLabeled l (descendBlock b)
-    other -> other
-
-  descendExpr = case _ of
-    JsRuntimeCall h args -> JsRuntimeCall h (map descendExpr args)
-    JsArray elems -> JsArray (map descendArr elems)
-    JsObject elems -> JsObject (map descendObj elems)
-    JsProp e p -> JsProp (descendExpr e) p
-    JsIndex a b -> JsIndex (descendExpr a) (descendExpr b)
-    JsCall fn args -> JsCall (descendExpr fn) (map descendArr args)
-    JsNew fn args -> JsNew (descendExpr fn) (map descendArr args)
-    JsArrow params body -> JsArrow params (descendBlock body)
-    JsUnary op e -> JsUnary op (descendExpr e)
-    JsBinary op a b -> JsBinary op (descendExpr a) (descendExpr b)
-    JsTernary c t el -> JsTernary (descendExpr c) (descendExpr t) (descendExpr el)
-    JsAssign a b -> JsAssign (descendExpr a) (descendExpr b)
-    JsSeq es -> JsSeq (map descendExpr es)
-    JsPure e -> JsPure (descendExpr e)
-    JsComment l e -> JsComment l (descendExpr e)
-    other -> other
-
-  descendArr = case _ of
-    JsArrayVal e -> JsArrayVal (descendExpr e)
-    JsArraySpread e -> JsArraySpread (descendExpr e)
-
-  descendObj = case _ of
-    JsObjProp k e -> JsObjProp k (descendExpr e)
-    JsObjSpread e -> JsObjSpread (descendExpr e)
-
--- | Apply an expression rewrite bottom-up across all statements and sub-expressions.
-mapExprsBottomUp :: (JsExpr -> JsExpr) -> Array JsStmt -> Array JsStmt
-mapExprsBottomUp f = map goStmt
-  where
-  goStmt = case _ of
-    JsConst bs -> JsConst (map (\(Tuple id e) -> Tuple id (goExpr e)) bs)
-    JsLet bs -> JsLet (map (\(Tuple id mb) -> Tuple id (map goExpr mb)) bs)
-    JsExprStmt e -> JsExprStmt (goExpr e)
-    JsReturn mb -> JsReturn (map goExpr mb)
-    JsIf c t el -> JsIf (goExpr c) (map goStmt t) (map goStmt el)
-    JsWhile c b -> JsWhile (goExpr c) (map goStmt b)
-    JsFor r -> JsFor r
-      { initExpr = goExpr r.initExpr
-      , endIdent = map (\(Tuple id e) -> Tuple id (goExpr e)) r.endIdent
-      , cond = goExpr r.cond
-      , step = goExpr r.step
-      , body = map goStmt r.body
-      }
-    JsForIn r -> JsForIn r { objExpr = goExpr r.objExpr, body = map goStmt r.body }
-    JsLabeled l b -> JsLabeled l (map goStmt b)
-    other -> other
-
-  goExpr expr = f case expr of
-    JsRuntimeCall h args -> JsRuntimeCall h (map goExpr args)
-    JsArray elems -> JsArray (map goArr elems)
-    JsObject elems -> JsObject (map goObj elems)
-    JsProp e p -> JsProp (goExpr e) p
-    JsIndex a b -> JsIndex (goExpr a) (goExpr b)
-    JsCall fn args -> JsCall (goExpr fn) (map goArr args)
-    JsNew fn args -> JsNew (goExpr fn) (map goArr args)
-    JsArrow params body -> JsArrow params (map goStmt body)
-    JsUnary op e -> JsUnary op (goExpr e)
-    JsBinary op a b -> JsBinary op (goExpr a) (goExpr b)
-    JsTernary c t el -> JsTernary (goExpr c) (goExpr t) (goExpr el)
-    JsAssign a b -> JsAssign (goExpr a) (goExpr b)
-    JsSeq es -> JsSeq (map goExpr es)
-    JsPure e -> JsPure (goExpr e)
-    JsComment l e -> JsComment l (goExpr e)
-    other -> other
-
-  goArr = case _ of
-    JsArrayVal e -> JsArrayVal (goExpr e)
-    JsArraySpread e -> JsArraySpread (goExpr e)
-
-  goObj = case _ of
-    JsObjProp k e -> JsObjProp k (goExpr e)
-    JsObjSpread e -> JsObjSpread (goExpr e)
+hasUnlabeledBreak :: Array JsStmt -> Boolean
+hasUnlabeledBreak = any case _ of
+  JsBreak -> true
+  JsIf _ t f -> hasUnlabeledBreak t || hasUnlabeledBreak f
+  JsLabeled _ b -> hasUnlabeledBreak b
+  _ -> false

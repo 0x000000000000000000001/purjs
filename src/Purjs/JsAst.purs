@@ -3,6 +3,7 @@ module Purjs.JsAst
   ( JsIdent(..)
   , JsUnaryOp(..)
   , JsBinaryOp(..)
+  , JsIntrinsicOp(..)
   , JsArrayElem(..)
   , JsObjElem(..)
   , JsExpr(..)
@@ -75,6 +76,13 @@ data JsBinaryOp
 
 derive instance Eq JsBinaryOp
 
+data JsIntrinsicOp
+  = JsStrCharAt
+  | JsCharToCode
+  | JsStrCharCodeAt
+
+derive instance Eq JsIntrinsicOp
+
 data JsArrayElem
   = JsArrayVal JsExpr
   | JsArraySpread JsExpr
@@ -92,6 +100,7 @@ data JsExpr
   | JsForeignVar Ident
   | JsRuntimeRef String
   | JsRuntimeCall String (Array JsExpr)
+  | JsIntrinsic JsIntrinsicOp (Array JsExpr)
   | JsGlobal String
   | JsInt Int
   | JsNumber Number
@@ -242,6 +251,7 @@ collectExprUsage = case _ of
     mergeUsage
       (emptyUsage { runtimeHelpers = Set.singleton helper })
       (foldMapUsage collectExprUsage args)
+  JsIntrinsic _ args -> foldMapUsage collectExprUsage args
   JsGlobal _ -> emptyUsage
   JsInt _ -> emptyUsage
   JsNumber _ -> emptyUsage

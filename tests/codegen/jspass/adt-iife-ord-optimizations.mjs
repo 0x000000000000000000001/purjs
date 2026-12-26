@@ -731,3 +731,669 @@ test('charAt+toCharCode fusion, Maybe if/else deforestation, and single-use loca
     assert.doesNotMatch(whileFnMatch[0], /const go = \(/);
   });
 });
+
+test('verified-only charAt+toCharCode fusion preserves opaque records and patched FFI fallback', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'custom-scu'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: charfusionguardtest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - maybe',
+        '    - newtype',
+        '    - refs',
+        '    - strings',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'custom-scu/Data.String.CodeUnits.js'),
+      [
+        'export const _charAt = (just) => (nothing) => (i) => (s) =>',
+        '  i >= 0 && i < s.length ? just("Z") : nothing;',
+        'export const _indexOf = () => () => () => () => null;',
+        'export const _indexOfStartingAt = () => () => () => () => () => null;',
+        'export const _lastIndexOf = () => () => () => () => null;',
+        'export const _lastIndexOfStartingAt = () => () => () => () => () => null;',
+        'export const _toChar = () => () => () => null;',
+        'export const countPrefix = () => () => 0;',
+        'export const drop = (n) => (s) => s.substring(n);',
+        'export const fromCharArray = (a) => a.join("");',
+        'export const length = (s) => s.length;',
+        'export const singleton = (c) => c;',
+        'export const slice = (b) => (e) => (s) => s.slice(b, e);',
+        'export const splitAt = (i) => (s) => ({ before: s.substring(0, i), after: s.substring(i) });',
+        'export const take = (n) => (s) => s.substr(0, n);',
+        'export const toCharArray = (s) => s.split("");',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Data.Char (toCharCode)',
+        'import Data.Maybe (Maybe(..))',
+        'import Data.Newtype (class Newtype, unwrap)',
+        'import Data.String.CodeUnits as SCU',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        'import Effect.Ref as Ref',
+        '',
+        'newtype BoxWrap = BoxWrap { charAt :: Int -> Char }',
+        'derive instance Newtype BoxWrap _',
+        '',
+        'data BoxAdt = BoxAdt { charAt :: Int -> Char, charCodeAt :: Int -> Int }',
+        '',
+        'readCharDirect :: { charAt :: Int -> Char } -> Int -> Int',
+        'readCharDirect box i = toCharCode (box.charAt i)',
+        '',
+        'readCharTemp :: { charAt :: Int -> Char } -> Int -> Int',
+        'readCharTemp box i =',
+        '  let c = box.charAt i',
+        '  in toCharCode c',
+        '',
+        'readCharDual :: { charAt :: Int -> Char, charCodeAt :: Int -> Int } -> Int -> Int',
+        'readCharDual box i = toCharCode (box.charAt i)',
+        '',
+        'readCharNewtype :: BoxWrap -> Int -> Int',
+        'readCharNewtype w i = toCharCode ((unwrap w).charAt i)',
+        '',
+        'readCharAdt :: BoxAdt -> Int -> Int',
+        'readCharAdt (BoxAdt box) i =',
+        '  let c = box.charAt i',
+        '  in toCharCode c',
+        '',
+        'verifiedCode :: String -> Int -> Int',
+        'verifiedCode s i = case SCU.charAt i s of',
+        '  Nothing -> -1',
+        '  Just c -> toCharCode c',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        "  b1Ref <- Ref.new { charAt: \\i -> if i == 0 then 'A' else 'B' }",
+        "  b2Ref <- Ref.new { charAt: \\i -> if i == 0 then 'A' else 'B', charCodeAt: \\_ -> 9999 }",
+        '  iRef <- Ref.new 0',
+        '  b1 <- Ref.read b1Ref',
+        '  b2 <- Ref.read b2Ref',
+        '  idx <- Ref.read iRef',
+        '  let r1 = readCharDirect b1 idx',
+        '  let r2 = readCharTemp b1 (idx + 1)',
+        '  let r3 = readCharDual b2 idx',
+        '  let r4 = readCharNewtype (BoxWrap b1) idx',
+        '  let r5 = readCharAdt (BoxAdt b2) (idx + 1)',
+        '  let r6 = verifiedCode "AB" idx',
+        '  let r7 = verifiedCode "AB" 99',
+        '  log (show [ r1, r2, r3, r4, r5, r6, r7 ])',
+        '',
+      ].join('\n'),
+    );
+
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--bundle', '--output', 'out-rel', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--dev', '--output', 'out-dev', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+
+    const relOut = execFileSync(process.execPath, [path.join(tmp, 'out-rel/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+    const devOut = execFileSync(process.execPath, [path.join(tmp, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+
+    assert.equal(relOut, '[65,66,65,65,66,65,-1]\n');
+    assert.equal(relOut, devOut);
+    assert.equal(bundleOut, devOut);
+
+    const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
+    // Opaque record callers must retain `.charAt(...).charCodeAt(0)` and never fuse to `box.charCodeAt`.
+    assert.match(relJs, /readCharDirect\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
+    assert.match(relJs, /readCharTemp\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
+    assert.match(relJs, /readCharDual\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
+    // Verified Data.String.CodeUnits.charAt + Data.Enum.toCharCode still fuses directly.
+    const verifiedMatch = relJs.match(/const verifiedCode\$u = [\s\S]*?\n\};/);
+    assert.ok(verifiedMatch, 'verifiedCode$u should be emitted');
+    assert.match(verifiedMatch[0], /s\.charCodeAt\(i\)/);
+    assert.doesNotMatch(verifiedMatch[0], /\.charAt\(/);
+
+    // Patched Data.String.CodeUnits.js must fall back to custom FFI (`"Z"` -> 90).
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--ffi', 'custom-scu', '--output', 'out-patched', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+    const patchedOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-patched/Main/main.mjs')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(patchedOut, '[65,66,65,65,66,90,-1]\n');
+  });
+});
+
+test('MaybeDeforest, ProductDeforest, IifeSimplify, and pure-module InlineLocal preserve mutation and effect soundness', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: deforestsoundtest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - maybe',
+        '    - newtype',
+        '    - numbers',
+        '    - refs',
+        '    - st',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/PureLocal.purs'),
+      [
+        'module PureLocal where',
+        '',
+        'import Prelude',
+        '',
+        '-- Pure module with zero Effect/ST/IIFEs: local non-recursive TCO loop',
+        '-- bound to a `const` should still be inlined by `InlineLocal.inlineConstLocalCalls`.',
+        'pureLocalLoop :: Int -> Int',
+        'pureLocalLoop n =',
+        '  let',
+        '    go i acc',
+        '      | i >= n = acc',
+        '      | otherwise = go (i + 1) (acc + i)',
+        '    res = go 0 0',
+        '  in',
+        '    res + res',
+        '',
+        '-- Escaping local arrow must remain a closure.',
+        'pureEscaping :: Int -> Array (Int -> Int)',
+        'pureEscaping k =',
+        '  let f x = x + k',
+        '  in [ f, f ]',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST as ST',
+        'import Control.Monad.ST.Ref as STRef',
+        'import Data.Array.ST as STArray',
+        'import Data.Maybe (Maybe(..), isJust, isNothing)',
+        'import Data.Newtype (class Newtype)',
+        'import Data.Number (infinity, isNaN, nan)',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        'import Effect.Ref as Ref',
+        'import PureLocal (pureEscaping, pureLocalLoop)',
+        '',
+        'data Tag = TA Int | TB String',
+        'instance Show Tag where',
+        '  show (TA n) = "A:" <> show n',
+        '  show (TB s) = "B:" <> s',
+        '',
+        'newtype Wrap = Wrap Int',
+        'derive instance Newtype Wrap _',
+        'derive newtype instance Show Wrap',
+        '',
+        'negZeroTag :: Number -> String',
+        'negZeroTag x =',
+        '  if isNaN x then "NaN"',
+        '  else if x == 0.0 then (if (1.0 / x) < 0.0 then "-0.0" else "+0.0")',
+        '  else show x',
+        '',
+        '-- 1. STArray.pop / shift with ignored wildcard payload (both arm orders, ternary, compound &&).',
+        'safePopWildcard :: Array Int -> Array Int',
+        'safePopWildcard xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m <- STArray.pop arr',
+        '  case m of',
+        '    Just _ -> void (STArray.push 999 arr)',
+        '    _ -> void (STArray.push (-1) arr)',
+        '  STArray.unsafeFreeze arr',
+        '',
+        'safePopWildcardRev :: Array Int -> Array Int',
+        'safePopWildcardRev xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m <- STArray.pop arr',
+        '  case m of',
+        '    Nothing -> void (STArray.push (-1) arr)',
+        '    _ -> void (STArray.push 999 arr)',
+        '  STArray.unsafeFreeze arr',
+        '',
+        'safeShiftAndTernary :: Boolean -> Array Int -> Array Int',
+        'safeShiftAndTernary flag xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m1 <- STArray.shift arr',
+        '  let hadFirst = isJust m1',
+        '  m2 <- STArray.pop arr',
+        '  when (isNothing m2 && flag) (void (STArray.push 77 arr))',
+        '  when hadFirst (void (STArray.push 88 arr))',
+        '  STArray.unsafeFreeze arr',
+        '',
+        '-- 2. STArray.peek followed by STArray.poke before reading extracted value (multi-type + closure).',
+        'safePeekThenPoke :: Array Int -> Int',
+        'safePeekThenPoke xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  out <- STRef.new (-1)',
+        '  m0 <- STArray.peek 0 arr',
+        '  case m0 of',
+        '    Just old0 -> do',
+        '      void (STArray.poke 0 999 arr)',
+        '      void (STRef.write old0 out)',
+        '    _ -> void (STRef.write (-2) out)',
+        '  STRef.read out',
+        '',
+        'safePeekClosure :: Array Int -> Int',
+        'safePeekClosure xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  m0 <- STArray.peek 0 arr',
+        '  let thunk = case m0 of',
+        '        Just old0 -> \\_ -> old0',
+        '        Nothing -> \\_ -> -9',
+        '  void (STArray.poke 0 999 arr)',
+        '  pure (thunk unit)',
+        '',
+        'safePeekMultiType :: String',
+        'safePeekMultiType = ST.run do',
+        '  ns <- STArray.thaw [ -0.0, nan, infinity ]',
+        '  ss <- STArray.thaw [ "old" ]',
+        '  bs <- STArray.thaw [ true ]',
+        '  rs <- STArray.thaw [ { k: 1, s: "a" } ]',
+        '  as <- STArray.thaw [ TA 7 ]',
+        '  ws <- STArray.thaw [ Wrap 42 ]',
+        '  mn <- STArray.peek 0 ns',
+        '  ms <- STArray.peek 0 ss',
+        '  mb <- STArray.peek 0 bs',
+        '  mr <- STArray.peek 0 rs',
+        '  ma <- STArray.peek 0 as',
+        '  mw <- STArray.peek 0 ws',
+        '  nOut <- case mn of',
+        '    Just v -> void (STArray.poke 0 5.0 ns) *> pure (negZeroTag v)',
+        '    _ -> pure "?"',
+        '  sOut <- case ms of',
+        '    Just v -> void (STArray.poke 0 "new" ss) *> pure v',
+        '    _ -> pure "?"',
+        '  bOut <- case mb of',
+        '    Just v -> void (STArray.poke 0 false bs) *> pure (show v)',
+        '    _ -> pure "?"',
+        '  rOut <- case mr of',
+        '    Just v -> void (STArray.poke 0 { k: 9, s: "z" } rs) *> pure (show v.k <> v.s)',
+        '    _ -> pure "?"',
+        '  aOut <- case ma of',
+        '    Just v -> void (STArray.poke 0 (TB "x") as) *> pure (show v)',
+        '    _ -> pure "?"',
+        '  wOut <- case mw of',
+        '    Just v -> void (STArray.poke 0 (Wrap 0) ws) *> pure (show v)',
+        '    _ -> pure "?"',
+        '  pure (nOut <> "," <> sOut <> "," <> bOut <> "," <> rOut <> "," <> aOut <> "," <> wOut)',
+        '',
+        '-- 3. Effect.Ref & STRef mutation before field read (dynamic, constant-Just, loop closure, self-return).',
+        'effRefDynamic :: Boolean -> Effect (Array Int)',
+        'effRefDynamic flag = do',
+        '  r <- Ref.new 10',
+        '  m <- if flag then Just <$> Ref.read r else pure Nothing',
+        '  x <- case m of',
+        '    Just old -> do',
+        '      Ref.write 99 r',
+        '      pure old',
+        '    _ -> pure (-1)',
+        '  v <- Ref.read r',
+        '  pure [ x, v ]',
+        '',
+        'effRefConstJust :: Effect (Array Int)',
+        'effRefConstJust = do',
+        '  r <- Ref.new 10',
+        '  m <- Just <$> Ref.read r',
+        '  x <- case m of',
+        '    Just old -> do',
+        '      Ref.write 99 r',
+        '      pure old',
+        '    _ -> pure (-1)',
+        '  v <- Ref.read r',
+        '  pure [ x, v ]',
+        '',
+        'stRefLoopClosures :: Int -> Array Int',
+        'stRefLoopClosures n = ST.run do',
+        '  r <- STRef.new 0',
+        '  fns <- STArray.new',
+        '  ST.while ((_ < n) <$> STRef.read r) do',
+        '    cur <- STRef.read r',
+        '    let m = if cur >= 0 then Just cur else Nothing',
+        '    case m of',
+        '      Just v -> void (STArray.push (\\x -> x + v) fns)',
+        '      Nothing -> pure unit',
+        '    void (STRef.write (cur + 1) r)',
+        '  frozen <- STArray.unsafeFreeze fns',
+        '  pure (map (\\f -> f 100) frozen)',
+        '',
+        'stRefSelfReturn :: Boolean -> Maybe Int',
+        'stRefSelfReturn flag = ST.run do',
+        '  r <- STRef.new 10',
+        '  m <- if flag then Just <$> STRef.read r else pure Nothing',
+        '  case m of',
+        '    Just _ -> do',
+        '      void (STRef.write 99 r)',
+        '      pure m',
+        '    Nothing -> pure Nothing',
+        '',
+        '-- 4. E2E OrdDeforest: STRef.write between compare and consumer + guarded fall-through arms.',
+        'ordWriteBetween :: Boolean -> Int -> Int',
+        'ordWriteBetween flag initVal = ST.run do',
+        '  r <- STRef.new initVal',
+        '  if flag then do',
+        '    a <- STRef.read r',
+        '    let c = compare a 10',
+        '    w <- STRef.write 99 r',
+        '    pure (w + case c of',
+        '      LT -> 1000',
+        '      EQ -> 2000',
+        '      GT -> 3000)',
+        '  else pure 0',
+        '',
+        'ordGuardedInt :: Int -> Int -> Int -> Int',
+        'ordGuardedInt x y z = 100 + case compare x y of',
+        '  LT | z > 0 -> 1',
+        '  EQ -> 2',
+        '  _ ->',
+        '    let fb = z + 4',
+        '    in fb',
+        '',
+        'ordGuardedNum :: Number -> Number -> Int -> Int',
+        'ordGuardedNum x y z = 100 + case compare x y of',
+        '  LT | z > 0 -> 1',
+        '  EQ -> 2',
+        '  _ ->',
+        '    let fb = z + 4',
+        '    in fb',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  dT <- effRefDynamic true',
+        '  dF <- effRefDynamic false',
+        '  cJ <- effRefConstJust',
+        '  let esc = map (\\f -> f 5) (pureEscaping 7)',
+        '  log (show (safePopWildcard [ 10, 20 ]) <> "|" <> show (safePopWildcard []) <> "|" <> show (safePopWildcardRev [ 10, 20 ]) <> "|" <> show (safeShiftAndTernary true [ 1, 2, 3 ]))',
+        '  log (show (safePeekThenPoke [ 10, 20 ]) <> "|" <> show (safePeekClosure [ 10, 20 ]) <> "|" <> safePeekMultiType)',
+        '  log (show dT <> "|" <> show dF <> "|" <> show cJ <> "|" <> show (stRefLoopClosures 4) <> "|" <> show (stRefSelfReturn true))',
+        '  log (show [ ordWriteBetween true 5, ordWriteBetween true 10, ordWriteBetween true 20, ordGuardedInt 1 2 5, ordGuardedInt 1 2 (-1), ordGuardedNum nan 1.0 5, ordGuardedNum (-0.0) 0.0 (-1), ordGuardedNum (-infinity) infinity (-1) ])',
+        '  log (show (pureLocalLoop 10) <> "|" <> show esc)',
+        '',
+      ].join('\n'),
+    );
+
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--bundle', '--output', 'out-rel', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--dev', '--output', 'out-dev', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+
+    const relOut = execFileSync(process.execPath, [path.join(tmp, 'out-rel/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+    const devOut = execFileSync(process.execPath, [path.join(tmp, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+
+    assert.equal(relOut, devOut);
+    assert.equal(bundleOut, devOut);
+    assert.deepEqual(relOut.trim().split('\n'), [
+      '[10,999]|[-1]|[10,999]|[2,88]',
+      '10|10|-0.0,old,true,1a,A:7,42',
+      '[10,99]|[-1,10]|[10,99]|[100,101,102,103]|(Just 10)',
+      '[1099,2099,3099,101,103,109,102,103]',
+      '90|[12,12]',
+    ]);
+
+    // Verify PureLocal.purs (pure module with zero IIFEs) inlined `go` via `hasLocalArrow`.
+    const pureLocalJs = fs.readFileSync(path.join(tmp, 'out-rel/PureLocal/index.js'), 'utf8');
+    const loopMatch = pureLocalJs.match(/const pureLocalLoop = [\s\S]*?\n\};/);
+    assert.ok(loopMatch, 'pureLocalLoop should be emitted');
+    assert.doesNotMatch(loopMatch[0], /const go = \(/);
+    assert.match(loopMatch[0], /while \(true\)/);
+  });
+});
+
+test('OrdDeforest AST unit: expression-level JsAssign mutations, guarded fall-through arms, and pickFresh collisions', async () => {
+  const [JsAst, CoreFn, OrdDeforest, Emit, DataMaybe, DataTuple, NEA] = await Promise.all([
+    import(path.join(ROOT, 'output/Purjs.JsAst/index.js')),
+    import(path.join(ROOT, 'output/PureScript.Backend.Optimizer.CoreFn/index.js')),
+    import(path.join(ROOT, 'output/Purjs.JsPass.OrdDeforest/index.js')),
+    import(path.join(ROOT, 'output/Purjs.Printer.Emit/index.js')),
+    import(path.join(ROOT, 'output/Data.Maybe/index.js')),
+    import(path.join(ROOT, 'output/Data.Tuple/index.js')),
+    import(path.join(ROOT, 'output/Data.Array.NonEmpty/index.js')),
+  ]);
+
+  const modMap = Emit.buildModVarMap(['Data.Ord']);
+  const emit = (stmts) => stmts.map((s) => Emit.printStmtWith(modMap)(0)(s)).join('\n');
+  const localVar = (s) =>
+    JsAst.JsVar.create(
+      CoreFn.Qualified.create(DataMaybe.Nothing.value)(JsAst.JsGenIdent.create(s)),
+    );
+  const ordIntCmp = (a, b) =>
+    JsAst.JsCall.create(
+      JsAst.JsCall.create(
+        JsAst.JsProp.create(
+          JsAst.JsVar.create(
+            CoreFn.Qualified.create(DataMaybe.Just.create('Data.Ord'))(
+              JsAst.JsUserIdent.create('ordInt'),
+            ),
+          ),
+        )('compare'),
+      )([JsAst.JsArrayVal.create(a)]),
+    )([JsAst.JsArrayVal.create(b)]);
+  const mkConst = (name, e) =>
+    JsAst.JsConst.create(NEA.singleton(DataTuple.Tuple.create(JsAst.JsGenIdent.create(name))(e)));
+  const mkLet = (name, e) =>
+    JsAst.JsLet.create(
+      NEA.singleton(
+        DataTuple.Tuple.create(JsAst.JsGenIdent.create(name))(DataMaybe.Just.create(e)),
+      ),
+    );
+  const mkRet = (e) => JsAst.JsReturn.create(DataMaybe.Just.create(e));
+  const eqTag = (c, n) =>
+    JsAst.JsBinary.create(JsAst.JsEq.value)(localVar(c))(JsAst.JsInt.create(n));
+  const ordStub =
+    'const $m$Data_Ord = { ordInt: { compare: (a) => (b) => a < b ? 0 : a === b ? 2 : 1 } };\n' +
+    'const $runtime = { fail: () => { throw new Error("fail"); } };\n';
+  const evalFn = (stmts, call) => new Function(`${ordStub}${emit(stmts)}\nreturn ${call};`)();
+
+  // (a1) Expression-level JsAssign inside JsConst (`const w = r = 99;`) with 3 tag ifs.
+  const fn3a = [
+    mkConst(
+      'f3a',
+      JsAst.JsArrow.create([JsAst.JsGenIdent.create('flag')])([
+        mkLet('r', JsAst.JsInt.create(5)),
+        JsAst.JsIf.create(localVar('flag'))([
+          mkConst('$c', ordIntCmp(localVar('r'), JsAst.JsInt.create(10))),
+          mkConst('w', JsAst.JsAssign.create(localVar('r'))(JsAst.JsInt.create(99))),
+          mkRet(
+            JsAst.JsBinary.create(JsAst.JsAdd.value)(localVar('w'))(
+              JsAst.JsCall.create(
+                JsAst.JsArrow.create([])([
+                  JsAst.JsIf.create(eqTag('$c', 0))([mkRet(JsAst.JsInt.create(1000))])([]),
+                  JsAst.JsIf.create(eqTag('$c', 2))([mkRet(JsAst.JsInt.create(2000))])([]),
+                  JsAst.JsIf.create(eqTag('$c', 1))([mkRet(JsAst.JsInt.create(3000))])([]),
+                ]),
+              )([]),
+            ),
+          ),
+        ])([]),
+        mkRet(JsAst.JsInt.create(0)),
+      ]),
+    ),
+  ];
+  const fn3aAfter = OrdDeforest.run(fn3a);
+  assert.equal(evalFn(fn3a, 'f3a(true)'), 1099);
+  assert.equal(evalFn(fn3aAfter, 'f3a(true)'), 1099);
+
+  // (a2) Closure defined in outer block mutating `r` when called between compare and IIFE.
+  const fn3aClosure = [
+    mkConst(
+      'f3ac',
+      JsAst.JsArrow.create([JsAst.JsGenIdent.create('flag')])([
+        mkLet('r', JsAst.JsInt.create(5)),
+        mkConst(
+          'bump',
+          JsAst.JsArrow.create([])([
+            JsAst.JsExprStmt.create(JsAst.JsAssign.create(localVar('r'))(JsAst.JsInt.create(99))),
+          ]),
+        ),
+        JsAst.JsIf.create(localVar('flag'))([
+          mkConst('$c', ordIntCmp(localVar('r'), JsAst.JsInt.create(10))),
+          JsAst.JsExprStmt.create(JsAst.JsCall.create(localVar('bump'))([])),
+          mkRet(
+            JsAst.JsCall.create(
+              JsAst.JsArrow.create([])([
+                JsAst.JsIf.create(eqTag('$c', 0))([mkRet(JsAst.JsInt.create(1000))])([]),
+                JsAst.JsIf.create(eqTag('$c', 2))([mkRet(JsAst.JsInt.create(2000))])([]),
+                mkRet(JsAst.JsInt.create(3000)),
+              ]),
+            )([]),
+          ),
+        ])([]),
+        mkRet(JsAst.JsInt.create(0)),
+      ]),
+    ),
+  ];
+  const fn3aClosureAfter = OrdDeforest.run(fn3aClosure);
+  assert.equal(evalFn(fn3aClosure, 'f3ac(true)'), 1000);
+  assert.equal(evalFn(fn3aClosureAfter, 'f3ac(true)'), 1000);
+
+  // (b1) Guarded fall-through arm in matchOrdIifeBody (2 ifs + 2-stmt fallback).
+  const fn3b = [
+    mkConst(
+      'f3b',
+      JsAst.JsArrow.create([
+        JsAst.JsGenIdent.create('x'),
+        JsAst.JsGenIdent.create('y'),
+        JsAst.JsGenIdent.create('z'),
+      ])([
+        mkConst('$c', ordIntCmp(localVar('x'), localVar('y'))),
+        mkRet(
+          JsAst.JsBinary.create(JsAst.JsAdd.value)(JsAst.JsInt.create(100))(
+            JsAst.JsCall.create(
+              JsAst.JsArrow.create([])([
+                JsAst.JsIf.create(eqTag('$c', 0))([
+                  JsAst.JsIf.create(
+                    JsAst.JsBinary.create(JsAst.JsGt.value)(localVar('z'))(JsAst.JsInt.create(0)),
+                  )([mkRet(JsAst.JsInt.create(1))])([]),
+                ])([]),
+                JsAst.JsIf.create(eqTag('$c', 2))([mkRet(JsAst.JsInt.create(2))])([]),
+                mkConst('fb', JsAst.JsInt.create(3)),
+                mkRet(localVar('fb')),
+              ]),
+            )([]),
+          ),
+        ),
+      ]),
+    ),
+  ];
+  const fn3bAfter = OrdDeforest.run(fn3b);
+  assert.equal(evalFn(fn3b, 'f3b(1, 2, -1)'), 103);
+  assert.equal(evalFn(fn3bAfter, 'f3b(1, 2, -1)'), 103);
+  assert.equal(evalFn(fn3bAfter, 'f3b(1, 2, 5)'), 101);
+
+  // (b2) Guarded fall-through arm in statement-position tryDeforestAt (2 ifs + fallback).
+  const fn3bStmt = [
+    mkConst(
+      'f3bs',
+      JsAst.JsArrow.create([
+        JsAst.JsGenIdent.create('x'),
+        JsAst.JsGenIdent.create('y'),
+        JsAst.JsGenIdent.create('z'),
+      ])([
+        mkConst('$c', ordIntCmp(localVar('x'), localVar('y'))),
+        JsAst.JsIf.create(eqTag('$c', 0))([
+          JsAst.JsIf.create(
+            JsAst.JsBinary.create(JsAst.JsGt.value)(localVar('z'))(JsAst.JsInt.create(0)),
+          )([mkRet(JsAst.JsInt.create(1))])([]),
+        ])([]),
+        JsAst.JsIf.create(eqTag('$c', 2))([mkRet(JsAst.JsInt.create(2))])([]),
+        mkRet(JsAst.JsInt.create(3)),
+      ]),
+    ),
+  ];
+  const fn3bStmtAfter = OrdDeforest.run(fn3bStmt);
+  assert.equal(evalFn(fn3bStmt, 'f3bs(1, 2, -1)'), 3);
+  assert.equal(evalFn(fn3bStmtAfter, 'f3bs(1, 2, -1)'), 3);
+
+  // (c) pickFresh collision when `$c$l` already exists in scope.
+  const fn3c = [
+    mkConst(
+      'f3c',
+      JsAst.JsArrow.create([JsAst.JsGenIdent.create('x'), JsAst.JsGenIdent.create('y')])([
+        mkConst('$c$l', JsAst.JsInt.create(42)),
+        mkConst(
+          '$c',
+          ordIntCmp(
+            JsAst.JsBinary.create(JsAst.JsAdd.value)(localVar('x'))(JsAst.JsInt.create(1)),
+            localVar('y'),
+          ),
+        ),
+        JsAst.JsIf.create(eqTag('$c', 0))([mkRet(localVar('$c$l'))])([]),
+        JsAst.JsIf.create(eqTag('$c', 2))([mkRet(JsAst.JsInt.create(2))])([]),
+        mkRet(JsAst.JsInt.create(3)),
+      ]),
+    ),
+  ];
+  const fn3cAfter = OrdDeforest.run(fn3c);
+  assert.equal(evalFn(fn3c, 'f3c(1, 5)'), 42);
+  assert.equal(evalFn(fn3cAfter, 'f3c(1, 5)'), 42);
+  assert.match(emit(fn3cAfter), /const \$c\$l\$1 = /);
+});

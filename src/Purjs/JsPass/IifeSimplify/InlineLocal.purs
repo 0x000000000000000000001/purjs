@@ -69,7 +69,7 @@ inlineTailLocalCalls stmts =
                     [ outerDecls
                     , allDeclaredInStmts prefix
                     , localRefsInStmts prefix
-                    , allDeclaredInStmts body
+                    , allBoundInStmts body
                     , localRefsInStmts body
                     , Set.fromFoldable params
                     ]
@@ -185,6 +185,7 @@ simplifyCopyInit = go 0 []
       | [ Tuple cId rhs ] <- NonEmptyArray.toArray bs
       , [ Tuple lId (Just (JsVar (Qualified Nothing vId))) ] <- NonEmptyArray.toArray ls
       , cId == vId
+      , not (Set.member lId (localRefsInExpr rhs))
       , countLocalRefsStmts cId (Array.drop (ix + 2) stmts) == 0 ->
           go (ix + 2)
             (Array.snoc acc (JsLet (NonEmptyArray.singleton (Tuple lId (Just rhs)))))

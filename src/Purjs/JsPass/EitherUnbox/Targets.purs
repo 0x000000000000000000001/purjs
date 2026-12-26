@@ -85,6 +85,7 @@ collectTargetExpr eligible curried acc expr = case matchDirectOrCurriedCall elig
       in
         foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc1 args
     JsRuntimeCall _ args -> foldl (collectTargetExpr eligible curried) acc args
+    JsIntrinsic _ args -> foldl (collectTargetExpr eligible curried) acc args
     JsArray elems -> foldl (\a el -> collectTargetExpr eligible curried a (arrExpr el)) acc elems
     JsObject elems -> foldl (\a el -> collectTargetExpr eligible curried a (objExpr el)) acc elems
     JsProp e _ -> collectTargetExpr eligible curried acc e

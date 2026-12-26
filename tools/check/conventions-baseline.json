@@ -5,10 +5,9 @@
     "src/Main/Generate.purs": 801,
     "src/Purjs/Build/CacheWire.purs": 497,
     "src/Purjs/Build/ModuleCache.purs": 871,
-    "src/Purjs/CodeGen/ArrayLoops.purs": 1723,
+    "src/Purjs/CodeGen/ArrayLoops.purs": 1712,
     "src/Purjs/CodeGen/Convert.purs": 2047,
-    "src/Purjs/JsPass/AstUtil.purs": 422,
-    "src/Purjs/JsPass/TcoRecordOpt.purs": 627,
+    "src/Purjs/JsPass/TcoRecordOpt.purs": 619,
     "src/Purjs/Printer.purs": 632,
     "src/Purjs/TastPass/Simplify.purs": 532
   },
@@ -28,8 +27,8 @@
     "src/Purjs/CodeGen/Convert.purs::inlineApp": 97,
     "src/Purjs/Foreign/Contracts.purs::sha256K": 67,
     "src/Purjs/JsAst/Names.purs::reservedNames": 124,
-    "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 140,
-    "src/Purjs/JsPass/TcoRecordOpt.purs::verifySafeUsage": 106,
+    "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 126,
+    "src/Purjs/JsPass/TcoRecordOpt.purs::verifySafeUsage": 92,
     "src/Purjs/Printer.purs::rewriteExternalImport": 69,
     "src/Purjs/Printer.purs::transformForeignForBundle": 97,
     "src/Purjs/TastPass/Simplify.purs::stepApp": 68

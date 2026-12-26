@@ -20,9 +20,9 @@ import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent(..), JsObjElem(..), JsStmt(..))
 import Purjs.JsPass.AstUtil
-  ( countLocalRefsStmts
+  ( cannotFallThrough
+  , countLocalRefsStmts
   , declaredInStmts
-  , endsWithControlTransfer
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
@@ -216,20 +216,6 @@ ensureReturn :: Array JsStmt -> Array JsStmt
 ensureReturn body =
   if cannotFallThrough body then body
   else A.snoc body (JsReturn (Just JsUndefined))
-
-cannotFallThrough :: Array JsStmt -> Boolean
-cannotFallThrough stmts =
-  endsWithControlTransfer stmts || case A.last stmts of
-    Just (JsWhile (JsBool true) b) -> not (hasUnlabeledBreak b)
-    Just (JsIf _ t f) -> not (A.null f) && cannotFallThrough t && cannotFallThrough f
-    _ -> false
-
-hasUnlabeledBreak :: Array JsStmt -> Boolean
-hasUnlabeledBreak = A.any case _ of
-  JsBreak -> true
-  JsIf _ t f -> hasUnlabeledBreak t || hasUnlabeledBreak f
-  JsLabeled _ b -> hasUnlabeledBreak b
-  _ -> false
 
 bindParamsStmts :: Array JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
 bindParamsStmts params args body =

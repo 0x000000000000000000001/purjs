@@ -97,6 +97,7 @@ usedInLoopOrArrow target = A.any goStmt
     JsCall (JsArrow [] b) [] -> A.any goStmt b
     JsArrow ps b -> not (A.elem target ps) && countLocalRefsStmts target b > 0
     JsRuntimeCall _ args -> A.any goExpr args
+    JsIntrinsic _ args -> A.any goExpr args
     JsArray es -> A.any (goExpr <<< arrE) es
     JsObject es -> A.any (goExpr <<< objE) es
     JsProp e _ -> goExpr e

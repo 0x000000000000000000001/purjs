@@ -36,6 +36,7 @@ import Purjs.JsAst
   , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
+  , JsIntrinsicOp(..)
   , JsStmt(..)
   , JsUnaryOp(..)
   )
@@ -163,7 +164,7 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
             [ JsArrayVal (ctx.codegenExpr ctx.env b), JsArrayVal (ctx.codegenExpr ctx.env e) ]
         )
     "Data.Enum", "toCharCode", [ c ] | ctx.hasContract "Data.Enum" ->
-      Just (JsCall (JsProp (ctx.codegenExpr ctx.env c) "charCodeAt") [ JsArrayVal (JsInt 0) ])
+      Just (JsIntrinsic JsCharToCode [ ctx.codegenExpr ctx.env c ])
     "Data.Enum", "fromCharCode", [ n ] | ctx.hasContract "Data.Enum" ->
       Just
         ( JsCall (JsProp (JsGlobal "String") "fromCharCode")
@@ -1243,35 +1244,23 @@ emitStringCharAt ctx iTco sTco =
   let
     iExpr = ctx.codegenExpr ctx.env iTco
     sExpr = ctx.codegenExpr ctx.env sTco
+    mkTern i s = JsTernary
+      (JsBinary JsAnd (JsBinary JsGte i (JsInt 0)) (JsBinary JsLt i (JsProp s "length")))
+      (ctx.ctorJust ctx.env (JsIntrinsic JsStrCharAt [ s, i ]))
+      ctx.ctorNothing
   in
-    if isAtomJs iExpr && isAtomJs sExpr then
-      JsTernary
-        ( JsBinary JsAnd (JsBinary JsGte iExpr (JsInt 0))
-            (JsBinary JsLt iExpr (JsProp sExpr "length"))
-        )
-        (ctx.ctorJust ctx.env (JsCall (JsProp sExpr "charAt") [ JsArrayVal iExpr ]))
-        ctx.ctorNothing
+    if isAtomJs iExpr && isAtomJs sExpr then mkTern iExpr sExpr
     else
       let
         Tuple iId env1 = ctx.genFresh "ci" ctx.env
         Tuple sId _ = ctx.genFresh "cs" env1
-        iVar = JsVar (Qualified Nothing iId)
-        sVar = JsVar (Qualified Nothing sId)
       in
         JsCall
           ( JsArrow []
               [ mkConst iId iExpr
               , mkConst sId sExpr
               , JsReturn
-                  ( Just
-                      ( JsTernary
-                          ( JsBinary JsAnd (JsBinary JsGte iVar (JsInt 0))
-                              (JsBinary JsLt iVar (JsProp sVar "length"))
-                          )
-                          (ctx.ctorJust ctx.env (JsCall (JsProp sVar "charAt") [ JsArrayVal iVar ]))
-                          ctx.ctorNothing
-                      )
-                  )
+                  (Just (mkTern (JsVar (Qualified Nothing iId)) (JsVar (Qualified Nothing sId))))
               ]
           )
           []

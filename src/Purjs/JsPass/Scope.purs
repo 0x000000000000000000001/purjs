@@ -88,6 +88,7 @@ allBoundInStmts = foldl step Set.empty
 allBoundInExpr :: JsExpr -> Set JsIdent
 allBoundInExpr = case _ of
   JsRuntimeCall _ args -> foldl (\s e -> Set.union s (allBoundInExpr e)) Set.empty args
+  JsIntrinsic _ args -> foldl (\s e -> Set.union s (allBoundInExpr e)) Set.empty args
   JsArray elems -> foldl (\s el -> Set.union s (boundArr el)) Set.empty elems
   JsObject elems -> foldl (\s el -> Set.union s (boundObj el)) Set.empty elems
   JsProp e _ -> allBoundInExpr e

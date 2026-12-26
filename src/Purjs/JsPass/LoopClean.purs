@@ -26,6 +26,7 @@ import Purjs.JsPass.AstUtil
   , isPureExpr
   , localRefsInExpr
   , mapBlocksBottomUp
+  , mutatedVarsInStmts
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -76,6 +77,7 @@ stmtNeedsClean = case _ of
     JsPure e -> exprHasControlOrFail e
     JsComment _ e -> exprHasControlOrFail e
     JsRuntimeCall _ args -> Array.any exprHasControlOrFail args
+    JsIntrinsic _ args -> Array.any exprHasControlOrFail args
     _ -> false
 
   arrE = case _ of
@@ -193,67 +195,6 @@ refineTagsFromCond mutated cur = case _ of
     , Just k <- extractInt rhs ->
         Map.insert id k cur
   _ -> cur
-
-mutatedVarsInStmts :: Array JsStmt -> Set JsIdent
-mutatedVarsInStmts = foldl (\acc s -> Set.union acc (mutatedInStmt s)) Set.empty
-  where
-  mutatedInStmt = case _ of
-    JsConst bs -> foldl (\a (Tuple _ e) -> Set.union a (mutatedInExpr e)) Set.empty bs
-    JsLet bs ->
-      foldl
-        ( \a (Tuple id mb) ->
-            Set.insert id
-              ( case mb of
-                  Nothing -> a
-                  Just e -> Set.union a (mutatedInExpr e)
-              )
-        )
-        Set.empty
-        bs
-    JsExprStmt e -> mutatedInExpr e
-    JsReturn Nothing -> Set.empty
-    JsReturn (Just e) -> mutatedInExpr e
-    JsIf c t f ->
-      Set.union (mutatedInExpr c) (Set.union (mutatedVarsInStmts t) (mutatedVarsInStmts f))
-    JsWhile c b -> Set.union (mutatedInExpr c) (mutatedVarsInStmts b)
-    JsFor r ->
-      Set.insert r.initIdent
-        ( Set.union (mutatedInExpr r.initExpr)
-            ( Set.union (mutatedInExpr r.cond)
-                (Set.union (mutatedInExpr r.step) (mutatedVarsInStmts r.body))
-            )
-        )
-    JsForIn r ->
-      Set.insert r.keyIdent (Set.union (mutatedInExpr r.objExpr) (mutatedVarsInStmts r.body))
-    JsLabeled _ b -> mutatedVarsInStmts b
-    _ -> Set.empty
-
-  mutatedInExpr = case _ of
-    JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedInExpr rhs)
-    JsAssign lhs rhs -> Set.union (mutatedInExpr lhs) (mutatedInExpr rhs)
-    JsRuntimeCall _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
-    JsArray elems -> foldl (\a el -> Set.union a (mutArr el)) Set.empty elems
-    JsObject elems -> foldl (\a el -> Set.union a (mutObj el)) Set.empty elems
-    JsProp e _ -> mutatedInExpr e
-    JsIndex a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsCall fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsNew fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsArrow _ body -> mutatedVarsInStmts body
-    JsUnary _ e -> mutatedInExpr e
-    JsBinary _ a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsTernary c t f -> Set.union (mutatedInExpr c) (Set.union (mutatedInExpr t) (mutatedInExpr f))
-    JsSeq es -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty es
-    JsPure e -> mutatedInExpr e
-    JsComment _ e -> mutatedInExpr e
-    _ -> Set.empty
-
-  mutArr = case _ of
-    JsArrayVal e -> mutatedInExpr e
-    JsArraySpread e -> mutatedInExpr e
-
-  mutObj = case _ of
-    JsObjProp _ e -> mutatedInExpr e
-    JsObjSpread e -> mutatedInExpr e
 
 extractInt :: JsExpr -> Maybe Int
 extractInt = case _ of

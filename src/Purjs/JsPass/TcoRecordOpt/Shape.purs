@@ -215,6 +215,7 @@ hasBareReturnRef targets = any checkStmt
     JsProp (JsVar (Qualified Nothing id)) _ | Set.member id targets -> false
     JsVar (Qualified Nothing id) | Set.member id targets -> true
     JsRuntimeCall _ args -> any checkExpr args
+    JsIntrinsic _ args -> any checkExpr args
     JsArray elems -> any checkArr elems
     JsObject elems -> any checkObj elems
     JsProp e _ -> checkExpr e

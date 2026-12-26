@@ -193,6 +193,7 @@ rwExpr facts expr = case expr of
   JsPure e -> JsPure (rwExpr facts e)
   JsComment c e -> JsComment c (rwExpr facts e)
   JsRuntimeCall n args -> JsRuntimeCall n (map (rwExpr facts) args)
+  JsIntrinsic op args -> JsIntrinsic op (map (rwExpr facts) args)
   other -> other
 
 rwArrElem :: Facts -> JsArrayElem -> JsArrayElem
@@ -280,6 +281,7 @@ stmtHasGuard = case _ of
     JsPure e -> exprHasGuard e
     JsComment _ e -> exprHasGuard e
     JsRuntimeCall _ args -> A.any exprHasGuard args
+    JsIntrinsic _ args -> A.any exprHasGuard args
     _ -> false
 
   arrE = case _ of
@@ -329,6 +331,7 @@ assignedInStmts = foldl goStmt Set.empty
     JsPure e -> goExpr acc e
     JsComment _ e -> goExpr acc e
     JsRuntimeCall _ args -> foldl goExpr acc args
+    JsIntrinsic _ args -> foldl goExpr acc args
     _ -> acc
 
   arrE = case _ of

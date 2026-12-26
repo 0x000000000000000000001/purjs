@@ -140,6 +140,7 @@ scanCbExpr p acc = case _ of
       args
   JsVar (Qualified Nothing id) | id == p -> acc { ok = false }
   JsRuntimeCall _ args -> foldl (scanCbExpr p) acc args
+  JsIntrinsic _ args -> foldl (scanCbExpr p) acc args
   JsArray elems -> foldl (\a el -> scanCbExpr p a (arrExpr el)) acc elems
   JsObject elems -> foldl (\a el -> scanCbExpr p a (objExpr el)) acc elems
   JsProp e _ -> scanCbExpr p acc e
@@ -210,6 +211,7 @@ moduleHasEitherCtor = Array.any checkStmt
       JsPure x -> checkExpr x
       JsComment _ x -> checkExpr x
       JsRuntimeCall _ args -> Array.any checkExpr args
+      JsIntrinsic _ args -> Array.any checkExpr args
       _ -> false
 
 findEligibleFixedPoint
@@ -340,6 +342,7 @@ checkCbExpr eligible curried p k expr = case matchDirectOrCurriedCall eligible c
   Nothing -> case expr of
     JsVar (Qualified Nothing id) | id == p -> false
     JsRuntimeCall _ args -> Array.all (checkCbExpr eligible curried p k) args
+    JsIntrinsic _ args -> Array.all (checkCbExpr eligible curried p k) args
     JsArray elems -> Array.all (\el -> checkCbExpr eligible curried p k (arrExpr el)) elems
     JsObject elems -> Array.all (\el -> checkCbExpr eligible curried p k (objExpr el)) elems
     JsProp e _ -> checkCbExpr eligible curried p k e

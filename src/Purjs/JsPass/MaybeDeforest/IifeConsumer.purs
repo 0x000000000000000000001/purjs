@@ -12,6 +12,7 @@ import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
+import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
@@ -24,6 +25,8 @@ import Purjs.JsAst
   )
 import Purjs.JsPass.AstUtil
   ( endsWithControlTransfer
+  , isImmutablePureExpr
+  , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmt
   )
@@ -46,8 +49,8 @@ type RewriteStep =
 -- | Deforest `const tmp = (() => { <all-ctor returns> })();` followed by
 -- | `if (tmp !== Nothing) { body1 } rest` (or two tag `if`s) with zero blowup.
 tryRewriteCtorIifeConsumer
-  :: (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteCtorIifeConsumer rewriteBlock stmts ix = do
+  :: Set JsIdent -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Int -> Maybe RewriteStep
+tryRewriteCtorIifeConsumer mutated rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId iifeBody <- matchIifeBind stmt0
   stmt1 <- Array.index stmts (ix + 1)
@@ -67,7 +70,7 @@ tryRewriteCtorIifeConsumer rewriteBlock stmts ix = do
             || not (endsWithControlTransfer body1 && endsWithControlTransfer body2)
             || not (onlyFieldReads tmpId body1 && onlyFieldReads tmpId body2) then Nothing
         else
-          specializeIifeReturns rewriteBlock tmpId iifeBody
+          specializeIifeReturns mutated rewriteBlock tmpId iifeBody
             [ Tuple tag1 body1, Tuple tag2 body2 ]
             (Array.length stmts)
     Nothing ->
@@ -81,18 +84,19 @@ tryRewriteCtorIifeConsumer rewriteBlock stmts ix = do
           let
             fallTag = if tag1 == 1 then 0 else 1
           in
-            specializeIifeReturns rewriteBlock tmpId iifeBody
+            specializeIifeReturns mutated rewriteBlock tmpId iifeBody
               [ Tuple tag1 body1, Tuple fallTag restStmts ]
               (Array.length stmts)
 
 specializeIifeReturns
-  :: (Array JsStmt -> Array JsStmt)
+  :: Set JsIdent
+  -> (Array JsStmt -> Array JsStmt)
   -> JsIdent
   -> Array JsStmt
   -> Array (Tuple Int (Array JsStmt))
   -> Int
   -> Maybe RewriteStep
-specializeIifeReturns rewriteBlock tmpId iifeBody arms nextIx = do
+specializeIifeReturns mutated rewriteBlock tmpId iifeBody arms nextIx = do
   let
     iifeBound = allBoundInStmts iifeBody
     armMap = Map.fromFoldable arms
@@ -104,7 +108,7 @@ specializeIifeReturns rewriteBlock tmpId iifeBody arms nextIx = do
       arms
   if not (Set.isEmpty (Set.intersection iifeBound (Set.delete tmpId armsRefs))) then Nothing
   else do
-    spec <- mapReturns (resolveReturn tmpId armMap) iifeBody
+    spec <- mapReturns (resolveReturn mutated tmpId armMap) iifeBody
     let
       counts = foldl (\m k -> Map.insertWith (+) k 1 m) Map.empty spec.keys
       okCounts = Array.all
@@ -119,19 +123,23 @@ specializeIifeReturns rewriteBlock tmpId iifeBody arms nextIx = do
       }
 
 resolveReturn
-  :: JsIdent
+  :: Set JsIdent
+  -> JsIdent
   -> Map Int (Array JsStmt)
   -> JsExpr
   -> Maybe { key :: String, body :: Array JsStmt, origBody :: Array JsStmt }
-resolveReturn tmpId armMap retExpr = do
+resolveReturn mutated tmpId armMap retExpr = do
   ctor <- extractCtorApp retExpr
   armBody <- Map.lookup ctor.tag armMap
+  let safeNested fs = Array.all (\e -> isImmutablePureExpr mutated e && isSimpleAtom e) fs
   case ctor.fields, matchNestedField1Dispatch tmpId armBody of
     [ JsTernary innerCond tExpr fExpr ], Just nested
       | Just cT <- extractCtorApp tExpr
       , Just cF <- extractCtorApp fExpr
       , Just bT <- Map.lookup cT.tag nested.branches
       , Just bF <- Map.lookup cF.tag nested.branches
+      , safeNested cT.fields
+      , safeNested cF.fields
       , not (hasTopDeclCapture tmpId [ tExpr ] bT)
       , not (hasTopDeclCapture tmpId [ fExpr ] bF)
       , not (hasNestedField1Capture cT.fields bT)
@@ -147,19 +155,26 @@ resolveReturn tmpId armMap retExpr = do
     [ innerExpr ], Just nested | Just innerCtor <- extractCtorApp innerExpr ->
       case Map.lookup innerCtor.tag nested.branches of
         Just innerBody
-          | not (hasTopDeclCapture tmpId [ innerExpr ] innerBody)
+          | safeNested innerCtor.fields
+              && not (hasTopDeclCapture tmpId [ innerExpr ] innerBody)
               && not (hasNestedField1Capture innerCtor.fields innerBody) ->
               Just
                 { key: show ctor.tag <> ":" <> show innerCtor.tag
                 , body: replaceNestedField1 tmpId innerCtor.fields innerBody
                 , origBody: innerBody
                 }
-        _ -> Nothing
+        _ ->
+          if hasTopDeclCapture tmpId ctor.fields armBody then Nothing
+          else Just
+            { key: show ctor.tag
+            , body: replaceFieldReads mutated false tmpId ctor.fields armBody
+            , origBody: armBody
+            }
     _, _ ->
       if hasTopDeclCapture tmpId ctor.fields armBody then Nothing
       else Just
         { key: show ctor.tag
-        , body: replaceFieldReads false tmpId ctor.fields armBody
+        , body: replaceFieldReads mutated false tmpId ctor.fields armBody
         , origBody: armBody
         }
 
@@ -239,6 +254,7 @@ onlyNestedField1Reads target = Array.all checkStmt
       prop == "_1" || prop == "_2" || prop == "_3" || prop == "_4"
     JsVar (Qualified Nothing id) | id == target -> false
     JsRuntimeCall _ args -> Array.all checkExpr args
+    JsIntrinsic _ args -> Array.all checkExpr args
     JsArray elems -> Array.all (\el -> checkExpr (arrE el)) elems
     JsObject elems -> Array.all (\el -> checkExpr (objE el)) elems
     JsProp e _ -> checkExpr e
@@ -293,27 +309,19 @@ replaceNestedField1 target fields = map rwStmt
       }
     other -> other
 
-  lookupField = case _ of
-    "_1" -> Array.index fields 0
-    "_2" -> Array.index fields 1
-    "_3" -> Array.index fields 2
-    "_4" -> Array.index fields 3
-    _ -> Nothing
-
   rwExpr = case _ of
     JsProp (JsProp (JsVar (Qualified Nothing id)) "_1") prop
-      | id == target
-      , Just e <- lookupField prop -> e
+      | id == target, Just e <- lookupNestedField fields prop -> e
     JsRuntimeCall h args -> JsRuntimeCall h (map rwExpr args)
-    JsArray elems -> JsArray (map rwArr elems)
-    JsObject elems -> JsObject (map rwObj elems)
+    JsIntrinsic op args -> JsIntrinsic op (map rwExpr args)
+    JsArray elems -> JsArray (map (mapArr rwExpr) elems)
+    JsObject elems -> JsObject (map (mapObj rwExpr) elems)
     JsProp e p -> JsProp (rwExpr e) p
     JsIndex a b -> JsIndex (rwExpr a) (rwExpr b)
-    JsCall fn args -> JsCall (rwExpr fn) (map rwArr args)
-    JsNew fn args -> JsNew (rwExpr fn) (map rwArr args)
+    JsCall fn args -> JsCall (rwExpr fn) (map (mapArr rwExpr) args)
+    JsNew fn args -> JsNew (rwExpr fn) (map (mapArr rwExpr) args)
     JsArrow params body ->
-      if Array.elem target params then JsArrow params body
-      else JsArrow params (map rwStmt body)
+      if Array.elem target params then JsArrow params body else JsArrow params (map rwStmt body)
     JsUnary op e -> JsUnary op (rwExpr e)
     JsBinary op a b -> JsBinary op (rwExpr a) (rwExpr b)
     JsTernary c t f -> JsTernary (rwExpr c) (rwExpr t) (rwExpr f)
@@ -323,13 +331,23 @@ replaceNestedField1 target fields = map rwStmt
     JsComment l e -> JsComment l (rwExpr e)
     other -> other
 
-  rwArr = case _ of
-    JsArrayVal e -> JsArrayVal (rwExpr e)
-    JsArraySpread e -> JsArraySpread (rwExpr e)
+lookupNestedField :: Array JsExpr -> String -> Maybe JsExpr
+lookupNestedField fields = case _ of
+  "_1" -> Array.index fields 0
+  "_2" -> Array.index fields 1
+  "_3" -> Array.index fields 2
+  "_4" -> Array.index fields 3
+  _ -> Nothing
 
-  rwObj = case _ of
-    JsObjProp k e -> JsObjProp k (rwExpr e)
-    JsObjSpread e -> JsObjSpread (rwExpr e)
+mapArr :: (JsExpr -> JsExpr) -> JsArrayElem -> JsArrayElem
+mapArr f = case _ of
+  JsArrayVal e -> JsArrayVal (f e)
+  JsArraySpread e -> JsArraySpread (f e)
+
+mapObj :: (JsExpr -> JsExpr) -> JsObjElem -> JsObjElem
+mapObj f = case _ of
+  JsObjProp k e -> JsObjProp k (f e)
+  JsObjSpread e -> JsObjSpread (f e)
 
 matchIifeBind :: JsStmt -> Maybe (Tuple JsIdent (Array JsStmt))
 matchIifeBind = case _ of

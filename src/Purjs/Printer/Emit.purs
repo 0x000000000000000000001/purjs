@@ -38,6 +38,7 @@ import Purjs.Printer.EmitOps
   , binSymbol
   , formatObjKey
   , indentStr
+  , intrinsicToExpr
   , needsArrowBodyParens
   , startsWithBrace
   , startsWithMinus
@@ -345,6 +346,7 @@ emitOpExpr ctx ind minPrec = case _ of
   JsPure e -> do
     push ctx "/*#__PURE__*/ "
     emitExprBuf ctx ind minPrec e
+  JsIntrinsic op args -> emitComplexExpr ctx ind minPrec (intrinsicToExpr op args)
   JsComment label e -> do
     emitExprBuf ctx ind minPrec e
     push ctx " /* "

@@ -15,6 +15,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
@@ -28,18 +29,43 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsPass.AstUtil
-  ( countLocalRefsStmts
+  ( cannotFallThrough
+  , countLocalRefsStmts
   , isSimpleAtom
   , localRefsInExpr
+  , localRefsInStmts
   , mapBlocksBottomUp
   , mapExprsBottomUp
+  , mutatedVarsInStmts
   )
-import Purjs.JsPass.OrdDeforest.Iife (mutatedInBlock, replaceOrdIifeInStmts)
-import Purjs.JsPass.Scope (allBoundInStmts)
+import Purjs.JsPass.OrdDeforest.Iife (replaceOrdIifeInStmts)
+import Purjs.JsPass.Scope (allBoundInExpr, allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp hoistStandaloneOrd <<< mapBlocksBottomUp false rewriteBlock
+run stmts =
+  let
+    topMut = topLevelLets stmts
+  in
+    map (runTopStmt topMut) stmts
+  where
+  runTopStmt topMut stmt =
+    let
+      mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
+    in
+      case
+        mapExprsBottomUp hoistStandaloneOrd
+          (mapBlocksBottomUp false (rewriteBlock mutated) [ stmt ])
+        of
+        [ s' ] -> s'
+        _ -> stmt
+
+topLevelLets :: Array JsStmt -> Set JsIdent
+topLevelLets = foldl step Set.empty
+  where
+  step acc = case _ of
+    JsLet bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
+    _ -> acc
 
 data PrimOrdKind = PrimInt | PrimNumber | PrimString | PrimChar | PrimBoolean
 
@@ -132,8 +158,8 @@ extractOrdTag = case _ of
   JsComment _ (JsInt n) | n >= 0 && n <= 2 -> Just n
   _ -> Nothing
 
-rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts = go 0 []
+rewriteBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
+rewriteBlock mutated stmts = go 0 []
   where
   len = Array.length stmts
 
@@ -141,8 +167,8 @@ rewriteBlock stmts = go 0 []
     | ix >= len = acc
     | otherwise = case tryDeforestAt ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
-        Nothing -> case tryDeforestIifeAt stmts ix of
-          Just { prefix, rest } -> acc <> prefix <> rewriteBlock rest
+        Nothing -> case tryDeforestIifeAt mutated stmts ix of
+          Just { prefix, rest } -> acc <> prefix <> rewriteBlock mutated rest
           Nothing -> case Array.index stmts ix of
             Just s -> go (ix + 1) (Array.snoc acc s)
             Nothing -> acc
@@ -154,6 +180,7 @@ rewriteBlock stmts = go 0 []
     Tuple tag1 body1 <- matchOrdTagIf cmpId stmt1
     stmt2 <- Array.index stmts (ix + 2)
     Tuple tag2 body2 <- matchOrdTagIf cmpId stmt2
+    let used = Set.union (allBoundInStmts stmts) (localRefsInStmts stmts)
     if tag1 == tag2 then Nothing
     else
       case Array.index stmts (ix + 3) >>= matchOrdTagIf cmpId of
@@ -164,21 +191,27 @@ rewriteBlock stmts = go 0 []
                 hasFail = case Array.index stmts after3 of
                   Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
                   _ -> false
-                nextIx = if hasFail then after3 + 1 else after3
+                dropFail =
+                  hasFail && cannotFallThrough body1 && cannotFallThrough body2
+                    && cannotFallThrough body3
+                nextIx = if dropFail then after3 + 1 else after3
                 restStmts = Array.drop nextIx stmts
               if countLocalRefsStmts cmpId restStmts > 0 then Nothing
               else do
                 bodies <- assign3 tag1 body1 tag2 body2 tag3 body3
-                Just { nextIx, emitted: emitOrdIfElse cmpId cmp bodies }
+                Just { nextIx, emitted: emitOrdIfElse used cmpId cmp bodies }
         _ -> do
           -- 2 explicit `if`s and the rest of the block is the 3rd tag's branch.
           let
             restStmts = Array.drop (ix + 3) stmts
             missingTag = 3 - tag1 - tag2
-          if Array.null restStmts || countLocalRefsStmts cmpId restStmts > 0 then Nothing
+          if
+            Array.null restStmts
+              || not (cannotFallThrough body1 && cannotFallThrough body2)
+              || countLocalRefsStmts cmpId restStmts > 0 then Nothing
           else do
             bodies <- assign3 tag1 body1 tag2 body2 missingTag restStmts
-            Just { nextIx: len, emitted: emitOrdIfElse cmpId cmp bodies }
+            Just { nextIx: len, emitted: emitOrdIfElse used cmpId cmp bodies }
 
 matchCmpBind
   :: JsStmt -> Maybe (Tuple JsIdent { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr })
@@ -221,13 +254,14 @@ assign3 t1 b1 t2 b2 t3 b3 =
 -- | collapsing identical adjacent arms (`LT == EQ` -> `<=`, `EQ == GT` -> `<`)
 -- | which preserves exact IEEE-754 NaN and `-0.0` semantics across all primitive types.
 emitOrdIfElse
-  :: JsIdent
+  :: Set JsIdent
+  -> JsIdent
   -> { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr }
   -> OrdBodies
   -> Array JsStmt
-emitOrdIfElse cmpId cmp bodies =
+emitOrdIfElse used cmpId cmp bodies =
   let
-    bound = bindOrdOperands cmpId false Set.empty cmp.lhs cmp.rhs
+    bound = bindOrdOperands used cmpId false Set.empty cmp.lhs cmp.rhs
   in
     bound.stmts <> emitOrdBranch bound.lhs bound.rhs bodies
 
@@ -262,29 +296,31 @@ emitOrdExpr lhs rhs bodies
   | otherwise = JsCall (JsArrow [] (emitOrdBranch lhs rhs bodies)) []
 
 bindOrdOperands
-  :: JsIdent
+  :: Set JsIdent
+  -> JsIdent
   -> Boolean
   -> Set JsIdent
   -> JsExpr
   -> JsExpr
   -> { stmts :: Array JsStmt, lhs :: JsExpr, rhs :: JsExpr }
-bindOrdOperands cmpId forceMut unsafeIds lhs rhs =
+bindOrdOperands used0 cmpId forceMut unsafeIds lhs rhs =
   let
     base = identToString cmpId
     canInline e =
       isSimpleAtom e
         && (not forceMut || Set.isEmpty (Set.intersection (localRefsInExpr e) unsafeIds))
-    mk suf e =
-      if canInline e then { stmts: [], expr: e }
+    mk used suf e =
+      if canInline e then { used, stmts: [], expr: e }
       else
         let
-          id = JsGenIdent (base <> suf)
+          id = pickFresh used (base <> suf)
         in
-          { stmts: [ JsConst (NonEmptyArray.singleton (Tuple id e)) ]
+          { used: Set.insert id used
+          , stmts: [ JsConst (NonEmptyArray.singleton (Tuple id e)) ]
           , expr: JsVar (Qualified Nothing id)
           }
-    l = mk "$l" lhs
-    r = mk "$r" rhs
+    l = mk used0 "$l" lhs
+    r = mk l.used "$r" rhs
   in
     { stmts: l.stmts <> r.stmts, lhs: l.expr, rhs: r.expr }
 
@@ -293,14 +329,20 @@ bindOrdOperands cmpId forceMut unsafeIds lhs rhs =
 -- | (the standard shape of non-tail `Data.Ord.min`, `max`, `clamp`, and
 -- | expression-position `case compare x y of`).
 tryDeforestIifeAt
-  :: Array JsStmt -> Int -> Maybe { prefix :: Array JsStmt, rest :: Array JsStmt }
-tryDeforestIifeAt stmts ix = do
+  :: Set JsIdent -> Array JsStmt -> Int -> Maybe { prefix :: Array JsStmt, rest :: Array JsStmt }
+tryDeforestIifeAt mutated stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple cmpId cmp <- matchCmpBind stmt0
   let
     rest = Array.drop (ix + 1) stmts
-    unsafeIds = Set.union (allBoundInStmts rest) (mutatedInBlock stmts)
-    bound = bindOrdOperands cmpId true unsafeIds cmp.lhs cmp.rhs
+    unsafeIds = Set.union (allBoundInStmts rest) mutated
+    used = Set.unions
+      [ allBoundInStmts stmts
+      , localRefsInStmts stmts
+      , allBoundInExpr cmp.lhs
+      , allBoundInExpr cmp.rhs
+      ]
+    bound = bindOrdOperands used cmpId true unsafeIds cmp.lhs cmp.rhs
     matchIife body = emitOrdExpr bound.lhs bound.rhs <$> matchOrdIifeBody cmpId body
     rewritten = replaceOrdIifeInStmts matchIife rest
   if rewritten.count == 1 && countLocalRefsStmts cmpId rewritten.stmts == 0 then
@@ -308,25 +350,37 @@ tryDeforestIifeAt stmts ix = do
   else Nothing
 
 matchOrdIifeBody :: JsIdent -> Array JsStmt -> Maybe OrdBodies
-matchOrdIifeBody cmpId body = case body of
-  [ s1, s2, s3 ] -> do
-    Tuple t1 b1 <- matchOrdTagIf cmpId s1
-    Tuple t2 b2 <- matchOrdTagIf cmpId s2
-    Tuple t3 b3 <- matchOrdTagIf cmpId s3
-    if t1 == t2 || t1 == t3 || t2 == t3 then Nothing
-    else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
-  [ s1, s2, s3, JsExprStmt (JsRuntimeCall "fail" []) ] -> do
-    Tuple t1 b1 <- matchOrdTagIf cmpId s1
-    Tuple t2 b2 <- matchOrdTagIf cmpId s2
-    Tuple t3 b3 <- matchOrdTagIf cmpId s3
-    if t1 == t2 || t1 == t3 || t2 == t3 then Nothing
-    else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
-  _ -> case Array.index body 0, Array.index body 1 of
+matchOrdIifeBody cmpId body = case matchThreeIfs of
+  Just b -> Just b
+  Nothing -> matchTwoIfsWithTail
+  where
+  matchThreeIfs = case body of
+    [ s1, s2, s3 ] -> do
+      Tuple t1 b1 <- matchOrdTagIf cmpId s1
+      Tuple t2 b2 <- matchOrdTagIf cmpId s2
+      Tuple t3 b3 <- matchOrdTagIf cmpId s3
+      if t1 == t2 || t1 == t3 || t2 == t3 then Nothing
+      else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
+    [ s1, s2, s3, JsExprStmt (JsRuntimeCall "fail" []) ] -> do
+      Tuple t1 b1 <- matchOrdTagIf cmpId s1
+      Tuple t2 b2 <- matchOrdTagIf cmpId s2
+      Tuple t3 b3 <- matchOrdTagIf cmpId s3
+      if
+        t1 == t2 || t1 == t3 || t2 == t3
+          || not (cannotFallThrough b1 && cannotFallThrough b2 && cannotFallThrough b3) then
+        Nothing
+      else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
+    _ -> Nothing
+
+  matchTwoIfsWithTail = case Array.index body 0, Array.index body 1 of
     Just s1, Just s2 -> do
       Tuple t1 b1 <- matchOrdTagIf cmpId s1
       Tuple t2 b2 <- matchOrdTagIf cmpId s2
       let tailBody = Array.drop 2 body
-      if t1 == t2 || Array.null tailBody then Nothing
+      if
+        t1 == t2 || Array.null tailBody
+          || not (cannotFallThrough b1 && cannotFallThrough b2) then
+        Nothing
       else assignIfNoRef cmpId t1 b1 t2 b2 (3 - t1 - t2) tailBody
     _, _ -> Nothing
 

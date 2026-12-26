@@ -117,6 +117,7 @@ onlySafeShallowReads target srcId = Array.all checkStmt
       false
     JsUnary _ e -> checkExpr e
     JsRuntimeCall _ args -> Array.all checkExpr args
+    JsIntrinsic _ args -> Array.all checkExpr args
     JsArray elems -> Array.all checkArr elems
     JsObject elems -> Array.all checkObj elems
     JsProp e _ -> checkExpr e
@@ -178,6 +179,7 @@ countSpreadOnlyRefs target stmts =
     JsObject elems -> foldl countObj acc elems
     JsVar (Qualified Nothing id) | id == target -> acc { ok = false }
     JsRuntimeCall _ args -> foldl countExpr acc args
+    JsIntrinsic _ args -> foldl countExpr acc args
     JsArray elems -> foldl countArr acc elems
     JsProp e _ -> countExpr acc e
     JsIndex a b -> countExpr (countExpr acc a) b

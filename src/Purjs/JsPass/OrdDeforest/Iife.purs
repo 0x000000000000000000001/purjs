@@ -4,7 +4,6 @@
 -- | (e.g. `Data.Ord.min`, `max`, `clamp`, and non-tail `case compare x y of`).
 module Purjs.JsPass.OrdDeforest.Iife
   ( replaceOrdIifeInStmts
-  , mutatedInBlock
   ) where
 
 import Prelude
@@ -13,8 +12,6 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Maybe (Maybe(..))
-import Data.Set (Set)
-import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -23,7 +20,6 @@ import Purjs.JsAst
   , JsObjElem(..)
   , JsStmt(..)
   )
-import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type ReplaceResult a = { count :: Int, value :: a }
 
@@ -135,11 +131,16 @@ rwExpr matchIife expr = case expr of
       ra = rwArr matchIife args
     in
       { count: rf.count + ra.count, value: JsCall rf.value ra.value }
+  JsRuntimeCall h args -> mapRes (JsRuntimeCall h) (rwExprs matchIife args)
+  JsIntrinsic op args -> mapRes (JsIntrinsic op) (rwExprs matchIife args)
   JsArray args -> mapRes JsArray (rwArr matchIife args)
   JsObject props -> mapRes JsObject (rwObj matchIife props)
   JsAssign a b -> rwPair JsAssign a b
   JsProp e p -> rwOne (\x -> JsProp x p) e
   JsIndex a b -> rwPair JsIndex a b
+  JsSeq es -> mapRes JsSeq (rwExprs matchIife es)
+  JsPure e -> rwOne JsPure e
+  JsComment l e -> rwOne (JsComment l) e
   _ -> { count: 0, value: expr }
   where
   rwOne f a = mapRes f (rwExpr matchIife a)
@@ -175,15 +176,12 @@ rwObj matchIife = foldl
   where
   step acc wrap r = { count: acc.count + r.count, value: Array.snoc acc.value (wrap r.value) }
 
-mutatedInBlock :: Array JsStmt -> Set JsIdent
-mutatedInBlock = foldl step Set.empty
-  where
-  step acc = case _ of
-    JsLet bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
-    JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) _) -> Set.insert id acc
-    JsIf _ t f -> Set.union acc (Set.union (mutatedInBlock t) (mutatedInBlock f))
-    JsWhile _ b -> Set.union acc (mutatedInBlock b)
-    JsFor r -> Set.insert r.initIdent (Set.union acc (mutatedInBlock r.body))
-    JsForIn r -> Set.insert r.keyIdent (Set.union acc (mutatedInBlock r.body))
-    JsLabeled _ b -> Set.union acc (mutatedInBlock b)
-    _ -> acc
+rwExprs :: (Array JsStmt -> Maybe JsExpr) -> Array JsExpr -> ReplaceResult (Array JsExpr)
+rwExprs matchIife = foldl
+  ( \acc e ->
+      let
+        r = rwExpr matchIife e
+      in
+        { count: acc.count + r.count, value: Array.snoc acc.value r.value }
+  )
+  { count: 0, value: [] }

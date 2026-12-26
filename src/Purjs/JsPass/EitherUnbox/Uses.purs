@@ -295,6 +295,7 @@ safeUnboxedUses inUnboxedFn target _ = Array.all checkStmt
     JsProp (JsVar (Qualified Nothing id)) "_1" | id == target -> true
     JsVar (Qualified Nothing id) | id == target -> false
     JsRuntimeCall _ args -> Array.all checkExpr args
+    JsIntrinsic _ args -> Array.all checkExpr args
     JsArray elems -> Array.all (\el -> checkExpr (arrE el)) elems
     JsObject elems -> Array.all (\el -> checkExpr (objE el)) elems
     JsProp e _ -> checkExpr e
@@ -370,6 +371,7 @@ rwUseExpr target tag = go
   go = case _ of
     JsProp (JsVar (Qualified Nothing id)) "_1" | id == target -> payload
     JsRuntimeCall h args -> JsRuntimeCall h (map go args)
+    JsIntrinsic op args -> JsIntrinsic op (map go args)
     JsArray elems -> JsArray (map rwArr elems)
     JsObject elems -> JsObject (map rwObj elems)
     JsProp e p -> JsProp (go e) p

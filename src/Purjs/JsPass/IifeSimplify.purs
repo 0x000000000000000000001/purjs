@@ -22,10 +22,10 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsArrayElem(..)
-  , JsBinaryOp(..)
+  ( JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
+  , JsIntrinsicOp(..)
   , JsStmt(..)
   )
 import Purjs.JsPass.AstUtil
@@ -60,9 +60,8 @@ simplifyIifeExpr = case _ of
   JsBinary op a b -> foldBinary op a b
   JsTernary (JsBool true) t _ -> t
   JsTernary (JsBool false) _ f -> f
-  JsCall (JsProp (JsCall (JsProp s "charAt") [ JsArrayVal idx ]) "charCodeAt")
-    [ JsArrayVal (JsInt 0) ] ->
-    JsCall (JsProp s "charCodeAt") [ JsArrayVal idx ]
+  JsIntrinsic JsCharToCode [ JsIntrinsic JsStrCharAt [ s, idx ] ] ->
+    JsIntrinsic JsStrCharCodeAt [ s, idx ]
   JsCall (JsArrow [] body) [] ->
     case stmtsToExpr body of
       Just e -> e
@@ -99,10 +98,9 @@ stmtsToExpr stmts = case Array.uncons stmts of
           Just (substExpr id rhs inner)
         else Nothing
   Just { head: JsIf (JsBool true) t _, tail: [] } -> stmtsToExpr t
-  Just { head: JsIf (JsBool true) t _, tail } ->
-    case stmtsToExpr t of
-      Just e -> Just e
-      Nothing -> stmtsToExpr tail
+  Just { head: JsIf (JsBool true) t _, tail }
+    | Array.null t -> stmtsToExpr tail
+    | otherwise -> stmtsToExpr t
   Just { head: JsIf (JsBool false) _ [], tail } -> stmtsToExpr tail
   Just { head: JsIf (JsBool false) _ f, tail: [] } -> stmtsToExpr f
   Just { head: JsIf cond [ JsReturn (Just t) ] [ JsReturn (Just f) ], tail: [] } ->
@@ -127,8 +125,9 @@ flattenBlock stmts
       in
         fuseAdjacentCharCodeAt (inlineTailLocalCalls res.out)
 
--- | Fuse adjacent `const t = s.charAt(i); const c = t.charCodeAt(0);` (or
--- | `return t.charCodeAt(0);`) into `s.charCodeAt(i)` when `t` is dead afterward.
+-- | Fuse adjacent verified `Data.String.CodeUnits.charAt` and
+-- | `Data.Enum.toCharCode` (`const t = s.charAt(i); const c = t.charCodeAt(0);`
+-- | or `return t.charCodeAt(0);`) into `s.charCodeAt(i)` when `t` is dead afterward.
 fuseAdjacentCharCodeAt :: Array JsStmt -> Array JsStmt
 fuseAdjacentCharCodeAt stmts = go 0 []
   where
@@ -144,12 +143,12 @@ fuseAdjacentCharCodeAt stmts = go 0 []
 
   tryFuse ix = case Array.index stmts ix of
     Just (JsConst bs1)
-      | [ Tuple tmpId (JsCall (JsProp s "charAt") [ JsArrayVal idx ]) ] <-
-          NonEmptyArray.toArray bs1
+      | [ Tuple tmpId (JsIntrinsic JsStrCharAt [ s, idx ]) ] <- NonEmptyArray.toArray bs1
       , countLocalRefsStmts tmpId (Array.drop (ix + 2) stmts) == 0 ->
           case Array.index stmts (ix + 1) of
             Just (JsConst bs2)
               | [ Tuple dstId e ] <- NonEmptyArray.toArray bs2
+              , dstId /= tmpId
               , isCharCodeAt0 tmpId e
               , not (Set.member dstId (Set.union (localRefsInExpr s) (localRefsInExpr idx))) ->
                   Just (JsConst (NonEmptyArray.singleton (Tuple dstId (mkCharCodeAt s idx))))
@@ -159,11 +158,10 @@ fuseAdjacentCharCodeAt stmts = go 0 []
     _ -> Nothing
 
   isCharCodeAt0 tmpId = case _ of
-    JsCall (JsProp (JsVar (Qualified Nothing id)) "charCodeAt") [ JsArrayVal (JsInt 0) ] ->
-      id == tmpId
+    JsIntrinsic JsCharToCode [ JsVar (Qualified Nothing id) ] -> id == tmpId
     _ -> false
 
-  mkCharCodeAt s idx = JsCall (JsProp s "charCodeAt") [ JsArrayVal idx ]
+  mkCharCodeAt s idx = JsIntrinsic JsStrCharCodeAt [ s, idx ]
 
 hasFlattenableIife :: Array JsStmt -> Boolean
 hasFlattenableIife = Array.any case _ of

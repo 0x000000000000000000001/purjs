@@ -28,6 +28,7 @@ type AstFeatures =
   , hasBranch :: Boolean
   , hasField1 :: Boolean
   , hasLocalConst :: Boolean
+  , hasLocalArrow :: Boolean
   , hasBlockStmt :: Boolean
   , hasObject :: Boolean
   , hasObjSpread :: Boolean
@@ -44,6 +45,7 @@ emptyFeatures =
   , hasBranch: false
   , hasField1: false
   , hasLocalConst: false
+  , hasLocalArrow: false
   , hasBlockStmt: false
   , hasObject: false
   , hasObjSpread: false
@@ -66,7 +68,17 @@ scanStmt isTop acc = case _ of
         if isTop then acc
         else acc { hasLocalConst = true, hasBlockStmt = true }
     in
-      foldl (\a (Tuple _ e) -> scanExpr a e) acc1 (NEA.toArray bs)
+      foldl
+        ( \a (Tuple _ e) ->
+            let
+              a1 = case e of
+                JsArrow _ _ | not isTop -> a { hasLocalArrow = true }
+                _ -> a
+            in
+              scanExpr a1 e
+        )
+        acc1
+        (NEA.toArray bs)
   JsLet bs ->
     foldl
       ( \a (Tuple _ mb) -> case mb of
@@ -128,6 +140,7 @@ scanExpr acc = case _ of
       foldl scanArrElem (scanExpr acc1 fn) args
   JsNew fn args -> foldl scanArrElem (scanExpr acc fn) args
   JsRuntimeCall _ args -> foldl scanExpr acc args
+  JsIntrinsic _ args -> foldl scanExpr acc args
   JsProp obj field ->
     let
       acc1 = if field == "_1" then acc { hasField1 = true } else acc

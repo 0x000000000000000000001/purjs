@@ -6,6 +6,7 @@ module Purjs.Printer.EmitOps
   , binSymbol
   , formatObjKey
   , indentStr
+  , intrinsicToExpr
   , needsArrowBodyParens
   , startsWithBrace
   , startsWithMinus
@@ -19,7 +20,7 @@ import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Data.String as String
 import Data.String.CodeUnits as SCU
-import Purjs.JsAst (JsBinaryOp(..), JsExpr(..), JsUnaryOp(..))
+import Purjs.JsAst (JsArrayElem(..), JsBinaryOp(..), JsExpr(..), JsIntrinsicOp(..), JsUnaryOp(..))
 import Purjs.JsAst.Names (escapeProp, formatNumber)
 
 pad64 :: String
@@ -41,6 +42,13 @@ accessProp :: String -> String
 accessProp prop = case escapeProp prop of
   Nothing -> "." <> prop
   Just q -> "[" <> q <> "]"
+
+intrinsicToExpr :: JsIntrinsicOp -> Array JsExpr -> JsExpr
+intrinsicToExpr op args = case op, args of
+  JsStrCharAt, [ s, idx ] -> JsCall (JsProp s "charAt") [ JsArrayVal idx ]
+  JsCharToCode, [ c ] -> JsCall (JsProp c "charCodeAt") [ JsArrayVal (JsInt 0) ]
+  JsStrCharCodeAt, [ s, idx ] -> JsCall (JsProp s "charCodeAt") [ JsArrayVal idx ]
+  _, _ -> JsUndefined
 
 needsArrowBodyParens :: JsExpr -> Boolean
 needsArrowBodyParens = case _ of
@@ -67,6 +75,7 @@ startsWithBrace minPrec = case _ of
       p >= minPrec && startsWithBrace p a
   JsTernary c _ _ -> 1 >= minPrec && startsWithBrace 2 c
   JsAssign lhs _ -> 1 >= minPrec && startsWithBrace 13 lhs
+  JsIntrinsic op args -> startsWithBrace minPrec (intrinsicToExpr op args)
   JsComment _ e -> startsWithBrace minPrec e
   _ -> false
 

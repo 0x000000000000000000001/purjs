@@ -346,12 +346,13 @@ verifySafeUsage accId targets keySet = all checkStmt
     JsAssign (JsVar (Qualified Nothing id)) _ | Set.member id targets ->
       false
     JsRuntimeCall _ args -> all checkExpr args
-    JsArray elems -> all checkArr elems
-    JsObject elems -> all checkObj elems
+    JsIntrinsic _ args -> all checkExpr args
+    JsArray elems -> all (checkExpr <<< arrElemE) elems
+    JsObject elems -> all (checkExpr <<< objElemE) elems
     JsProp e _ -> checkExpr e
     JsIndex a b -> checkExpr a && checkExpr b
-    JsCall fn args -> checkExpr fn && all checkArr args
-    JsNew fn args -> checkExpr fn && all checkArr args
+    JsCall fn args -> checkExpr fn && all (checkExpr <<< arrElemE) args
+    JsNew fn args -> checkExpr fn && all (checkExpr <<< arrElemE) args
     JsUnary _ e -> checkExpr e
     JsBinary _ a b -> checkExpr a && checkExpr b
     JsTernary c t f -> checkExpr c && checkExpr t && checkExpr f
@@ -360,14 +361,6 @@ verifySafeUsage accId targets keySet = all checkStmt
     JsPure e -> checkExpr e
     JsComment _ e -> checkExpr e
     _ -> true
-
-  checkArr = case _ of
-    JsArrayVal e -> checkExpr e
-    JsArraySpread e -> checkExpr e
-
-  checkObj = case _ of
-    JsObjProp _ e -> checkExpr e
-    JsObjSpread e -> checkExpr e
 
   checkAssignRhs = case _ of
     JsVar (Qualified Nothing src) | Set.member src targets -> true
@@ -388,12 +381,13 @@ verifySafeUsage accId targets keySet = all checkStmt
         if Set.isEmpty liveTargets then true
         else all (\t -> countLocalRefsStmts t body == 0) (Array.fromFoldable liveTargets)
     JsRuntimeCall _ args -> all checkReturnExpr args
-    JsArray elems -> all checkRetArr elems
-    JsObject elems -> all checkRetObj elems
+    JsIntrinsic _ args -> all checkReturnExpr args
+    JsArray elems -> all (checkReturnExpr <<< arrElemE) elems
+    JsObject elems -> all (checkReturnExpr <<< objElemE) elems
     JsProp e _ -> checkReturnExpr e
     JsIndex a b -> checkReturnExpr a && checkReturnExpr b
-    JsCall fn args -> checkReturnExpr fn && all checkRetArr args
-    JsNew fn args -> checkReturnExpr fn && all checkRetArr args
+    JsCall fn args -> checkReturnExpr fn && all (checkReturnExpr <<< arrElemE) args
+    JsNew fn args -> checkReturnExpr fn && all (checkReturnExpr <<< arrElemE) args
     JsUnary _ e -> checkReturnExpr e
     JsBinary _ a b -> checkReturnExpr a && checkReturnExpr b
     JsTernary c t f -> checkReturnExpr c && checkReturnExpr t && checkReturnExpr f
@@ -402,14 +396,6 @@ verifySafeUsage accId targets keySet = all checkStmt
     JsPure e -> checkReturnExpr e
     JsComment _ e -> checkReturnExpr e
     _ -> true
-
-  checkRetArr = case _ of
-    JsArrayVal e -> checkReturnExpr e
-    JsArraySpread e -> checkReturnExpr e
-
-  checkRetObj = case _ of
-    JsObjProp _ e -> checkReturnExpr e
-    JsObjSpread e -> checkReturnExpr e
 
 buildInitSetup
   :: ScalarPlan
@@ -524,12 +510,13 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
       , Just fv <- Map.lookup prop plan.fieldVars ->
           JsVar (Qualified Nothing fv)
     JsRuntimeCall h args -> JsRuntimeCall h (map rwExpr args)
-    JsArray elems -> JsArray (map rwArr elems)
-    JsObject elems -> JsObject (map rwObj elems)
+    JsIntrinsic op args -> JsIntrinsic op (map rwExpr args)
+    JsArray elems -> JsArray (map (mapArrElem rwExpr) elems)
+    JsObject elems -> JsObject (map (mapObjElem rwExpr) elems)
     JsProp e p -> JsProp (rwExpr e) p
     JsIndex a b -> JsIndex (rwExpr a) (rwExpr b)
-    JsCall fn args -> JsCall (rwExpr fn) (map rwArr args)
-    JsNew fn args -> JsNew (rwExpr fn) (map rwArr args)
+    JsCall fn args -> JsCall (rwExpr fn) (map (mapArrElem rwExpr) args)
+    JsNew fn args -> JsNew (rwExpr fn) (map (mapArrElem rwExpr) args)
     JsArrow params body -> JsArrow params body
     JsUnary op e -> JsUnary op (rwExpr e)
     JsBinary op a b -> JsBinary op (rwExpr a) (rwExpr b)
@@ -540,14 +527,6 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
     JsComment l e -> JsComment l (rwExpr e)
     other -> other
 
-  rwArr = case _ of
-    JsArrayVal e -> JsArrayVal (rwExpr e)
-    JsArraySpread e -> JsArraySpread (rwExpr e)
-
-  rwObj = case _ of
-    JsObjProp k e -> JsObjProp k (rwExpr e)
-    JsObjSpread e -> JsObjSpread (rwExpr e)
-
   rwReturnExpr = case _ of
     JsProp (JsVar (Qualified Nothing id)) prop
       | Set.member id targets
@@ -556,12 +535,13 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
     JsVar (Qualified Nothing id) | Set.member id targets ->
       reconstructValue
     JsRuntimeCall h args -> JsRuntimeCall h (map rwReturnExpr args)
-    JsArray elems -> JsArray (map rwRetArr elems)
-    JsObject elems -> JsObject (map rwRetObj elems)
+    JsIntrinsic op args -> JsIntrinsic op (map rwReturnExpr args)
+    JsArray elems -> JsArray (map (mapArrElem rwReturnExpr) elems)
+    JsObject elems -> JsObject (map (mapObjElem rwReturnExpr) elems)
     JsProp e p -> JsProp (rwReturnExpr e) p
     JsIndex a b -> JsIndex (rwReturnExpr a) (rwReturnExpr b)
-    JsCall fn args -> JsCall (rwReturnExpr fn) (map rwRetArr args)
-    JsNew fn args -> JsNew (rwReturnExpr fn) (map rwRetArr args)
+    JsCall fn args -> JsCall (rwReturnExpr fn) (map (mapArrElem rwReturnExpr) args)
+    JsNew fn args -> JsNew (rwReturnExpr fn) (map (mapArrElem rwReturnExpr) args)
     JsArrow params body -> JsArrow params body
     JsUnary op e -> JsUnary op (rwReturnExpr e)
     JsBinary op a b -> JsBinary op (rwReturnExpr a) (rwReturnExpr b)
@@ -572,13 +552,25 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
     JsComment l e -> JsComment l (rwReturnExpr e)
     other -> other
 
-  rwRetArr = case _ of
-    JsArrayVal e -> JsArrayVal (rwReturnExpr e)
-    JsArraySpread e -> JsArraySpread (rwReturnExpr e)
+arrElemE :: JsArrayElem -> JsExpr
+arrElemE = case _ of
+  JsArrayVal e -> e
+  JsArraySpread e -> e
 
-  rwRetObj = case _ of
-    JsObjProp k e -> JsObjProp k (rwReturnExpr e)
-    JsObjSpread e -> JsObjSpread (rwReturnExpr e)
+objElemE :: JsObjElem -> JsExpr
+objElemE = case _ of
+  JsObjProp _ e -> e
+  JsObjSpread e -> e
+
+mapArrElem :: (JsExpr -> JsExpr) -> JsArrayElem -> JsArrayElem
+mapArrElem f = case _ of
+  JsArrayVal e -> JsArrayVal (f e)
+  JsArraySpread e -> JsArraySpread (f e)
+
+mapObjElem :: (JsExpr -> JsExpr) -> JsObjElem -> JsObjElem
+mapObjElem f = case _ of
+  JsObjProp k e -> JsObjProp k (f e)
+  JsObjSpread e -> JsObjSpread (f e)
 
 -- | Emit simultaneous field assignments, introducing fresh `const` temporaries
 -- | only when a later field expression reads an earlier assigned field variable.
