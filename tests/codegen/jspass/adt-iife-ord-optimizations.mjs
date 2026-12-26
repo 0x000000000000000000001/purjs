@@ -356,3 +356,204 @@ test('IifeSimplify preserves return undefined after tail-position ST/Effect loop
     assert.equal(bundleOut, outputs['out-rel']);
   });
 });
+
+test('Data.Array.ST.Partial direct indexing and OrdDeforest min/max/clamp preserve multi-type, IEEE-754, aliasing, and fallback semantics', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'custom-st-partial'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: stordtest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - maybe',
+        '    - newtype',
+        '    - numbers',
+        '    - partial',
+        '    - st',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'custom-st-partial/Data.Array.ST.Partial.js'),
+      [
+        'export const peekImpl = (i, xs) => xs[i];',
+        'export const pokeImpl = (i, a, xs) => {',
+        '  xs[i] = typeof a === "number" ? a + 1000 : a;',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST as ST',
+        'import Control.Monad.ST.Ref as STRef',
+        'import Data.Array as Array',
+        'import Data.Array.ST as STArray',
+        'import Data.Array.ST.Partial as STPartial',
+        'import Data.Newtype (class Newtype)',
+        'import Data.Number (infinity, isNaN, nan)',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        'import Partial.Unsafe (unsafePartial)',
+        '',
+        'data Item = IInt Int | IStr String',
+        'derive instance Eq Item',
+        'instance Show Item where',
+        '  show (IInt n) = "I:" <> show n',
+        '  show (IStr s) = "S:" <> s',
+        '',
+        'newtype Rank = Rank Int',
+        'derive instance Newtype Rank _',
+        'derive newtype instance Eq Rank',
+        'derive newtype instance Ord Rank',
+        'derive newtype instance Show Rank',
+        '',
+        'negZeroTag :: Number -> String',
+        'negZeroTag x =',
+        '  if isNaN x then "NaN"',
+        '  else if x == 0.0 then (if (1.0 / x) < 0.0 then "-0.0" else "+0.0")',
+        '  else show x',
+        '',
+        'stPartialInt :: Array Int -> Int',
+        'stPartialInt xs = ST.run do',
+        '  arr <- STArray.thaw xs',
+        '  let alias = arr',
+        '  let read0 = unsafePartial (STPartial.peek 0 alias)',
+        '  a <- read0',
+        '  u <- unsafePartial (STPartial.poke 0 (a + 10) arr)',
+        '  b <- read0',
+        '  ST.for 1 (Array.length xs) \\i -> unsafePartial do',
+        '    v <- STPartial.peek i arr',
+        '    STPartial.poke i (v * 2) arr',
+        '  c <- unsafePartial (STPartial.peek 1 alias)',
+        '  pure (if u == unit then a + b + c else -999)',
+        '',
+        'stPartialMulti :: String',
+        'stPartialMulti = ST.run do',
+        '  ns <- STArray.thaw [ nan, -0.0, infinity ]',
+        '  ss <- STArray.thaw [ "a", "b" ]',
+        '  bs <- STArray.thaw [ true, false ]',
+        '  rs <- STArray.thaw [ { k: 1, v: "x" } ]',
+        '  as <- STArray.thaw [ IInt 3, IStr "hi" ]',
+        '  ws <- STArray.thaw [ Rank 5 ]',
+        '  unsafePartial do',
+        '    n0 <- STPartial.peek 0 ns',
+        '    n1 <- STPartial.peek 1 ns',
+        '    STPartial.poke 2 (-infinity) ns',
+        '    n2 <- STPartial.peek 2 ns',
+        '    STPartial.poke 1 "z" ss',
+        '    s1 <- STPartial.peek 1 ss',
+        '    STPartial.poke 0 false bs',
+        '    b0 <- STPartial.peek 0 bs',
+        '    r0 <- STPartial.peek 0 rs',
+        '    STPartial.poke 0 (r0 { k = r0.k + 9 }) rs',
+        '    r1 <- STPartial.peek 0 rs',
+        '    STPartial.poke 0 (IStr "ok") as',
+        '    a0 <- STPartial.peek 0 as',
+        '    STPartial.poke 0 (Rank 99) ws',
+        '    w0 <- STPartial.peek 0 ws',
+        '    pure (negZeroTag n0 <> "," <> negZeroTag n1 <> "," <> show n2 <> "," <> s1 <> "," <> show b0 <> "," <> show r1.k <> r1.v <> "," <> show a0 <> "," <> show w0)',
+        '',
+        'ordIntCombo :: Int -> Int -> Int',
+        'ordIntCombo a b = min 258 (max 0 (a - b)) + clamp (-5) 5 (b - a)',
+        '',
+        'ordNumSuite :: Number -> Number -> String',
+        'ordNumSuite x y = negZeroTag (min x y) <> "/" <> negZeroTag (max x y)',
+        '',
+        'ordMutatedRef :: Int -> Int',
+        'ordMutatedRef n = ST.run do',
+        '  r <- STRef.new n',
+        '  a <- STRef.read r',
+        '  let m1 = min a 10',
+        '  void (STRef.write 99 r)',
+        '  b <- STRef.read r',
+        '  pure (m1 + max b 50)',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  log (show (stPartialInt [ 5, 7 ]))',
+        '  log stPartialMulti',
+        '  log (show [ ordIntCombo 400 100, ordIntCombo 5 10, ordIntCombo top 0, ordIntCombo bottom 0 ])',
+        '  log (ordNumSuite nan 1.0 <> "|" <> ordNumSuite 1.0 nan <> "|" <> ordNumSuite (-0.0) 0.0 <> "|" <> ordNumSuite 0.0 (-0.0) <> "|" <> ordNumSuite (-infinity) infinity)',
+        '  log (min "beta" "alpha" <> "," <> max "beta" "alpha" <> "," <> show (min \'z\' \'a\') <> "," <> show (max false true) <> "," <> show (min (Rank 9) (Rank 2)) <> "," <> show (ordMutatedRef 3))',
+        '',
+      ].join('\n'),
+    );
+
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--bundle', '--output', 'out-rel', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--dev', '--output', 'out-dev', '-q'],
+      {
+        cwd: tmp,
+        encoding: 'utf8',
+      },
+    );
+
+    const relOut = execFileSync(process.execPath, [path.join(tmp, 'out-rel/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+    const devOut = execFileSync(process.execPath, [path.join(tmp, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+
+    assert.equal(relOut, devOut);
+    assert.equal(bundleOut, devOut);
+    assert.deepEqual(relOut.trim().split('\n'), [
+      '34',
+      'NaN,-0.0,-Infinity,z,false,10x,S:ok,99',
+      '[253,5,253,-5]',
+      '1.0/NaN|NaN/1.0|-0.0/-0.0|+0.0/+0.0|-Infinity/Infinity',
+      "alpha,beta,'a',true,2,102",
+    ]);
+
+    // Verify generated Release JS uses direct indexing and deforested Ord comparisons.
+    const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
+    assert.doesNotMatch(relJs, /Data_\$\$Array_ST_Partial/);
+    assert.doesNotMatch(relJs, /ordInt\.compare/);
+    assert.doesNotMatch(relJs, /ordNumber\.compare/);
+
+    // Verify custom patched Data.Array.ST.Partial.js triggers SHA-256 fallback cleanly.
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--ffi', 'custom-st-partial', '--output', 'out-patched', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+    const patchedLines = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-patched/Main/main.mjs')],
+      { encoding: 'utf8' },
+    )
+      .trim()
+      .split('\n');
+    // Custom pokeImpl adds +1000 on numeric pokes: a=5, b=1015, c=1014 -> 2034.
+    assert.equal(patchedLines[0], '2034');
+  });
+});

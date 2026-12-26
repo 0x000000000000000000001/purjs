@@ -16,6 +16,8 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..))
+import Data.Set (Set)
+import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -28,9 +30,12 @@ import Purjs.JsAst
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , isSimpleAtom
+  , localRefsInExpr
   , mapBlocksBottomUp
   , mapExprsBottomUp
   )
+import Purjs.JsPass.OrdDeforest.Iife (mutatedInBlock, replaceOrdIifeInStmts)
+import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
@@ -136,9 +141,11 @@ rewriteBlock stmts = go 0 []
     | ix >= len = acc
     | otherwise = case tryDeforestAt ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
-        Nothing -> case Array.index stmts ix of
-          Just s -> go (ix + 1) (Array.snoc acc s)
-          Nothing -> acc
+        Nothing -> case tryDeforestIifeAt stmts ix of
+          Just { prefix, rest } -> acc <> prefix <> rewriteBlock rest
+          Nothing -> case Array.index stmts ix of
+            Just s -> go (ix + 1) (Array.snoc acc s)
+            Nothing -> acc
 
   tryDeforestAt ix = do
     stmt0 <- Array.index stmts ix
@@ -211,7 +218,8 @@ assign3 t1 b1 t2 b2 t3 b3 =
       Just { lt, gt, eq: eq_ }
 
 -- | Emit exact `Data.Ord/foreign.js` ordering (`x < y ? LT : x === y ? EQ : GT`),
--- | binding non-atomic operands once so side effects and NaN semantics are exact.
+-- | collapsing identical adjacent arms (`LT == EQ` -> `<=`, `EQ == GT` -> `<`)
+-- | which preserves exact IEEE-754 NaN and `-0.0` semantics across all primitive types.
 emitOrdIfElse
   :: JsIdent
   -> { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr }
@@ -219,27 +227,119 @@ emitOrdIfElse
   -> Array JsStmt
 emitOrdIfElse cmpId cmp bodies =
   let
-    base = identToString cmpId
-    lhsBind =
-      if isSimpleAtom cmp.lhs then { stmts: [], expr: cmp.lhs }
-      else
-        let
-          id = JsGenIdent (base <> "$l")
-        in
-          { stmts: [ JsConst (NonEmptyArray.singleton (Tuple id cmp.lhs)) ]
-          , expr: JsVar (Qualified Nothing id)
-          }
-    rhsBind =
-      if isSimpleAtom cmp.rhs then { stmts: [], expr: cmp.rhs }
-      else
-        let
-          id = JsGenIdent (base <> "$r")
-        in
-          { stmts: [ JsConst (NonEmptyArray.singleton (Tuple id cmp.rhs)) ]
-          , expr: JsVar (Qualified Nothing id)
-          }
-    condLt = JsBinary JsLt lhsBind.expr rhsBind.expr
-    condEq = JsBinary JsEq lhsBind.expr rhsBind.expr
-    branch = JsIf condLt bodies.lt [ JsIf condEq bodies.eq bodies.gt ]
+    bound = bindOrdOperands cmpId false Set.empty cmp.lhs cmp.rhs
   in
-    lhsBind.stmts <> rhsBind.stmts <> [ branch ]
+    bound.stmts <> emitOrdBranch bound.lhs bound.rhs bodies
+
+emitOrdBranch :: JsExpr -> JsExpr -> OrdBodies -> Array JsStmt
+emitOrdBranch lhs rhs bodies
+  | bodies.lt == bodies.eq = case bodies.lt, bodies.gt of
+      [ JsReturn (Just eL) ], [ JsReturn (Just eG) ] ->
+        [ JsReturn (Just (JsTernary (JsBinary JsLte lhs rhs) eL eG)) ]
+      _, _ -> [ JsIf (JsBinary JsLte lhs rhs) bodies.lt bodies.gt ]
+  | bodies.eq == bodies.gt = case bodies.lt, bodies.gt of
+      [ JsReturn (Just eL) ], [ JsReturn (Just eG) ] ->
+        [ JsReturn (Just (JsTernary (JsBinary JsLt lhs rhs) eL eG)) ]
+      _, _ -> [ JsIf (JsBinary JsLt lhs rhs) bodies.lt bodies.gt ]
+  | otherwise =
+      [ JsIf (JsBinary JsLt lhs rhs) bodies.lt [ JsIf (JsBinary JsEq lhs rhs) bodies.eq bodies.gt ]
+      ]
+
+emitOrdExpr :: JsExpr -> JsExpr -> OrdBodies -> JsExpr
+emitOrdExpr lhs rhs bodies
+  | bodies.lt == bodies.eq
+  , [ JsReturn (Just eL) ] <- bodies.lt
+  , [ JsReturn (Just eG) ] <- bodies.gt =
+      JsTernary (JsBinary JsLte lhs rhs) eL eG
+  | bodies.eq == bodies.gt
+  , [ JsReturn (Just eL) ] <- bodies.lt
+  , [ JsReturn (Just eG) ] <- bodies.gt =
+      JsTernary (JsBinary JsLt lhs rhs) eL eG
+  | [ JsReturn (Just eL) ] <- bodies.lt
+  , [ JsReturn (Just eE) ] <- bodies.eq
+  , [ JsReturn (Just eG) ] <- bodies.gt =
+      JsTernary (JsBinary JsLt lhs rhs) eL (JsTernary (JsBinary JsEq lhs rhs) eE eG)
+  | otherwise = JsCall (JsArrow [] (emitOrdBranch lhs rhs bodies)) []
+
+bindOrdOperands
+  :: JsIdent
+  -> Boolean
+  -> Set JsIdent
+  -> JsExpr
+  -> JsExpr
+  -> { stmts :: Array JsStmt, lhs :: JsExpr, rhs :: JsExpr }
+bindOrdOperands cmpId forceMut unsafeIds lhs rhs =
+  let
+    base = identToString cmpId
+    canInline e =
+      isSimpleAtom e
+        && (not forceMut || Set.isEmpty (Set.intersection (localRefsInExpr e) unsafeIds))
+    mk suf e =
+      if canInline e then { stmts: [], expr: e }
+      else
+        let
+          id = JsGenIdent (base <> suf)
+        in
+          { stmts: [ JsConst (NonEmptyArray.singleton (Tuple id e)) ]
+          , expr: JsVar (Qualified Nothing id)
+          }
+    l = mk "$l" lhs
+    r = mk "$r" rhs
+  in
+    { stmts: l.stmts <> r.stmts, lhs: l.expr, rhs: r.expr }
+
+-- | Deforest `const $c = ord<Prim>.compare(a)(b)` consumed by an expression
+-- | IIFE `(() => { if ($c === 0) ... })()` in the remainder of the block
+-- | (the standard shape of non-tail `Data.Ord.min`, `max`, `clamp`, and
+-- | expression-position `case compare x y of`).
+tryDeforestIifeAt
+  :: Array JsStmt -> Int -> Maybe { prefix :: Array JsStmt, rest :: Array JsStmt }
+tryDeforestIifeAt stmts ix = do
+  stmt0 <- Array.index stmts ix
+  Tuple cmpId cmp <- matchCmpBind stmt0
+  let
+    rest = Array.drop (ix + 1) stmts
+    unsafeIds = Set.union (allBoundInStmts rest) (mutatedInBlock stmts)
+    bound = bindOrdOperands cmpId true unsafeIds cmp.lhs cmp.rhs
+    matchIife body = emitOrdExpr bound.lhs bound.rhs <$> matchOrdIifeBody cmpId body
+    rewritten = replaceOrdIifeInStmts matchIife rest
+  if rewritten.count == 1 && countLocalRefsStmts cmpId rewritten.stmts == 0 then
+    Just { prefix: bound.stmts, rest: rewritten.stmts }
+  else Nothing
+
+matchOrdIifeBody :: JsIdent -> Array JsStmt -> Maybe OrdBodies
+matchOrdIifeBody cmpId body = case body of
+  [ s1, s2, s3 ] -> do
+    Tuple t1 b1 <- matchOrdTagIf cmpId s1
+    Tuple t2 b2 <- matchOrdTagIf cmpId s2
+    Tuple t3 b3 <- matchOrdTagIf cmpId s3
+    if t1 == t2 || t1 == t3 || t2 == t3 then Nothing
+    else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
+  [ s1, s2, s3, JsExprStmt (JsRuntimeCall "fail" []) ] -> do
+    Tuple t1 b1 <- matchOrdTagIf cmpId s1
+    Tuple t2 b2 <- matchOrdTagIf cmpId s2
+    Tuple t3 b3 <- matchOrdTagIf cmpId s3
+    if t1 == t2 || t1 == t3 || t2 == t3 then Nothing
+    else assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
+  _ -> case Array.index body 0, Array.index body 1 of
+    Just s1, Just s2 -> do
+      Tuple t1 b1 <- matchOrdTagIf cmpId s1
+      Tuple t2 b2 <- matchOrdTagIf cmpId s2
+      let tailBody = Array.drop 2 body
+      if t1 == t2 || Array.null tailBody then Nothing
+      else assignIfNoRef cmpId t1 b1 t2 b2 (3 - t1 - t2) tailBody
+    _, _ -> Nothing
+
+assignIfNoRef
+  :: JsIdent
+  -> Int
+  -> Array JsStmt
+  -> Int
+  -> Array JsStmt
+  -> Int
+  -> Array JsStmt
+  -> Maybe OrdBodies
+assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
+  | countLocalRefsStmts cmpId b1 + countLocalRefsStmts cmpId b2 + countLocalRefsStmts cmpId b3 > 0 =
+      Nothing
+  | otherwise = assign3 t1 b1 t2 b2 t3 b3

@@ -39,6 +39,7 @@ import Data.Traversable (class Traversable, Accum, mapAccumL, traverse)
 import Data.Tuple (Tuple(..), fst, snd, uncurry)
 import Partial.Unsafe (unsafeCrashWith)
 import Purjs.CodeGen.ArrayLoops as ArrayLoops
+import Purjs.CodeGen.ArrayST as ArrayST
 import Purjs.CodeGen.Normalize (normalizeGroup)
 import Purjs.CodeGen.TailRec as TailRec
 import Purjs.JsAst
@@ -875,17 +876,10 @@ codegenBlockStatements = go []
                     def
                 in
                   go (acc <> stmts) mode env body
-              TcoExpr _
-                ( UncurriedEffectApp
-                    ( TcoExpr _
-                        (Var (Qualified (Just (ModuleName "Data.Array.ST")) (Ident "pokeImpl")))
-                    )
-                    [ ix, val, arr ]
-                ) ->
-                let
-                  Tuple pokeStmts env' = codegenDiscardedPoke env ix val arr
-                in
-                  go (acc <> pokeStmts) mode env' body
+              _
+                | Just (Tuple effStmts env') <-
+                    ArrayST.tryCodegenDiscardedPoke (mkArraySTCtx env) env eff ->
+                    go (acc <> effStmts) mode env' body
               _ ->
                 go (Array.snoc acc (JsExprStmt (codegenBindEffect env eff))) mode env body
       EffectBind ident lvl eff body
@@ -966,8 +960,8 @@ codegenBlockReturn mode env tcoExpr
         expr = codegenBindEffect env tcoExpr
       in
         case mode.return of
-          Continue -> [ JsExprStmt expr, JsContinue ]
-          Discard -> [ JsExprStmt expr ]
+          Continue -> [ JsExprStmt (stripVoidSeq expr), JsContinue ]
+          Discard -> [ JsExprStmt (stripVoidSeq expr) ]
           Return -> [ JsReturn (Just expr) ]
           UntilBreak -> case expr of
             JsBool true -> [ JsBreak ]
@@ -1447,40 +1441,10 @@ inlineApp
     TailRec.inlineByName (mkTailRecCtx env) intrFn fnExpr initExpr
   "Effect.Unsafe", "unsafePerformEffect", InlineApp [ eff ] ->
     Just (codegenBindEffect env eff)
-  "Data.Array.ST", "new", InlineApp [] ->
-    Just (JsArrow [] [ JsReturn (Just (JsArray [])) ])
-  "Data.Array.ST", "lengthImpl", InlineEffectApp [ a ] ->
-    Just (JsProp (codegenExpr env a) "length")
-  "Data.Array.ST", "cloneImpl", InlineEffectApp [ a ] ->
-    Just (JsCall (JsProp (codegenExpr env a) "slice") [])
-  "Data.Array.ST", "freezeImpl", InlineEffectApp [ a ] ->
-    Just (JsCall (JsProp (codegenExpr env a) "slice") [])
-  "Data.Array.ST", "thawImpl", InlineEffectApp [ a ] ->
-    Just (JsCall (JsProp (codegenExpr env a) "slice") [])
-  "Data.Array.ST", "unsafeFreezeImpl", InlineEffectApp [ a ] ->
-    Just (codegenExpr env a)
-  "Data.Array.ST", "unsafeThawImpl", InlineEffectApp [ TcoExpr _ (Lit (LitArray arr)) ] ->
-    Just (JsArray (JsArrayVal <<< codegenExpr env <$> arr))
-  "Data.Array.ST", "unsafeThawImpl", InlineEffectApp [ a ] ->
-    Just (codegenExpr env a)
-  "Data.Array.ST", "peekImpl", InlineEffectApp [ just, nothing, ix, arr ] ->
-    Just (inlineArraySTPeek env just nothing ix arr)
-  "Data.Array.ST", "pokeImpl", InlineEffectApp [ ix, val, arr ] ->
-    Just (inlineArraySTPoke env ix val arr)
-  "Data.Array.ST", "popImpl", InlineEffectApp [ just, nothing, arr ] ->
-    Just (inlineArraySTPopShift env "pop" just nothing arr)
-  "Data.Array.ST", "shiftImpl", InlineEffectApp [ just, nothing, arr ] ->
-    Just (inlineArraySTPopShift env "shift" just nothing arr)
-  "Data.Array.ST", "pushImpl", InlineEffectApp [ val, arr ] ->
-    Just (JsCall (JsProp (codegenExpr env arr) "push") [ JsArrayVal (codegenExpr env val) ])
-  "Data.Array.ST", "pushAll", InlineApp [ vals, arr ] ->
-    Just (inlineArrayMutAll env "push" true vals arr)
-  "Data.Array.ST", "pushAllImpl", InlineEffectApp [ vals, arr ] ->
-    Just (inlineArrayMutAll env "push" false vals arr)
-  "Data.Array.ST", "unshiftAll", InlineApp [ vals, arr ] ->
-    Just (inlineArrayMutAll env "unshift" true vals arr)
-  "Data.Array.ST", "unshiftAllImpl", InlineEffectApp [ vals, arr ] ->
-    Just (inlineArrayMutAll env "unshift" false vals arr)
+  _, _, InlineApp args | mn == "Data.Array.ST" || mn == "Data.Array.ST.Partial" ->
+    ArrayST.tryInlineArrayST (mkArraySTCtx env) env mn fn false args
+  _, _, InlineEffectApp args | mn == "Data.Array.ST" || mn == "Data.Array.ST.Partial" ->
+    ArrayST.tryInlineArrayST (mkArraySTCtx env) env mn fn true args
   "Data.Semigroup", "concatArray", InlineApp [ a, b ] ->
     Just (JsCall (JsProp (codegenExpr env a) "concat") [ JsArrayVal (codegenExpr env b) ])
   "Foreign.Object", "_copyST", InlineApp [ obj ] ->
@@ -1583,16 +1547,6 @@ inlineForeach env arr args body = case NonEmptyArray.toArray args of
             }
         ]
   _ -> Nothing
-
-inlineArrayMutAll :: CodegenEnv -> String -> Boolean -> TcoExpr -> TcoExpr -> JsExpr
-inlineArrayMutAll env method wrapThunk vals arr =
-  let
-    callArgs = case vals of
-      TcoExpr _ (Lit (LitArray xs)) -> JsArrayVal <<< codegenExpr env <$> xs
-      _ -> [ JsArraySpread (codegenExpr env vals) ]
-    callExpr = JsCall (JsProp (codegenExpr env arr) method) callArgs
-  in
-    if wrapThunk then JsArrow [] [ JsReturn (Just callExpr) ] else callExpr
 
 jsConst :: JsIdent -> JsExpr -> JsStmt
 jsConst ident expr = JsConst (NonEmptyArray.singleton (Tuple ident expr))
@@ -1728,97 +1682,19 @@ powerOfTwoShift c =
     | n <= 1 = acc
     | otherwise = go (acc + 1) (Bits.zshr n 1)
 
-isSimpleTco :: TcoExpr -> Boolean
-isSimpleTco (TcoExpr _ syn) = case syn of
-  Local _ _ -> true
-  Lit (LitInt _) -> true
-  _ -> false
+mkArraySTCtx :: CodegenEnv -> ArrayST.ArraySTCtx CodegenEnv
+mkArraySTCtx (CodegenEnv { verifiedContracts }) =
+  { hasContract: \mn -> Set.member (ModuleName mn) verifiedContracts
+  , genFresh
+  , codegenExpr
+  , ctorJust: \e v ->
+      codegenCtor e (ModuleName "Data.Maybe") SumType (ProperName "Maybe") (Ident "Just") [ v ]
+  }
 
-wrapJustCall :: CodegenEnv -> TcoExpr -> JsExpr -> JsExpr
-wrapJustCall env justTco valExpr = case justTco of
-  TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just"))) ->
-    codegenCtor env (ModuleName "Data.Maybe") SumType (ProperName "Maybe") (Ident "Just")
-      [ valExpr ]
-  _ ->
-    JsCall (codegenExpr env justTco) [ JsArrayVal valExpr ]
-
-codegenDiscardedPoke
-  :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> Tuple (Array JsStmt) CodegenEnv
-codegenDiscardedPoke env ixTco valTco arrTco =
-  let
-    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
-    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
-    cond = JsBinary JsAnd
-      (JsBinary JsGte ixSetup.expr (JsInt 0))
-      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
-    assignStmt = JsExprStmt
-      (JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco))
-  in
-    Tuple (ixSetup.stmts <> arrSetup.stmts <> [ JsIf cond [ assignStmt ] [] ]) env2
-
-inlineArraySTPeek :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
-inlineArraySTPeek env justTco nothingTco ixTco arrTco =
-  let
-    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
-    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
-    cond = JsBinary JsAnd
-      (JsBinary JsGte ixSetup.expr (JsInt 0))
-      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
-    res = JsTernary cond (wrapJustCall env2 justTco (JsIndex arrSetup.expr ixSetup.expr))
-      (codegenExpr env2 nothingTco)
-  in
-    if Array.null ixSetup.stmts && Array.null arrSetup.stmts then res
-    else JsCall (JsArrow [] (ixSetup.stmts <> arrSetup.stmts <> [ JsReturn (Just res) ])) []
-
-inlineArraySTPoke :: CodegenEnv -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
-inlineArraySTPoke env ixTco valTco arrTco =
-  let
-    Tuple ixSetup env1 = bindIfComplex env "ix" ixTco
-    Tuple arrSetup env2 = bindIfComplex env1 "arr" arrTco
-    cond = JsBinary JsAnd
-      (JsBinary JsGte ixSetup.expr (JsInt 0))
-      (JsBinary JsLt ixSetup.expr (JsProp arrSetup.expr "length"))
-    body = JsIf cond
-      [ JsExprStmt (JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco))
-      , JsReturn (Just (JsBool true))
-      ]
-      [ JsReturn (Just (JsBool false)) ]
-  in
-    if Array.null ixSetup.stmts && Array.null arrSetup.stmts then
-      JsTernary cond
-        ( JsSeq
-            [ JsAssign (JsIndex arrSetup.expr ixSetup.expr) (codegenExpr env2 valTco), JsBool true ]
-        )
-        (JsBool false)
-    else
-      JsCall (JsArrow [] (ixSetup.stmts <> arrSetup.stmts <> [ body ])) []
-
-inlineArraySTPopShift :: CodegenEnv -> String -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
-inlineArraySTPopShift env method justTco nothingTco arrTco =
-  let
-    Tuple arrSetup env1 = bindIfComplex env "arr" arrTco
-    cond = JsBinary JsGt (JsProp arrSetup.expr "length") (JsInt 0)
-    res = JsTernary cond
-      (wrapJustCall env1 justTco (JsCall (JsProp arrSetup.expr method) []))
-      (codegenExpr env1 nothingTco)
-  in
-    if Array.null arrSetup.stmts then res
-    else JsCall (JsArrow [] (arrSetup.stmts <> [ JsReturn (Just res) ])) []
-
-bindIfComplex
-  :: CodegenEnv -> String -> TcoExpr -> Tuple { stmts :: Array JsStmt, expr :: JsExpr } CodegenEnv
-bindIfComplex env base tcoExpr
-  | isSimpleTco tcoExpr =
-      Tuple { stmts: [], expr: codegenExpr env tcoExpr } env
-  | otherwise =
-      let
-        Tuple tmpIdent env' = genFresh base env
-      in
-        Tuple
-          { stmts: [ jsConst tmpIdent (codegenExpr env tcoExpr) ]
-          , expr: JsVar (Qualified Nothing tmpIdent)
-          }
-          env'
+stripVoidSeq :: JsExpr -> JsExpr
+stripVoidSeq = case _ of
+  JsSeq [ e, JsUndefined ] -> e
+  e -> e
 
 asUncurriedIdent :: Ident -> JsIdent
 asUncurriedIdent ident = JsSuffixedIdent ident "u"
