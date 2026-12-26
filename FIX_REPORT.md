@@ -13,6 +13,8 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 5. `cbda781` `perf(codegen): inline Data.Array.ST.Partial and deforest expression-position Ord min/max`
 6. `8c50fd4` `perf(jspass): fuse charAt+charCodeAt, deforest Maybe if/else, inline single-use local loops`
 7. `0b2e51c` `perf(jspass): deforest Ord IIFEs in JsFor/JsLet/JsIf headers and fuse adjacent charAt+charCodeAt`
+8. `6b17599` `docs(report): add FIX_REPORT.md for blitz-fix/purjs`
+9. `84deaae` `fix(jspass): harden charAt fusion, Maybe/Product/Ord deforestation, stmtsToExpr, and local-arrow gate`
 
 ---
 
@@ -142,6 +144,39 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 
 ---
 
+## 7. `[P0/P1 Hardening]` Adversarial Review Soundness Fixes and Generality Hardening
+
+- **Commit:** `84deaae`
+- **Files:** `src/Purjs/JsAst.purs`, `src/Purjs/Printer/Emit.purs`, `src/Purjs/Printer/EmitOps.purs`, `src/Purjs/CodeGen/ArrayLoops.purs`, `src/Purjs/JsPass/AstUtil.purs`, `src/Purjs/JsPass/AstUtil/Walk.purs`, `src/Purjs/JsPass/IifeSimplify.purs`, `src/Purjs/JsPass/IifeSimplify/BetaReduce.purs`, `src/Purjs/JsPass/IifeSimplify/InlineLocal.purs`, `src/Purjs/JsPass/LoopClean.purs`, `src/Purjs/JsPass/MaybeDeforest.purs`, `src/Purjs/JsPass/MaybeDeforest/CtorMatch.purs`, `src/Purjs/JsPass/MaybeDeforest/Fields.purs`, `src/Purjs/JsPass/MaybeDeforest/IifeCtor.purs`, `src/Purjs/JsPass/MaybeDeforest/IifeConsumer.purs`, `src/Purjs/JsPass/OrdDeforest.purs`, `src/Purjs/JsPass/OrdDeforest/Iife.purs`, `src/Purjs/JsPass/ProductDeforest.purs`, `src/Purjs/JsPass/Features.purs`, `src/Purjs/JsPass/Pipeline.purs`, `src/Purjs/JsPass/Scope.purs`, `src/Purjs/JsPass/TcoRecordOpt.purs`, `src/Purjs/JsPass/{CtorRewrap,EitherUnbox/*,ProductDeforest/Spread,TcoRecordOpt/Shape}.purs`, `tools/check/conventions-baseline.json`, `tests/codegen/jspass/adt-iife-ord-optimizations.mjs`
+- **Issues resolved (reproduced empirically against official `purs` 0.15.15 JS and `--dev` before fixing):**
+  1. **`[P0 Soundness]` Verified-only `charAt + toCharCode` fusion (`JsIntrinsic`):**
+     - *Before:* `IifeSimplify` matched arbitrary `x.charAt(i).charCodeAt(0)` and `const t = x.charAt(i); const c = t.charCodeAt(0);`, miscompiling opaque PureScript records `{ charAt :: Int -> Char }` into `box.charCodeAt(i)` (`TypeError: box.charCodeAt is not a function`) and `{ charAt, charCodeAt }` into calling `box.charCodeAt(i)` (`9999` instead of `65`).
+     - *Fix:* Added a dedicated `JsIntrinsic JsIntrinsicOp (Array JsExpr)` AST node (`JsStrCharAt`, `JsCharToCode`, `JsStrCharCodeAt`) emitted exclusively by contract-verified `Data.String.CodeUnits.charAt` / `_charAt` and `Data.Enum.toCharCode` in `ArrayLoops.purs`, wired through all `JsPass` traversals and `Printer/Emit`, and restricted both `IifeSimplify.simplifyIifeExpr` and `fuseAdjacentCharCodeAt` to fuse only `JsIntrinsic JsCharToCode [ JsIntrinsic JsStrCharAt [ s, idx ] ]` into `JsIntrinsic JsStrCharCodeAt [ s, idx ]`.
+     - *After:* Opaque records (`{ charAt }`, `{ charAt, charCodeAt }`, `newtype`, ADT) emit `box.charAt(i).charCodeAt(0)` and match official `purs` (`65, 66`); verified `SCU.charAt` + `toCharCode` still fuses directly to `s.charCodeAt(i)` (and falls back cleanly when `Data.String.CodeUnits.js` is patched via `--ffi`).
+  2. **`[P0 Soundness]` `MaybeDeforest`, `ProductDeforest`, and `IifeSimplify.stmtsToExpr` mutation/effect safety:**
+     - *Before:*
+       - `STArray.pop arr` followed by `case m of Just _ -> ...; _ -> ...` (or `Nothing -> ...; _ -> ...`) deleted `arr.pop()` completely (`[10, 20, 999]` vs `[10, 999]` in `purs` and `--dev`).
+       - `STArray.peek 0 arr` followed by `STArray.poke 0 999 arr` before reading `old0` reordered `arr[0]` past `arr[0] = 999` (`999` vs `10`).
+       - `Effect.Ref` / `STRef` reads wrapped in `Maybe` and mutated before reading the extracted payload were reordered past `r = 99`, and constant-inlined `m <- Just <$> Ref.read r` hit two additional latent bugs: `IifeSimplify.stmtsToExpr` discarded non-empty `if (true) { r = 99; return old; }` bodies by falling through to `tail` (`return -1`), and `ProductDeforest` inlined mutated `let` / `JsProp` fields past mutations.
+     - *Fix:*
+       - Added shared `mutatedVarsInStmts` (full expression-walking across `JsConst`, `JsLet`, `JsReturn`, `JsSeq`, `JsCall`, `JsFor.endIdent`, `JsArrow`, `JsIntrinsic`), `isLiteralExpr`, `isImmutablePureExpr`, and `cannotFallThrough` in `AstUtil.purs` (extracting traversal helpers into `AstUtil/Walk.purs` and removing `AstUtil.purs` from baseline debt).
+       - Updated `MaybeDeforest` (`MaybeDeforest.purs`, `Fields.purs`, `CtorMatch.purs`, `IifeCtor.purs`, `IifeConsumer.purs`) to compute enclosing `mutated` sets, never drop impure `cnt == 0` fields (emitting `JsExprStmt` at branch entry in field order and checking them in `hasTopDeclCapture` to avoid TDZ), hoist non-immutable/non-literal fields (`JsIndex`, `JsProp`, `JsCall`, mutated `JsVar`) at branch entry before branch statements (and avoid inlining compound expressions inside loops/arrows via `refInsideLoopOrArrow`), check `Array.all isPureExpr otherCtor.fields` in `tryRewriteCompoundAndIf`, guard `inlineTernaryFields` and `expandSelfReturn` / `replaceNestedField1` with `isImmutablePureExpr`, and avoid `pickFresh` collisions with field refs.
+       - Fixed `IifeSimplify.stmtsToExpr` so `JsIf (JsBool true) t _` only falls through to `tail` when `Array.null t`.
+       - Updated `ProductDeforest` to compute enclosing `mutated` sets and require `isImmutablePureExpr mutated e` before inlining a field instead of hoisting a snapshot `const`.
+     - *After:* `safePopWildcard` (`[10, 999]`), `safePopWildcardRev` (`[10, 999]`), `safeShiftAndTernary` (`[2, 88]`), `safePeekThenPoke` (`10`), `safePeekClosure` (`10`), multi-type `safePeekMultiType`, `effRefDynamic` (`[10, 99]`), `effRefConstJust` (`[10, 99]`), `stRefLoopClosures` (`[100, 101, 102, 103]`), and `stRefSelfReturn` (`Just 10`) all match official `purs` 0.15.15 and `--dev`.
+  3. **`[P1 Soundness]` `OrdDeforest` mutation tracking, fall-through safety, and `pickFresh`:**
+     - *Before:* `OrdDeforest/Iife.mutatedInBlock` missed expression-level `JsAssign` (`const w = r = 99` from `STRef.write`, returning `3099` instead of `1099`); `matchOrdIifeBody` rewrote guarded arms (`if (z > 0) { return 1; }`) into `if/else-if/else` without checking `cannotFallThrough` (`NaN` instead of `103`); `bindOrdOperands` used raw `JsGenIdent (base <> "$l")` without `pickFresh`.
+     - *Fix:* Replaced `mutatedInBlock` with shared `AstUtil.mutatedVarsInStmts` computed over each top-level declaration, required `cannotFallThrough` on `b1`/`b2` (and `b3` when dropping `$runtime.fail()`) in both `matchOrdIifeBody` and `tryDeforestAt`, fixed `[ s1, s2, return e ]` fallback matching in `matchOrdIifeBody`, and switched `bindOrdOperands` to `Scope.pickFresh`.
+     - *After:* All AST unit tests (`f3a` -> `1099`, `f3ac` outer-closure mutation -> `1000`, `f3b` -> `103`, `f3bs` -> `3`, `f3c` `$c$l` collision -> `42` with `$c$l$1`) and E2E multi-type / IEEE-754 tests pass identically in `--release`, `--bundle`, and `--dev`.
+  4. **`[Minor Generality]` `Pipeline.purs` `InlineLocal.inlineConstLocalCalls` feature gate:**
+     - *Before:* `Pipeline.purs` gated `inlineConstLocalCalls` on `f.hasLocalConst && f.hasArrowCall` (which only detected direct IIFEs), skipping pure modules with `const go = ...; const res = go(...)` and no IIFE.
+     - *Fix:* Added `hasLocalArrow` in `Purjs.JsPass.Features` (true for any non-top-level `const fn = (...) => ...`) and gated `runInlineLocal = f.hasLocalArrow` in `Pipeline.purs`.
+     - *After:* Pure standalone module `PureLocal.purs` (zero `Effect`/`ST`/IIFEs) inlines `go` directly into a `while (true)` loop while leaving escaping closures intact.
+- **Regression tests:**
+  Added 3 dedicated tests in `tests/codegen/jspass/adt-iife-ord-optimizations.mjs`: opaque record + patched FFI `charAt` guard tests, comprehensive `MaybeDeforest`/`ProductDeforest`/`IifeSimplify`/pure-module `InlineLocal` E2E tests across `Int`, `Number` (`NaN`, `-0.0`, `+/-Inf`), `String`, `Boolean`, `Record`, ADT, and `newtype`, and direct `OrdDeforest.run` AST unit tests.
+
+---
+
 ## Verification Summary
 
 ### Compiler Test Suites (all run with `CARGO_BUILD_JOBS=2 GOMAXPROCS=2 RAYON_NUM_THREADS=2`)
@@ -149,16 +184,16 @@ Sibling FFI patches: none (`purjs` compiles official PureScript Registry package
 | Suite | Result |
 |---|---|
 | `npm run format:check` | PASS (all `.purs`, `.js`, `.mjs`, `.json`, `.yaml` formatted) |
-| `npm run check:conventions` | PASS (125 modules checked: 0 errors, 0 warnings; debt reduced) |
+| `npm run check:conventions` | PASS (127 modules checked: 0 errors, 0 warnings; `AstUtil.purs` removed from debt, `ArrayLoops.purs` and `TcoRecordOpt.purs` ratcheted down) |
 | `npm run check:charts` | PASS (7 SVGs and README refs up to date) |
 | `npm run check:docs` | PASS (29 docs checked: 0 errors, 0 warnings) |
 | `npm run check:version-sync` | PASS (6 files synchronized) |
 | `npm run check:shell` | PASS (4 shell scripts checked) |
-| `tools/check/check-commit-msg.mjs` | PASS (all 7 commits valid, zero em-dashes) |
+| `tools/check/check-commit-msg.mjs` | PASS (all commits valid, zero em-dashes) |
 | `npm run test:golden` | PASS (7 files across 4 cases match) |
-| `npm run test:codegen` | PASS (35/35 tests passing, 0 failed) |
-| `test:passing` (`--release`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 61.8s) |
-| `test:passing` (`--dev`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 68.5s) |
+| `npm run test:codegen` | PASS (38/38 tests passing, 0 failed) |
+| `test:passing` (`--release`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 70.1s) |
+| `test:passing` (`--dev`, `--mode both --runtime both --jobs 2`) | PASS (307 passed, 0 failed, 61 skipped; Node V8 + Bun JSC, modular + bundle, 62.0s) |
 
 Note on `npm run check:toolchain`: in this sandbox, the read-only symlinks `../purescript-backend-optimizer-purjs` (`68e4a02f7e69`) and `../mu-purjs` (`2f5d4311bcc8`) sit on newer blitz-24h revisions than pinned in `tools/check/toolchain.json`; `toolchain.json` was intentionally left untouched so merge compatibility with upstream main is preserved.
 
