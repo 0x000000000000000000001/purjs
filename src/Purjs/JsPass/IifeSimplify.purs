@@ -114,7 +114,7 @@ stmtsToExpr stmts = case Array.uncons stmts of
 
 flattenBlock :: Array JsStmt -> Array JsStmt
 flattenBlock stmts
-  | not (hasFlattenableIife stmts) = inlineTailLocalCalls stmts
+  | not (hasFlattenableIife stmts) = fuseAdjacentCharCodeAt (inlineTailLocalCalls stmts)
   | otherwise =
       let
         initDecls = declaredInStmts stmts
@@ -125,7 +125,45 @@ flattenBlock stmts
           { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
           stmts
       in
-        inlineTailLocalCalls res.out
+        fuseAdjacentCharCodeAt (inlineTailLocalCalls res.out)
+
+-- | Fuse adjacent `const t = s.charAt(i); const c = t.charCodeAt(0);` (or
+-- | `return t.charCodeAt(0);`) into `s.charCodeAt(i)` when `t` is dead afterward.
+fuseAdjacentCharCodeAt :: Array JsStmt -> Array JsStmt
+fuseAdjacentCharCodeAt stmts = go 0 []
+  where
+  len = Array.length stmts
+
+  go ix acc
+    | ix >= len = acc
+    | otherwise = case tryFuse ix of
+        Just fused -> go (ix + 2) (Array.snoc acc fused)
+        Nothing -> case Array.index stmts ix of
+          Just s -> go (ix + 1) (Array.snoc acc s)
+          Nothing -> acc
+
+  tryFuse ix = case Array.index stmts ix of
+    Just (JsConst bs1)
+      | [ Tuple tmpId (JsCall (JsProp s "charAt") [ JsArrayVal idx ]) ] <-
+          NonEmptyArray.toArray bs1
+      , countLocalRefsStmts tmpId (Array.drop (ix + 2) stmts) == 0 ->
+          case Array.index stmts (ix + 1) of
+            Just (JsConst bs2)
+              | [ Tuple dstId e ] <- NonEmptyArray.toArray bs2
+              , isCharCodeAt0 tmpId e
+              , not (Set.member dstId (Set.union (localRefsInExpr s) (localRefsInExpr idx))) ->
+                  Just (JsConst (NonEmptyArray.singleton (Tuple dstId (mkCharCodeAt s idx))))
+            Just (JsReturn (Just e)) | isCharCodeAt0 tmpId e ->
+              Just (JsReturn (Just (mkCharCodeAt s idx)))
+            _ -> Nothing
+    _ -> Nothing
+
+  isCharCodeAt0 tmpId = case _ of
+    JsCall (JsProp (JsVar (Qualified Nothing id)) "charCodeAt") [ JsArrayVal (JsInt 0) ] ->
+      id == tmpId
+    _ -> false
+
+  mkCharCodeAt s idx = JsCall (JsProp s "charCodeAt") [ JsArrayVal idx ]
 
 hasFlattenableIife :: Array JsStmt -> Boolean
 hasFlattenableIife = Array.any case _ of

@@ -51,6 +51,15 @@ rwStmt matchIife = case _ of
           Just ne -> JsConst ne
           Nothing -> JsConst bs
       }
+  JsLet bs ->
+    let
+      r = rwLetBinds matchIife (NonEmptyArray.toArray bs)
+    in
+      { count: r.count
+      , value: case NonEmptyArray.fromArray r.value of
+          Just ne -> JsLet ne
+          Nothing -> JsLet bs
+      }
   JsExprStmt e ->
     let
       r = rwExpr matchIife e
@@ -61,7 +70,37 @@ rwStmt matchIife = case _ of
       r = rwExpr matchIife e
     in
       { count: r.count, value: JsReturn (Just r.value) }
+  JsIf c t f ->
+    let
+      rc = rwExpr matchIife c
+    in
+      { count: rc.count, value: JsIf rc.value t f }
+  JsFor r ->
+    let
+      ri = rwExpr matchIife r.initExpr
+      re = case r.endIdent of
+        Nothing -> { count: 0, value: Nothing }
+        Just (Tuple id e) -> mapRes (Just <<< Tuple id) (rwExpr matchIife e)
+    in
+      { count: ri.count + re.count
+      , value: JsFor r { initExpr = ri.value, endIdent = re.value }
+      }
   other -> { count: 0, value: other }
+
+rwLetBinds
+  :: (Array JsStmt -> Maybe JsExpr)
+  -> Array (Tuple JsIdent (Maybe JsExpr))
+  -> ReplaceResult (Array (Tuple JsIdent (Maybe JsExpr)))
+rwLetBinds matchIife = foldl
+  ( \acc (Tuple id mb) -> case mb of
+      Nothing -> acc { value = Array.snoc acc.value (Tuple id Nothing) }
+      Just e ->
+        let
+          r = rwExpr matchIife e
+        in
+          { count: acc.count + r.count, value: Array.snoc acc.value (Tuple id (Just r.value)) }
+  )
+  { count: 0, value: [] }
 
 rwBinds
   :: (Array JsStmt -> Maybe JsExpr)

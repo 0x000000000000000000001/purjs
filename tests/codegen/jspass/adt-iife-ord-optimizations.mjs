@@ -484,11 +484,17 @@ test('Data.Array.ST.Partial direct indexing and OrdDeforest min/max/clamp preser
         '  b <- STRef.read r',
         '  pure (m1 + max b 50)',
         '',
+        'ordForBound :: Int -> Int -> Int',
+        'ordForBound a b = ST.run do',
+        '  acc <- STRef.new 0',
+        '  ST.for 0 (min a b) \\i -> void (STRef.modify (_ + i) acc)',
+        '  STRef.read acc',
+        '',
         'main :: Effect Unit',
         'main = do',
         '  log (show (stPartialInt [ 5, 7 ]))',
         '  log stPartialMulti',
-        '  log (show [ ordIntCombo 400 100, ordIntCombo 5 10, ordIntCombo top 0, ordIntCombo bottom 0 ])',
+        '  log (show [ ordIntCombo 400 100, ordIntCombo 5 10, ordIntCombo top 0, ordIntCombo bottom 0, ordForBound 10 4 ])',
         '  log (ordNumSuite nan 1.0 <> "|" <> ordNumSuite 1.0 nan <> "|" <> ordNumSuite (-0.0) 0.0 <> "|" <> ordNumSuite 0.0 (-0.0) <> "|" <> ordNumSuite (-infinity) infinity)',
         '  log (min "beta" "alpha" <> "," <> max "beta" "alpha" <> "," <> show (min \'z\' \'a\') <> "," <> show (max false true) <> "," <> show (min (Rank 9) (Rank 2)) <> "," <> show (ordMutatedRef 3))',
         '',
@@ -529,7 +535,7 @@ test('Data.Array.ST.Partial direct indexing and OrdDeforest min/max/clamp preser
     assert.deepEqual(relOut.trim().split('\n'), [
       '34',
       'NaN,-0.0,-Infinity,z,false,10x,S:ok,99',
-      '[253,5,253,-5]',
+      '[253,5,253,-5,6]',
       '1.0/NaN|NaN/1.0|-0.0/-0.0|+0.0/+0.0|-Infinity/Infinity',
       "alpha,beta,'a',true,2,102",
     ]);
@@ -661,12 +667,20 @@ test('charAt+toCharCode fusion, Maybe if/else deforestation, and single-use loca
         '  frozen <- STArray.unsafeFreeze fns',
         '  pure (map (\\f -> f 10) frozen)',
         '',
+        'codePointEarly :: String -> Int -> Int',
+        'codePointEarly s idx = case SCU.charAt idx s of',
+        '  Nothing -> -1',
+        '  Just c ->',
+        '    let u0 = toCharCode c',
+        '    in if u0 >= 55296 && u0 <= 56319 then u0 + 1 else u0',
+        '',
         'main :: Effect Unit',
         'main = do',
         '  let astral = "A\\x01F600Z"',
         '  let codes = map (\\idx -> fromMaybe (-1) (toCharCode <$> SCU.charAt idx astral)) [ -1, 0, 1, 2, 3, 4 ]',
+        '  let early = map (codePointEarly astral) [ -1, 0, 1, 2, 3, 4 ]',
         '  log (show (hashCase "hello/world") <> "|" <> show (hashFromMaybe "hello/world") <> "|" <> show (hashCase "") <> "|" <> show (hashFromMaybe astral) <> "|" <> show (hashCase astral == hashFromMaybe astral))',
-        '  log (show codes)',
+        '  log (show codes <> "|" <> show early)',
         '  log (show (whileWithScanner [ 65, 66, 44, 67, 68, 69, 10 ]) <> "|" <> show (whileWithEscapingClosures 4) <> "|" <> show (isNaN nan))',
         '',
       ].join('\n'),
@@ -704,7 +718,7 @@ test('charAt+toCharCode fusion, Maybe if/else deforestation, and single-use loca
     assert.equal(relOut, devOut);
     assert.equal(bundleOut, devOut);
     const lines = relOut.trim().split('\n');
-    assert.equal(lines[1], '[-1,65,55357,56832,90,-1]');
+    assert.equal(lines[1], '[-1,65,55357,56832,90,-1]|[-1,65,55358,56832,90,-1]');
     assert.equal(lines[2], '6|[10,11,12,13]|true');
 
     const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
