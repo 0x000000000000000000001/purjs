@@ -28,7 +28,7 @@ import Purjs.TastPass.Common.Scope
   , freeLevels
   , hasFreeLevel
   , maxLevel
-  , renameLevel
+  , renameLevelWithIdent
   , replaceLevelWithExpr
   , traverseNonShadowed
   )
@@ -176,7 +176,7 @@ stepApp env fuel expr fn args =
         Tuple l' inner' <-
           if argsFree then do
             fresh <- freshLevel
-            pure (Tuple fresh (renameLevel l fresh inner))
+            pure (Tuple fresh (renameLevelWithIdent l id fresh inner))
           else pure (Tuple l inner)
         applied <- step env (fuel - 1) (NeutralExpr (App inner' args))
         stepLet env (fuel - 1) id l' v applied
@@ -366,7 +366,7 @@ floatCommonBranchAbs env fuel pairs def orig
                     taken = A.take minArity arm.params
                     leftover = A.drop minArity arm.params
                     subbed = A.foldl
-                      (\e (Tuple (Tuple _ oldL) (Tuple _ newL)) -> renameLevel oldL newL e)
+                      (\e (Tuple (Tuple _ o) (Tuple mb n)) -> renameLevelWithIdent o mb n e)
                       arm.body
                       (A.zip taken freshParams)
                   in
@@ -419,7 +419,7 @@ stepLet env fuel ident lvl val body
         Tuple l2' v2' <-
           if l2 == lvl || hasFreeLevel l2 body then do
             fresh <- freshLevel
-            pure (Tuple fresh (renameLevel l2 fresh v2))
+            pure (Tuple fresh (renameLevelWithIdent l2 id2 fresh v2))
           else pure (Tuple l2 v2)
         inner <- stepLet env (fuel - 1) ident lvl v2' body
         stepLet env (fuel - 1) id2 l2' v1 inner
