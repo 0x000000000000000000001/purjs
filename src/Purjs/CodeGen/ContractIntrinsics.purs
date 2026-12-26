@@ -120,6 +120,9 @@ tryInlineExtraUncurriedApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) arg
     "Foreign.Object", "_lookup", [ noExpr, yesFn, kTco, mTco ]
       | ctx.hasContract "Foreign.Object" ->
           Just (emitObjLookup ctx noExpr yesFn kTco mTco)
+    "Foreign.Object", "_lookupST", [ noExpr, yesFn, kTco, mTco ]
+      | ctx.hasContract "Foreign.Object" ->
+          Just (JsArrow [] [ JsReturn (Just (emitObjLookup ctx noExpr yesFn kTco mTco)) ])
     "Record.Unsafe.Union", fnName, _
       | ctx.hasContract "Record.Unsafe.Union" ->
           RecordBuilder.tryUnionUncurriedApp (toBuilderCtx ctx) fnName args

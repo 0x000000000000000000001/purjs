@@ -1484,39 +1484,27 @@ inlineApp
   "Data.Semigroup", "concatArray", InlineApp [ a, b ] ->
     Just (JsCall (JsProp (codegenExpr env a) "concat") [ JsArrayVal (codegenExpr env b) ])
   "Foreign.Object", "_copyST", InlineApp [ obj ] ->
-    Just (JsArrow [] [ JsReturn (Just (JsObject [ JsObjSpread (codegenExpr env obj) ])) ])
+    Just (thunk (JsObject [ JsObjSpread (codegenExpr env obj) ]))
   "Foreign.Object", "keys", InlineApp [ obj ] ->
     Just (JsCall (JsProp (JsGlobal "Object") "keys") [ JsArrayVal (codegenExpr env obj) ])
-  "Foreign.Object", "member", InlineApp [ k, obj ] ->
-    Just
-      ( JsCall (JsProp (JsGlobal "Object") "hasOwn")
-          [ JsArrayVal (codegenExpr env obj), JsArrayVal (codegenExpr env k) ]
-      )
+  "Foreign.Object", "member", InlineApp [ k, obj ]
+    | Set.member (ModuleName "Foreign.Object") verifiedContracts ->
+        Just
+          ( JsCall (JsProp (JsGlobal "Object") "hasOwn")
+              [ JsArrayVal (codegenExpr env obj), JsArrayVal (codegenExpr env k) ]
+          )
   "Foreign.Object", "runST", InlineApp [ eff ] ->
     Just (codegenBindEffect env eff)
   "Foreign.Object.ST", "new", InlineApp [] ->
-    Just (JsArrow [] [ JsReturn (Just (JsObject [])) ])
+    Just (thunk (JsObject []))
   "Foreign.Object.ST", "delete", InlineApp [ TcoExpr _ (Lit (LitString k)), obj ] ->
-    Just (JsArrow [] [ JsReturn (Just (JsUnary JsDelete (JsProp (codegenExpr env obj) k))) ])
+    Just (thunk (JsUnary JsDelete (JsProp (codegenExpr env obj) k)))
   "Foreign.Object.ST", "delete", InlineApp [ k, obj ] ->
-    Just
-      ( JsArrow []
-          [ JsReturn (Just (JsUnary JsDelete (JsIndex (codegenExpr env obj) (codegenExpr env k)))) ]
-      )
+    Just (thunk (JsUnary JsDelete (JsIndex (codegenExpr env obj) (codegenExpr env k))))
   "Foreign.Object.ST", "poke", InlineApp [ TcoExpr _ (Lit (LitString k)), v, obj ] ->
-    Just
-      ( JsArrow []
-          [ JsReturn (Just (JsAssign (JsProp (codegenExpr env obj) k) (codegenExpr env v))) ]
-      )
+    Just (thunk (JsAssign (JsProp (codegenExpr env obj) k) (codegenExpr env v)))
   "Foreign.Object.ST", "poke", InlineApp [ k, v, obj ] ->
-    Just
-      ( JsArrow []
-          [ JsReturn
-              ( Just
-                  (JsAssign (JsIndex (codegenExpr env obj) (codegenExpr env k)) (codegenExpr env v))
-              )
-          ]
-      )
+    Just (thunk (JsAssign (JsIndex (codegenExpr env obj) (codegenExpr env k)) (codegenExpr env v)))
   "Foreign.Object.Unsafe", "unsafeIndex", InlineApp [ obj, TcoExpr _ (Lit (LitString k)) ] ->
     Just (JsProp (codegenExpr env obj) k)
   "Foreign.Object.Unsafe", "unsafeIndex", InlineApp [ obj, k ] ->
@@ -1531,6 +1519,8 @@ inlineApp
       ((\(Prop k v) -> JsObjProp k (codegenExpr env v)) <$> props)
   _, _, _ ->
     Nothing
+  where
+  thunk e = JsArrow [] [ JsReturn (Just e) ]
 inlineApp _ _ _ = Nothing
 
 inlineForRange

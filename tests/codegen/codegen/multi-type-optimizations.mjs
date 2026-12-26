@@ -216,6 +216,8 @@ main = do
         , mod 10 0
         , div bottom 2
         , mod bottom 2
+        , div bottom (-1)
+        , mod bottom (-1)
         , (1000000000 * 1000000000) -- tests float64*float64 | 0 parity with Data.Semiring
         ]
 
@@ -311,7 +313,7 @@ main = do
       lines[1],
       '[-2147483648,-1,0,1,2147483647]|5|true|["a","a","m","z"]|["b","d","a","c"]',
     );
-    assert.equal(lines[2], '[-4,1,-3,2,0,0,-1073741824,0,-1486618624]');
+    assert.equal(lines[2], '[-4,1,-3,2,0,0,-1073741824,0,2147483648,0,-1486618624]');
     assert.equal(
       lines[3],
       '1,s|5,sxx,3.0|22,13|(Tuple (Tuple 12 "p!!") { flag: true, total: 3.0 })|17,ok',

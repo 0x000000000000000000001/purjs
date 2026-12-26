@@ -190,6 +190,12 @@ test('PureFfi unfolding, Data.Int / Foreign.Object contracts, prototype keys, an
     assert.equal(lines[2], '[Nothing,Nothing,Nothing]|(Just 99)');
     assert.equal(lines[3], '20|(Left "bad-b")|(Just (Just 2))|(Just 1)');
 
+    runPurjs(['--main', 'Main', '--dev', '--output', 'out-dev', '-q'], dir);
+    const devOut = execFileSync(process.execPath, [path.join(dir, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    assert.equal(devOut, stdOut, '--dev must match --release on Foreign.Object prototype keys');
+
     runPurjs(['--main', 'Main', '--output', 'out-patched', '--ffi', 'custom-int-ffi', '-q'], dir);
     const patchedOut = execFileSync(
       process.execPath,

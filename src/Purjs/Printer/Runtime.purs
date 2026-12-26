@@ -49,7 +49,7 @@ runtimeIntDiv :: String
 runtimeIntDiv = String.joinWith "\n"
   [ "export function intDiv(x, y) {"
   , "  if (y === 0) return 0;"
-  , "  return (y > 0 ? Math.floor(x / y) : -Math.floor(x / -y)) | 0;"
+  , "  return y > 0 ? Math.floor(x / y) : -Math.floor(x / -y);"
   , "}"
   ]
 

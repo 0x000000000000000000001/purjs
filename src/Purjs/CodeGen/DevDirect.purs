@@ -4,6 +4,7 @@
 -- | self-TCO, lazy recursive values, sourcemaps, and ESM ABI.
 module Purjs.CodeGen.DevDirect
   ( codegenMuModule
+  , codegenMuModuleWithContract
   ) where
 
 import Prelude
@@ -51,7 +52,10 @@ import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified
 
 -- | Compile a `Mu.CoreFn.Types.Module` directly into a `JsModule` in one pass.
 codegenMuModule :: Mu.Module -> JsModule
-codegenMuModule mod =
+codegenMuModule = codegenMuModuleWithContract false
+
+codegenMuModuleWithContract :: Boolean -> Mu.Module -> JsModule
+codegenMuModuleWithContract hasForeignContract mod =
   let
     modNameStr = String.joinWith "." mod.moduleName
     modName = ModuleName modNameStr
@@ -61,6 +65,7 @@ codegenMuModule mod =
     env0 =
       { currentModule: modName
       , currentModParts: mod.moduleName
+      , hasForeignContract
       , foreignNames
       , lazyTopNames: Set.empty
       , scalarTops: Map.empty
@@ -202,7 +207,11 @@ emitVar env ann (Mu.Qualified mbMod name) = case mbMod of
   Just parts | parts == env.currentModParts ->
     let
       e =
-        if Set.member name env.foreignNames || ann.meta == Just Mu.IsForeign then
+        if
+          env.hasForeignContract && env.currentModule == ModuleName "Foreign.Object"
+            && (name == "_lookup" || name == "_lookupST") then
+          emitSafeForeignObjLookup (name == "_lookupST")
+        else if Set.member name env.foreignNames || ann.meta == Just Mu.IsForeign then
           JsForeignVar (Ident name)
         else if Set.member name env.lazyTopNames then
           JsCall (JsVar (Qualified Nothing (lazyTopIdent name))) []
@@ -217,6 +226,23 @@ emitVar env ann (Mu.Qualified mbMod name) = case mbMod of
       env1 = if Set.member mn env.deps then env else env { deps = Set.insert mn env.deps }
     in
       Tuple (JsVar (Qualified (Just mn) (JsUserIdent (Ident name)))) env1
+
+emitSafeForeignObjLookup :: Boolean -> JsExpr
+emitSafeForeignObjLookup isST =
+  let
+    noId = JsGenIdent "$no"
+    yesId = JsGenIdent "$yes"
+    kId = JsGenIdent "$k"
+    mId = JsGenIdent "$m"
+    mVar = JsVar (Qualified Nothing mId)
+    kVar = JsVar (Qualified Nothing kId)
+    bodyExpr = JsTernary
+      (JsCall (JsProp (JsGlobal "Object") "hasOwn") [ JsArrayVal mVar, JsArrayVal kVar ])
+      (JsCall (JsVar (Qualified Nothing yesId)) [ JsArrayVal (JsIndex mVar kVar) ])
+      (JsVar (Qualified Nothing noId))
+    retExpr = if isST then JsArrow [] [ JsReturn (Just bodyExpr) ] else bodyExpr
+  in
+    JsArrow [ noId, yesId, kId, mId ] [ JsReturn (Just retExpr) ]
 
 emitLiteral :: DevEnv -> Mu.Literal Mu.Expr -> Tuple JsExpr DevEnv
 emitLiteral env = case _ of

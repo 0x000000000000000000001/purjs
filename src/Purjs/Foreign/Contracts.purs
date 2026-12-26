@@ -7,6 +7,7 @@
 -- | Pure PureScript SHA-256 (FIPS 180-4) with zero host FFI for exact JS/Rust/Go parity.
 module Purjs.Foreign.Contracts
   ( sha256Hex
+  , matchesContract
   , verifyContracts
   , knownRegistryContracts
   ) where
@@ -26,6 +27,13 @@ import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import PureScript.Backend.Optimizer.CoreFn (ModuleName(..))
+
+-- | Check whether a single module's `foreign.js` source matches its verified
+-- | Registry SHA-256 allowlist.
+matchesContract :: ModuleName -> String -> Boolean
+matchesContract mn src = case Map.lookup mn knownRegistryContracts of
+  Nothing -> false
+  Just digests -> hasDigest (sha256Hex src) digests
 
 -- | Verify all discovered `foreign.js` sources against known Registry SHA-256 digests.
 verifyContracts :: Map ModuleName String -> Set ModuleName

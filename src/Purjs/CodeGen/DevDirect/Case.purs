@@ -61,6 +61,7 @@ type DevTcoCtx =
 type DevEnv =
   { currentModule :: ModuleName
   , currentModParts :: Array String
+  , hasForeignContract :: Boolean
   , foreignNames :: Set String
   , lazyTopNames :: Set String
   , scalarTops :: Map String JsExpr

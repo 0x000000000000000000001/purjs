@@ -47,5 +47,6 @@ To give V8 hidden classes and JavaScriptCore structures maximally monomorphic sh
 For hot core Registry modules (`Data.Array`, `Data.Array.ST`, `Data.FunctorWithIndex`, `Data.Foldable`, `Data.FoldableWithIndex`, `Data.Traversable`, `Data.Unfoldable`, `Data.Int`, `Data.Number`, `Data.String.CodeUnits`, `Data.String.CodePoints`, `Data.String.Regex`, `Foreign.Object`, `Effect.Ref`, `Control.Monad.ST.Internal`, `Data.Lazy`, `Record.Unsafe`), `purjs` verifies the exact SHA-256 digest of the `.js` FFI file on disk against its known Registry contract.
 
 - **Exact SHA-256 match:** `purjs` may inline specialized unboxed ES2022+ loops directly at call sites, eliminating closure and intermediate array allocations.
+- **Prototype-safe `Foreign.Object` lookups:** when `Foreign.Object` matches its verified Registry contract, both `--dev` and `--release` lower `_lookup`, `_lookupST`, and `member` using `Object.hasOwn(m, k)` rather than `k in m`, preventing `Object.prototype` leakage on `"__proto__"`, `"toString"`, and `"constructor"` while matching `Foreign.Object.ST.peek`.
 - **Modified, patched, or forked `.js` file:** the SHA-256 check fails cleanly, and `purjs` automatically falls back to calling your `.js` module verbatim. There is zero lock-in and zero silent miscompilation.
 

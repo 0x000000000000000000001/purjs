@@ -32,7 +32,8 @@ import Mu.Api as Mu
 import Purjs.Build.FileEmission (mkdirAndWriteIfChanged, writeFileDirect)
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
-import Purjs.CodeGen.DevDirect (codegenMuModule)
+import Purjs.CodeGen.DevDirect (codegenMuModuleWithContract)
+import Purjs.Foreign.Contracts (matchesContract)
 import Purjs.Foreign.JsFiles (ForeignScanCache, resolveForeignForStreamModule)
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.Path (joinPath)
@@ -55,7 +56,7 @@ type DevOutcome =
   }
 
 devStampValue :: String
-devStampValue = "dev-direct-v1\n"
+devStampValue = "dev-direct-v2\n"
 
 type DevStreamState =
   { emitted :: Set String
@@ -139,8 +140,9 @@ streamOne profile options foreignCache stateRef errRef cm = do
         )
         errRef
     Just mbForeign -> do
+      let hasContract = hasDevForeignContract modNameStr mbForeign
       jsMod <- Profile.measurePure profile "translate" modNameStr \_ ->
-        codegenMuModule cm.coreModule
+        codegenMuModuleWithContract hasContract cm.coreModule
       rendered <- Profile.measurePure profile "print" modNameStr \_ ->
         if options.sourceMaps then
           let
@@ -184,8 +186,9 @@ emitOneModule profile options emitModular emitBundle fullRebuild foreignMap cm =
     modNameStr = cm.modKey
     mbForeign = Map.lookup (ModuleName modNameStr) foreignMap
     writeOut = if fullRebuild then writeFileDirect else mkdirAndWriteIfChanged
+  let hasContract = hasDevForeignContract modNameStr mbForeign
   jsMod <- Profile.measurePure profile "translate" modNameStr \_ ->
-    codegenMuModule cm.coreModule
+    codegenMuModuleWithContract hasContract cm.coreModule
   rendered <- Profile.measurePure profile "print" modNameStr \_ ->
     let
       modPair =
@@ -215,6 +218,11 @@ emitOneModule profile options emitModular emitBundle fullRebuild foreignMap cm =
       for_ rendered.sourceMap \sm ->
         writeOut modDir (joinPath modDir "index.js.map") sm
   pure { runtimeHelpers: jsMod.runtimeHelpers, bundleBlock: rendered.bundleBlock }
+
+hasDevForeignContract :: String -> Maybe String -> Boolean
+hasDevForeignContract modNameStr = case _ of
+  Just fSrc | modNameStr == "Foreign.Object" -> matchesContract (ModuleName modNameStr) fSrc
+  _ -> false
 
 writeCachedForeigns
   :: Options -> Map ModuleName String -> Array String -> Set String -> Effect Unit
