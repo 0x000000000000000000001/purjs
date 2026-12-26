@@ -10,6 +10,7 @@
 -- |    the enclosing function (eliminating per-call closures on TCO loops).
 module Purjs.JsPass.IifeSimplify
   ( run
+  , runFinal
   ) where
 
 import Prelude
@@ -31,7 +32,6 @@ import Purjs.JsAst
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , declaredInStmts
-  , endsWithControlTransfer
   , hasReturnInStmts
   , isPureExpr
   , isSimpleAtom
@@ -44,6 +44,11 @@ import Purjs.JsPass.AstUtil
   )
 import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
 import Purjs.JsPass.IifeSimplify.InlineLocal (inlineTailLocalCalls)
+import Purjs.JsPass.IifeSimplify.MultiReturn
+  ( canFlattenConstMultiReturn
+  , flattenWhileCondIife
+  , rewriteReturnsToAssign
+  )
 import Purjs.JsPass.Scope
   ( allBoundInExpr
   , allDeclaredInStmts
@@ -53,7 +58,18 @@ import Purjs.JsPass.Scope
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false flattenBlock <<< BetaReduce.run
+run = runWith false
+
+-- | Final-stage pass (after constructor deforestation): also flattens
+-- | multi-return `const id = (() => { ... })()` IIFEs into `let id; if/else`
+-- | chains assigning `id = ...`, eliminating per-iteration arrow closures in loops.
+runFinal :: Array JsStmt -> Array JsStmt
+runFinal = runWith true
+
+runWith :: Boolean -> Array JsStmt -> Array JsStmt
+runWith allowMulti =
+  mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false (flattenBlock allowMulti) <<<
+    BetaReduce.run
 
 simplifyIifeExpr :: JsExpr -> JsExpr
 simplifyIifeExpr = case _ of
@@ -103,23 +119,26 @@ stmtsToExpr stmts = case Array.uncons stmts of
     | otherwise -> stmtsToExpr t
   Just { head: JsIf (JsBool false) _ [], tail } -> stmtsToExpr tail
   Just { head: JsIf (JsBool false) _ f, tail: [] } -> stmtsToExpr f
-  Just { head: JsIf cond [ JsReturn (Just t) ] [ JsReturn (Just f) ], tail: [] } ->
-    Just (JsTernary cond t f)
-  Just { head: JsIf cond [ JsReturn (Just t) ] [], tail } -> do
-    f <- stmtsToExpr tail
-    Just (JsTernary cond t f)
+  Just { head: JsIf cond t f, tail: [] } | not (Array.null f) -> do
+    tExpr <- stmtsToExpr t
+    fExpr <- stmtsToExpr f
+    Just (JsTernary cond tExpr fExpr)
+  Just { head: JsIf cond t [], tail } -> do
+    tExpr <- stmtsToExpr t
+    fExpr <- stmtsToExpr tail
+    Just (JsTernary cond tExpr fExpr)
   _ -> Nothing
 
-flattenBlock :: Array JsStmt -> Array JsStmt
-flattenBlock stmts
-  | not (hasFlattenableIife stmts) = fuseAdjacentCharCodeAt (inlineTailLocalCalls stmts)
+flattenBlock :: Boolean -> Array JsStmt -> Array JsStmt
+flattenBlock allowMulti stmts
+  | not (hasFlattenableIife allowMulti stmts) = fuseAdjacentCharCodeAt (inlineTailLocalCalls stmts)
   | otherwise =
       let
         initDecls = declaredInStmts stmts
         initUsed = Set.union initDecls
           (Set.union (allDeclaredInStmts stmts) (localRefsInStmts stmts))
         suffixRefs = buildSuffixRefs (map localRefsInStmt stmts)
-        res = foldlWithIndex (flattenStep suffixRefs)
+        res = foldlWithIndex (flattenStep allowMulti suffixRefs)
           { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
           stmts
       in
@@ -163,12 +182,13 @@ fuseAdjacentCharCodeAt stmts = go 0 []
 
   mkCharCodeAt s idx = JsIntrinsic JsStrCharCodeAt [ s, idx ]
 
-hasFlattenableIife :: Array JsStmt -> Boolean
-hasFlattenableIife = Array.any case _ of
+hasFlattenableIife :: Boolean -> Array JsStmt -> Boolean
+hasFlattenableIife allowMulti = Array.any case _ of
   JsReturn (Just e) -> hasDirectIife e
   JsExprStmt (JsAssign (JsVar (Qualified Nothing _)) (JsCall (JsArrow [] _) [])) -> true
   JsExprStmt (JsCall (JsArrow [] _) []) -> true
   JsConst bs | [ Tuple _ rhs ] <- NonEmptyArray.toArray bs -> hasDirectIife rhs
+  JsWhile (JsCall (JsArrow [] _) []) _ -> allowMulti
   _ -> false
   where
   hasDirectIife = case _ of
@@ -243,8 +263,8 @@ emitPlain acc stmt =
     , out = Array.snoc acc.out stmt
     }
 
-flattenStep :: Array (Set.Set JsIdent) -> Int -> FlattenAcc -> JsStmt -> FlattenAcc
-flattenStep suffixRefs ix acc stmt =
+flattenStep :: Boolean -> Array (Set.Set JsIdent) -> Int -> FlattenAcc -> JsStmt -> FlattenAcc
+flattenStep allowMulti suffixRefs ix acc stmt =
   let
     suf = case Array.index suffixRefs ix of
       Just s -> s
@@ -265,7 +285,11 @@ flattenStep suffixRefs ix acc stmt =
           Just stripped -> spliceIntoAcc baseForb acc stripped
           Nothing -> emitPlain acc stmt
       JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs ->
-        flattenConstStep otherRefs acc stmt id rhs
+        flattenConstStep allowMulti baseForb otherRefs acc stmt id rhs
+      JsWhile (JsCall (JsArrow [] condBody) []) loopBody | allowMulti ->
+        case flattenWhileCondIife acc.used condBody loopBody of
+          Just lowered -> emitPlain acc lowered
+          Nothing -> emitPlain acc stmt
       _ ->
         emitPlain acc stmt
 
@@ -301,13 +325,23 @@ flattenReturnStep otherRefs baseForb acc stmt = case _ of
   _ ->
     emitPlain acc stmt
 
-flattenConstStep :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsIdent -> JsExpr -> FlattenAcc
-flattenConstStep otherRefs acc stmt id = case _ of
+flattenConstStep
+  :: Boolean
+  -> Set.Set JsIdent
+  -> Set.Set JsIdent
+  -> FlattenAcc
+  -> JsStmt
+  -> JsIdent
+  -> JsExpr
+  -> FlattenAcc
+flattenConstStep allowMulti baseForb otherRefs acc stmt id = case _ of
   JsCall (JsArrow [] body) []
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init) ->
         spliceInitIntoAcc (Set.insert id otherRefs) (Set.singleton id) acc init retExpr
           (\e -> JsConst (NonEmptyArray.singleton (Tuple id e)))
+    | allowMulti ->
+        flattenConstMultiReturn baseForb acc stmt id body
   JsBinary op (JsCall (JsArrow [] body) []) rhs
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init)
@@ -330,6 +364,26 @@ flattenConstStep otherRefs acc stmt id = case _ of
   _ ->
     emitPlain acc stmt
 
+flattenConstMultiReturn
+  :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsIdent -> Array JsStmt -> FlattenAcc
+flattenConstMultiReturn baseForb acc stmt id body =
+  if not (canFlattenConstMultiReturn id body) then
+    emitPlain acc stmt
+  else
+    case rewriteReturnsToAssign (JsVar (Qualified Nothing id)) body of
+      Just rewritten ->
+        let
+          letStmt = JsLet (NonEmptyArray.singleton (Tuple id Nothing))
+          accWithLet = acc
+            { decls = Set.insert id acc.decls
+            , used = Set.insert id acc.used
+            , out = Array.snoc acc.out letStmt
+            }
+        in
+          spliceIntoAcc (Set.insert id baseForb) accWithLet rewritten
+      Nothing ->
+        emitPlain acc stmt
+
 -- | Strip an optional trailing return from a statement-position IIFE body if
 -- | there are no early returns anywhere before the final statement.
 stripVoidReturn :: Array JsStmt -> Maybe (Array JsStmt)
@@ -341,34 +395,3 @@ stripVoidReturn body = case Array.unsnoc body of
   Just { init, last: JsReturn (Just e) } ->
     Just (if isPureExpr e then init else Array.snoc init (JsExprStmt e))
   Just { last } -> if hasReturnInStmts [ last ] then Nothing else Just body
-
--- | Rewrite structured tail returns in an IIFE body into assignments `lhs = expr`.
--- | Early `if (c) { ... return a; }` followed by `tail` is rewritten into
--- | `if (c) { ... lhs = a; } else { <tail> }` only when the `then` branch
--- | terminates unconditionally, preserving exact control flow.
-rewriteReturnsToAssign :: JsExpr -> Array JsStmt -> Maybe (Array JsStmt)
-rewriteReturnsToAssign lhs stmts = case Array.uncons stmts of
-  Nothing -> Nothing
-  Just { head, tail } -> case head of
-    JsReturn (Just e) | Array.null tail ->
-      Just [ JsExprStmt (JsAssign lhs e) ]
-    JsExprStmt (JsRuntimeCall "fail" []) | Array.null tail ->
-      Just [ head ]
-    JsIf c t f
-      | Array.null f && not (Array.null tail) && endsWithControlTransfer t -> do
-          t' <- rewriteReturnsToAssign lhs t
-          tail' <- rewriteReturnsToAssign lhs tail
-          Just [ JsIf c t' tail' ]
-      | not (Array.null f) && Array.null tail -> do
-          t' <- rewriteReturnsToAssign lhs t
-          f' <- rewriteReturnsToAssign lhs f
-          Just [ JsIf c t' f' ]
-      | not (hasReturnInStmts [ head ]) -> do
-          tail' <- rewriteReturnsToAssign lhs tail
-          Just (Array.cons head tail')
-      | otherwise -> Nothing
-    _
-      | not (hasReturnInStmts [ head ]) && not (Array.null tail) -> do
-          tail' <- rewriteReturnsToAssign lhs tail
-          Just (Array.cons head tail')
-      | otherwise -> Nothing

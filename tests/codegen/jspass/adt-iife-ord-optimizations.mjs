@@ -1545,3 +1545,148 @@ test('Scope.pickFresh and renameColliding* check rendered JS names across JsIden
     assert.equal(bundleOut, '12|12|30|0\n');
   });
 });
+
+test('IifeSimplify.runFinal flattens multi-return const IIFEs and ST.while cond IIFEs across types', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: multiretflattentest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - maybe',
+        '    - newtype',
+        '    - numbers',
+        '    - st',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST as ST',
+        'import Control.Monad.ST.Ref as STRef',
+        'import Data.Array as Array',
+        'import Data.Maybe (Maybe(..))',
+        'import Data.Newtype (class Newtype, unwrap)',
+        'import Data.Number (infinity, isNaN, nan)',
+        'import Effect (Effect)',
+        'import Effect.Console (log)',
+        '',
+        'data Mode = MZero | MSub | MUp | MPaeth',
+        'newtype BoxNum = BoxNum Number',
+        'derive instance Newtype BoxNum _',
+        '',
+        'classify :: Mode -> Int -> Array Int -> Int',
+        'classify mode n xs = ST.run do',
+        '  accRef <- STRef.new 0',
+        '  iRef <- STRef.new 0',
+        '  ST.while',
+        '    ( do',
+        '        i <- STRef.read iRef',
+        '        if i < n then do',
+        '          case Array.index xs i of',
+        '            Just v -> pure (v >= 0)',
+        '            Nothing -> pure false',
+        '        else pure false',
+        '    )',
+        '    ( do',
+        '        i <- STRef.read iRef',
+        '        acc <- STRef.read accRef',
+        '        let',
+        '          delta = case mode of',
+        '            MZero -> i + 1',
+        '            MSub ->',
+        '              let base = i * 2',
+        '              in if base > 4 then base - 3 else base + 1',
+        '            MUp ->',
+        '              let base = i * 3',
+        '              in if base == 0 then 7 else base',
+        '            MPaeth ->',
+        '              let',
+        '                a = i + 1',
+        '                b = i * 2',
+        '                p = a + b',
+        '              in if p > 5 then p - a else p + b',
+        '        void (STRef.write (acc + delta) accRef)',
+        '        void (STRef.write (i + 1) iRef)',
+        '    )',
+        '  STRef.read accRef',
+        '',
+        'numBranch :: Int -> Number -> String',
+        'numBranch k x =',
+        '  let',
+        '    r :: BoxNum',
+        '    r = case k of',
+        '      0 -> BoxNum (if x == 0.0 then -0.0 else x)',
+        '      1 -> BoxNum (x + nan)',
+        '      2 -> BoxNum (x + infinity)',
+        '      _ -> BoxNum (x * 2.5)',
+        '    v = unwrap r',
+        '  in',
+        '    if isNaN v then "NaN"',
+        '    else if v == 0.0 then (if (1.0 / v) < 0.0 then "-0.0" else "+0.0")',
+        '    else show v',
+        '',
+        'recBranch :: Int -> String -> { tag :: String, ok :: Boolean }',
+        'recBranch k s =',
+        '  let',
+        '    chosen = case k of',
+        '      0 -> let t = s <> ":0" in { tag: t, ok: true }',
+        '      1 -> let t = s <> ":1" in { tag: t, ok: false }',
+        '      _ -> let t = s <> ":x" in { tag: t, ok: true }',
+        '  in chosen',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  let xs = [ 1, 2, 3, -1, 5 ]',
+        '  let r1 = show [ classify MZero 5 xs, classify MSub 5 xs, classify MUp 5 xs, classify MPaeth 5 xs ]',
+        '  let r2 = numBranch 0 0.0 <> "," <> numBranch 1 1.0 <> "," <> numBranch 2 1.0 <> "," <> numBranch 3 2.0',
+        '  let r3 = (recBranch 0 "a").tag <> "," <> (recBranch 1 "b").tag <> "," <> show (recBranch 1 "b").ok',
+        '  log (r1 <> "|" <> r2 <> "|" <> r3)',
+        '',
+      ].join('\n'),
+    );
+
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--bundle', '--output', 'out-rel', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--main', 'Main', '--dev', '--output', 'out-dev', '-q'],
+      { cwd: tmp, encoding: 'utf8' },
+    );
+
+    const relOut = execFileSync(process.execPath, [path.join(tmp, 'out-rel/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    const devOut = execFileSync(process.execPath, [path.join(tmp, 'out-dev/Main/main.mjs')], {
+      encoding: 'utf8',
+    });
+    assert.equal(relOut, devOut);
+
+    const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
+    const classifyMatch = relJs.match(/const classify\$u = [\s\S]*?\n\};/);
+    assert.ok(classifyMatch, 'classify$u should be emitted');
+    assert.doesNotMatch(
+      classifyMatch[0],
+      /\(\(\) => \{/,
+      'classify$u should flatten both while-cond and multi-return const IIFEs',
+    );
+  });
+});

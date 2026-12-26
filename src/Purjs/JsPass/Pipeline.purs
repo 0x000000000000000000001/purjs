@@ -55,8 +55,9 @@ optimizeDecls stmts =
     s18 = if late then IifeSimplify.run s17 else s17
     s18b = if runInlineLocal then InlineLocal.inlineConstLocalCalls s18 else s18
     s19 = if late then ProductDeforest.run s18b else s18b
-    s20 = if late then IifeSimplify.run s19 else s19
-    s21 = if late then DeadLocal.run s20 else s20
-    s22 = if late then LoopClean.run s21 else s21
+    s20 = if late then DeadLocal.run s19 else s19
+    runFinalIife = late || f.hasArrowCall
+    s21 = if runFinalIife then IifeSimplify.runFinal s20 else s20
+    s22 = if runFinalIife then LoopClean.run s21 else s21
   in
     s22
