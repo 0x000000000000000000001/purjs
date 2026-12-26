@@ -235,7 +235,7 @@ flattenReturnStep
   :: Set.Set JsIdent -> Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsExpr -> FlattenAcc
 flattenReturnStep otherRefs baseForb acc stmt = case _ of
   JsCall (JsArrow [] body) [] ->
-    spliceIntoAcc baseForb acc body
+    spliceIntoAcc baseForb acc (BetaReduce.ensureReturn body)
   JsBinary op (JsCall (JsArrow [] body) []) rhs
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init)
@@ -326,7 +326,8 @@ inlineTailLocalCalls stmts =
                     , Set.fromFoldable params
                     ]
                 in
-                  prefix <> bindTailParams outerDecls outerUsed params argExprs body
+                  prefix <> bindTailParams outerDecls outerUsed params argExprs
+                    (BetaReduce.ensureReturn body)
       _, _ -> stmts
 
 bindTailParams

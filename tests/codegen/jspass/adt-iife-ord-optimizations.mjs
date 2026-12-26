@@ -222,3 +222,137 @@ test('Wave 2 passes preserve exact semantics across Int, Number (NaN/-0/Inf), St
     assert.doesNotMatch(relCode, /\(\(\) => \{[\s\S]*?\}\)\(\) & 1048575/);
   });
 });
+
+test('IifeSimplify preserves return undefined after tail-position ST/Effect loops in case branches', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.symlinkSync(path.join(ROOT, '.spago'), path.join(tmp, '.spago'));
+    fs.copyFileSync(path.join(ROOT, 'spago.lock'), path.join(tmp, 'spago.lock'));
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      [
+        'package:',
+        '  name: sttailtest',
+        '  dependencies:',
+        '    - prelude',
+        '    - effect',
+        '    - console',
+        '    - arrays',
+        '    - maybe',
+        '    - refs',
+        '    - st',
+        'workspace:',
+        '  packageSet:',
+        '    registry: 77.10.1',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'import Prelude',
+        'import Control.Monad.ST (ST)',
+        'import Control.Monad.ST as ST',
+        'import Control.Monad.ST.Ref as STRef',
+        'import Data.Array as Array',
+        'import Data.Array.ST as STArray',
+        'import Data.Maybe (Maybe(..))',
+        'import Effect (Effect, forE, foreachE, untilE, whileE)',
+        'import Effect.Console (log)',
+        'import Effect.Ref as Ref',
+        '',
+        'data StAction = SFor (Array Int) | SWhile Int | SForeach (Array String) | SNop',
+        'data EffAction = EFor Int | EWhile Int | EForeach (Array Int) | EUntil Int | ENop',
+        '',
+        'runSt :: forall h. STArray.STArray h String -> StAction -> ST h Unit',
+        'runSt out = case _ of',
+        '  SNop -> pure unit',
+        '  SFor xs -> do',
+        '    let n = Array.length xs',
+        '    ST.for 0 n \\i -> case Array.index xs i of',
+        '      Just v -> void (STArray.push ("f:" <> show v) out)',
+        '      Nothing -> pure unit',
+        '  SWhile k -> do',
+        '    r <- STRef.new 0',
+        '    ST.while ((_ < k) <$> STRef.read r) do',
+        '      i <- STRef.read r',
+        '      void (STArray.push ("w:" <> show i) out)',
+        '      void (STRef.write (i + 1) r)',
+        '  SForeach xs ->',
+        '    ST.foreach xs \\s -> void (STArray.push ("e:" <> s) out)',
+        '',
+        'runEff :: Ref.Ref Int -> EffAction -> Effect Unit',
+        'runEff acc = case _ of',
+        '  ENop -> pure unit',
+        '  EFor n -> forE 0 n \\i -> Ref.modify_ (_ + i) acc',
+        '  EWhile n -> do',
+        '    r <- Ref.new 0',
+        '    whileE ((_ < n) <$> Ref.read r) do',
+        '      i <- Ref.read r',
+        '      Ref.modify_ (_ + i * 10) acc',
+        '      Ref.write (i + 1) r',
+        '  EForeach xs -> foreachE xs \\v -> Ref.modify_ (_ + v) acc',
+        '  EUntil target -> do',
+        '    r <- Ref.new 0',
+        '    untilE do',
+        '      i <- Ref.read r',
+        '      Ref.modify_ (_ + 1) acc',
+        '      Ref.write (i + 1) r',
+        '      pure (i + 1 >= target)',
+        '',
+        'nonTailMix :: Array Int -> Int',
+        'nonTailMix xs = ST.run do',
+        '  acc <- STRef.new 0',
+        '  ST.for 0 (Array.length xs) \\i -> case Array.index xs i of',
+        '    Just v -> void (STRef.modify (_ + v) acc)',
+        '    Nothing -> pure unit',
+        '  ST.foreach xs \\v -> void (STRef.modify (_ + v * 2) acc)',
+        '  STRef.read acc',
+        '',
+        'main :: Effect Unit',
+        'main = do',
+        '  let stRes = ST.run do',
+        '        out <- STArray.new',
+        '        runSt out (SFor [ 1, 2 ])',
+        '        runSt out (SWhile 2)',
+        '        runSt out (SForeach [ "a", "b" ])',
+        '        runSt out SNop',
+        '        STArray.unsafeFreeze out',
+        '  acc <- Ref.new 0',
+        '  runEff acc (EFor 4)',
+        '  runEff acc (EWhile 3)',
+        '  runEff acc (EForeach [ 100, 200 ])',
+        '  runEff acc (EUntil 5)',
+        '  runEff acc ENop',
+        '  effTotal <- Ref.read acc',
+        '  log (show stRes <> "|" <> show effTotal <> "|" <> show (nonTailMix [ 3, 4, 5 ]))',
+        '',
+      ].join('\n'),
+    );
+
+    const outputs = {};
+    for (const [dir, flags] of [
+      ['out-rel', ['--main', 'Main', '--bundle', '-q']],
+      ['out-dev', ['--main', 'Main', '--dev', '-q']],
+    ]) {
+      execFileSync(process.execPath, [PURJS_JS, ...flags, '--output', dir], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      outputs[dir] = execFileSync(process.execPath, [path.join(tmp, dir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      });
+    }
+
+    assert.equal(outputs['out-rel'], outputs['out-dev']);
+    assert.equal(outputs['out-rel'], '["f:1","f:2","w:0","w:1","e:a","e:b"]|341|36\n');
+    const bundleOut = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-rel/Main/main.bundle.mjs')],
+      { encoding: 'utf8' },
+    );
+    assert.equal(bundleOut, outputs['out-rel']);
+  });
+});

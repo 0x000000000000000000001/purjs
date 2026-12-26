@@ -6,6 +6,7 @@
 -- | allocate zero closures.
 module Purjs.JsPass.IifeSimplify.BetaReduce
   ( run
+  , ensureReturn
   , extractPlainArgs
   ) where
 
@@ -21,6 +22,7 @@ import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent(..), JsObjElem(..), JsS
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , declaredInStmts
+  , endsWithControlTransfer
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
@@ -188,8 +190,9 @@ rewriteReturns argExpr = A.concatMap rwStmt
     JsReturn (Just (JsArrow [ p ] armBody)) ->
       let
         uses = countLocalRefsStmts p armBody
+        armRet = ensureReturn armBody
       in
-        if uses == 0 then armBody
+        if uses == 0 then armRet
         else case armBody, argExpr of
           [ JsReturn (Just (JsCall (JsVar (Qualified Nothing fId)) callArgs)) ],
           JsArrow cbParams cbBody
@@ -197,14 +200,36 @@ rewriteReturns argExpr = A.concatMap rwStmt
             , Just plainCallArgs <- extractPlainArgs callArgs
             , A.length cbParams == A.length plainCallArgs
             , Set.isEmpty (Set.intersection (Set.fromFoldable cbParams) (allArgRefs plainCallArgs)) ->
-                bindParamsStmts cbParams plainCallArgs cbBody
+                bindParamsStmts cbParams plainCallArgs (ensureReturn cbBody)
           _, _ ->
-            [ JsConst (NEA.singleton (Tuple p argExpr)) ] <> armBody
+            [ JsConst (NEA.singleton (Tuple p argExpr)) ] <> armRet
     JsReturn (Just e) ->
       [ JsReturn (Just (JsCall e [ JsArrayVal argExpr ])) ]
     JsIf c t f ->
       [ JsIf c (rewriteReturns argExpr t) (rewriteReturns argExpr f) ]
     other -> [ other ]
+
+-- | Append `return undefined;` when a spliced function body can fall off the
+-- | end without returning (e.g. tail-position `ST.for`, `ST.while`, `ST.foreach`,
+-- | `Effect.forE`, `Effect.whileE`, `Effect.foreachE`, or `Effect.untilE`).
+ensureReturn :: Array JsStmt -> Array JsStmt
+ensureReturn body =
+  if cannotFallThrough body then body
+  else A.snoc body (JsReturn (Just JsUndefined))
+
+cannotFallThrough :: Array JsStmt -> Boolean
+cannotFallThrough stmts =
+  endsWithControlTransfer stmts || case A.last stmts of
+    Just (JsWhile (JsBool true) b) -> not (hasUnlabeledBreak b)
+    Just (JsIf _ t f) -> not (A.null f) && cannotFallThrough t && cannotFallThrough f
+    _ -> false
+
+hasUnlabeledBreak :: Array JsStmt -> Boolean
+hasUnlabeledBreak = A.any case _ of
+  JsBreak -> true
+  JsIf _ t f -> hasUnlabeledBreak t || hasUnlabeledBreak f
+  JsLabeled _ b -> hasUnlabeledBreak b
+  _ -> false
 
 bindParamsStmts :: Array JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt
 bindParamsStmts params args body =
