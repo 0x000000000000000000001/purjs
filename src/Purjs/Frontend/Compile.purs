@@ -36,6 +36,7 @@ import Purjs.Frontend.Scope
   , compileWithFastScopeEffect
   , reportCompileResultEffect
   , selectModuleEntries
+  , syncFastScopeEffect
   )
 import PureScript.Backend.Optimizer.CoreFn (Ann, Module)
 import PureScript.Backend.Optimizer.CoreFn.Sort (sortModules)
@@ -88,18 +89,8 @@ runMuFrontendLazy config = do
     targetCompiled = Array.filter (\m -> Set.member m.modKey targetSet) res.compiled
     compiledMap = mergeConvertedModules Map.empty targetCompiled
     reachablePaths = map _.path targetEntries
-  when
-    ( not config.noCache && config.spagoMode && Array.null config.sources && paths.scopeKey /= ""
-        && (not runCtx.usedFast || Array.length reachablePaths /= Array.length runCtx.proj.files)
-    )
-    ( liftEffect $ void $
-        Host.saveFastSpagoScope paths.fastScopePath paths.scopeKey "spago.yaml" "spago.lock"
-          config.spagoTest
-          paths.pkgNameStr
-          runCtx.proj.packageDirs
-          runCtx.proj.censorWarnings
-          reachablePaths
-    )
+  liftEffect $
+    syncFastScopeEffect config paths runCtx.proj runCtx.usedFast res.moduleEntries reachablePaths
   when (not config.quiet && config.verbose) do
     let
       compiledCount = Map.size compiledMap

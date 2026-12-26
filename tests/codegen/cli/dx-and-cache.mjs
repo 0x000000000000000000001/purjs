@@ -343,3 +343,159 @@ test('--watch rebuilds on file edits and stops cleanly on SIGINT', () => {
     }
   });
 });
+
+test('.mu-cache invalidates cleanly when toggling --spago and --spago-test on the same workspace', () => {
+  withTempDir((tmp) => {
+    setupMultiModuleProject(tmp);
+    fs.mkdirSync(path.join(tmp, 'test/Test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'test/Test/Main.purs'),
+      [
+        'module Test.Main where',
+        '',
+        'import Base (Effect, log, showInt)',
+        'import Mid (compute)',
+        '',
+        'main :: Effect Unit',
+        'main = log (showInt (compute 100))',
+        '',
+      ].join('\n'),
+    );
+
+    const bin = fs.existsSync(PURJS_NATIVE) ? PURJS_NATIVE : PURJS_JS;
+    const cmd = bin === PURJS_JS ? process.execPath : bin;
+    const spawnPurjs = (args) =>
+      spawnSync(cmd, bin === PURJS_JS ? [PURJS_JS, ...args] : args, {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+
+    for (const [label, extraFlags, outDir] of [
+      ['release', [], 'out-toggle-rel'],
+      ['dev', ['--dev'], 'out-toggle-dev'],
+    ]) {
+      // 1. Building Test.Main WITHOUT --spago-test must fail, and must not poison .mu-cache.
+      const miss = spawnPurjs([
+        '--spago',
+        ...extraFlags,
+        '--main',
+        'Test.Main',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.notEqual(miss.status, 0, `${label}: expected --spago --main Test.Main to fail`);
+      assert.match(miss.stderr, /Module not found: Test\.Main/);
+
+      // 2. Enabling --spago-test on the exact same --output MUST discover Test.Main without --force.
+      const hitTest = spawnPurjs([
+        '--spago',
+        '--spago-test',
+        ...extraFlags,
+        '--main',
+        'Test.Main',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.equal(
+        hitTest.status,
+        0,
+        `${label}: expected --spago-test to succeed:\n${hitTest.stderr}`,
+      );
+      const testOut = execFileSync(
+        process.execPath,
+        [path.join(tmp, outDir, 'Test.Main/main.mjs')],
+        {
+          encoding: 'utf8',
+        },
+      );
+      assert.equal(testOut, '206\n');
+
+      // 3. Switching back to --spago --main Main and then back to --spago-test --main Test.Main.
+      const hitMain = spawnPurjs([
+        '--spago',
+        ...extraFlags,
+        '--main',
+        'Main',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.equal(hitMain.status, 0, `${label}: expected --spago --main Main:\n${hitMain.stderr}`);
+      const mainOut = execFileSync(process.execPath, [path.join(tmp, outDir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      });
+      assert.equal(mainOut, '46\n');
+
+      const hitTest2 = spawnPurjs([
+        '--spago',
+        '--spago-test',
+        ...extraFlags,
+        '--main',
+        'Test.Main',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.equal(
+        hitTest2.status,
+        0,
+        `${label}: expected second --spago-test:\n${hitTest2.stderr}`,
+      );
+      const testOut2 = execFileSync(
+        process.execPath,
+        [path.join(tmp, outDir, 'Test.Main/main.mjs')],
+        { encoding: 'utf8' },
+      );
+      assert.equal(testOut2, '206\n');
+
+      // 4. Attempting --spago-test --main Test.Extra before the file exists, then creating it.
+      const missingNew = spawnPurjs([
+        '--spago',
+        '--spago-test',
+        ...extraFlags,
+        '--main',
+        'Test.Extra',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.notEqual(missingNew.status, 0);
+      fs.writeFileSync(
+        path.join(tmp, 'test/Test/Extra.purs'),
+        [
+          'module Test.Extra where',
+          '',
+          'import Base (Effect, log)',
+          '',
+          'main :: Effect Unit',
+          'main = log "extra-ok"',
+          '',
+        ].join('\n'),
+      );
+      const foundNew = spawnPurjs([
+        '--spago',
+        '--spago-test',
+        ...extraFlags,
+        '--main',
+        'Test.Extra',
+        '--output',
+        outDir,
+        '-q',
+      ]);
+      assert.equal(
+        foundNew.status,
+        0,
+        `${label}: expected newly added Test.Extra to be discovered without --force:\n${foundNew.stderr}`,
+      );
+      const extraOut = execFileSync(
+        process.execPath,
+        [path.join(tmp, outDir, 'Test.Extra/main.mjs')],
+        { encoding: 'utf8' },
+      );
+      assert.equal(extraOut, 'extra-ok\n');
+      fs.unlinkSync(path.join(tmp, 'test/Test/Extra.purs'));
+    }
+  });
+});

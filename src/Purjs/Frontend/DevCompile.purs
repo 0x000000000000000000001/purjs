@@ -29,6 +29,7 @@ import Purjs.Frontend.Scope
   , compileWithFastScopeEffect
   , reportCompileResultEffect
   , selectModuleEntries
+  , syncFastScopeEffect
   )
 
 type DevFrontendResult =
@@ -61,22 +62,8 @@ runMuFrontendDevDirect config = do
             targetOrderedKeys = Array.filter (\k -> Set.member k targetSet) res.orderedKeys
             targetCompiled = Array.filter (\m -> Set.member m.modKey targetSet) res.compiled
             reachablePaths = map _.path targetEntries
-          when
-            ( not config.noCache && config.spagoMode && Array.null config.sources
-                && paths.scopeKey /= ""
-                &&
-                  ( not runCtx.usedFast || Array.length reachablePaths /= Array.length
-                      runCtx.proj.files
-                  )
-            )
-            ( void $
-                Host.saveFastSpagoScope paths.fastScopePath paths.scopeKey "spago.yaml" "spago.lock"
-                  config.spagoTest
-                  paths.pkgNameStr
-                  runCtx.proj.packageDirs
-                  runCtx.proj.censorWarnings
-                  reachablePaths
-            )
+          syncFastScopeEffect config paths runCtx.proj runCtx.usedFast res.moduleEntries
+            reachablePaths
           when (not config.quiet && config.verbose) do
             let
               totalCount = Array.length targetOrderedKeys

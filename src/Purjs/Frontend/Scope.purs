@@ -9,6 +9,7 @@ module Purjs.Frontend.Scope
   , discoverSourcesEffect
   , reportCompileResultEffect
   , selectModuleEntries
+  , syncFastScopeEffect
   , reachableNamesWithForeign
   , hasMissingForeignTargets
   , anyFileHasForeignRefs
@@ -61,7 +62,8 @@ type FrontendConfig =
   }
 
 type ScopePaths =
-  { scopeKey :: String
+  { mainRoot :: String
+  , scopeKey :: String
   , scopePath :: String
   , fastScopePath :: String
   , pkgNameStr :: String
@@ -71,14 +73,28 @@ buildScopePaths :: FrontendConfig -> ScopePaths
 buildScopePaths config =
   let
     cacheDir = config.outputDir <> "/.mu-cache"
-    scopeKey = case config.mainModule of
+    pkgNameStr = fromMaybe "" config.spagoPackage
+    mainRoot = case config.mainModule of
       Just mainMod | config.pruneToMain && mainMod /= "" -> mainMod
       _ -> ""
+    scopeKey =
+      if mainRoot == "" then ""
+      else
+        "v2|main=" <> mainRoot
+          <> "|spago="
+          <> (if config.spagoMode then "1" else "0")
+          <> "|test="
+          <> (if config.spagoTest then "1" else "0")
+          <> "|pkg="
+          <> pkgNameStr
+          <> "|src="
+          <> String.joinWith "," config.sources
   in
-    { scopeKey
+    { mainRoot
+    , scopeKey
     , scopePath: cacheDir <> "/prune-scope.txt"
     , fastScopePath: cacheDir <> "/spago-fast-v1.json"
-    , pkgNameStr: fromMaybe "" config.spagoPackage
+    , pkgNameStr
     }
 
 baseCompileOptions :: FrontendConfig -> ScopePaths -> Mu.CompileOptions
@@ -88,7 +104,7 @@ baseCompileOptions config paths =
       if paths.scopeKey == "" then Nothing
       else Just
         { scopeKey: paths.scopeKey
-        , select: \nodes -> reachableNamesWithForeignCached config.foreignCache paths.scopeKey nodes
+        , select: \nodes -> reachableNamesWithForeignCached config.foreignCache paths.mainRoot nodes
         }
   in
     (Mu.defaultCompileOptions config.outputDir)
@@ -216,6 +232,29 @@ selectModuleEntries config entries = case config.mainModule of
     keep <- reachableFromEntriesWithForeignCached config.foreignCache mainMod entries
     pure (Array.filter (\e -> Set.member e.name keep) entries)
   _ -> pure entries
+
+syncFastScopeEffect
+  :: FrontendConfig
+  -> ScopePaths
+  -> SpagoProject
+  -> Boolean
+  -> Array Mu.ModuleManifestEntry
+  -> Array String
+  -> Effect Unit
+syncFastScopeEffect config paths proj usedFast allEntries reachablePaths
+  | config.noCache || paths.scopeKey == "" = pure unit
+  | not (Array.any (\e -> e.name == paths.mainRoot) allEntries) =
+      void (Host.writeTextFile paths.scopePath "")
+  | config.spagoMode && Array.null config.sources
+      && (not usedFast || Array.length reachablePaths /= Array.length proj.files) =
+      void $
+        Host.saveFastSpagoScope paths.fastScopePath paths.scopeKey "spago.yaml" "spago.lock"
+          config.spagoTest
+          paths.pkgNameStr
+          proj.packageDirs
+          proj.censorWarnings
+          reachablePaths
+  | otherwise = pure unit
 
 readForeignRefsMaybe :: Maybe ForeignScanCache -> Array String -> Effect (Map String (Array String))
 readForeignRefsMaybe mbCache paths = case mbCache of
