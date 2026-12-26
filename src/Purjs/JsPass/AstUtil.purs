@@ -12,8 +12,11 @@ module Purjs.JsPass.AstUtil
   , endsWithControlTransfer
   , substExpr
   , substStmts
+  , mapArrayOpt
   , mapBlocksBottomUp
+  , mapBlocksBottomUpOpt
   , mapExprsBottomUp
+  , mapExprsBottomUpOpt
   ) where
 
 import Prelude
@@ -21,7 +24,7 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (all, any, foldl)
-import Data.Maybe (Maybe(..), maybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..), fst)
@@ -84,71 +87,89 @@ isSimpleAtom = case _ of
   _ -> false
 
 localRefsInStmts :: Array JsStmt -> Set JsIdent
-localRefsInStmts = foldl (\acc s -> Set.union acc (localRefsInStmt s)) Set.empty
+localRefsInStmts stmts = addLocalRefsStmts Set.empty stmts
 
 localRefsInStmt :: JsStmt -> Set JsIdent
-localRefsInStmt = case _ of
-  JsConst bs ->
-    foldl (\acc (Tuple _ e) -> Set.union acc (localRefsInExpr e)) Set.empty bs
-  JsLet bs ->
-    foldl
-      ( \acc (Tuple _ mb) -> case mb of
-          Nothing -> acc
-          Just e -> Set.union acc (localRefsInExpr e)
-      )
-      Set.empty
-      bs
-  JsExprStmt e -> localRefsInExpr e
-  JsReturn Nothing -> Set.empty
-  JsReturn (Just e) -> localRefsInExpr e
-  JsIf c t f ->
-    Set.union (localRefsInExpr c) (Set.union (localRefsInStmts t) (localRefsInStmts f))
-  JsWhile c b -> Set.union (localRefsInExpr c) (localRefsInStmts b)
-  JsFor r ->
-    let
-      s1 = localRefsInExpr r.initExpr
-      s2 = case r.endIdent of
-        Nothing -> Set.empty
-        Just (Tuple _ e) -> localRefsInExpr e
-      s3 = Set.union (localRefsInExpr r.cond)
-        (Set.union (localRefsInExpr r.step) (localRefsInStmts r.body))
-    in
-      Set.union s1 (Set.union s2 s3)
-  JsForIn r ->
-    Set.union (localRefsInExpr r.objExpr) (Set.delete r.keyIdent (localRefsInStmts r.body))
-  JsLabeled _ b -> localRefsInStmts b
-  _ -> Set.empty
+localRefsInStmt stmt = addLocalRefsStmt Set.empty stmt
 
 localRefsInExpr :: JsExpr -> Set JsIdent
-localRefsInExpr = case _ of
-  JsVar (Qualified Nothing id) -> Set.singleton id
-  JsRuntimeCall _ args -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty args
-  JsArray elems -> foldl (\acc el -> Set.union acc (refsArrayElem el)) Set.empty elems
-  JsObject elems -> foldl (\acc el -> Set.union acc (refsObjElem el)) Set.empty elems
-  JsProp e _ -> localRefsInExpr e
-  JsIndex a b -> Set.union (localRefsInExpr a) (localRefsInExpr b)
-  JsCall fn args ->
-    foldl (\acc el -> Set.union acc (refsArrayElem el)) (localRefsInExpr fn) args
-  JsNew fn args ->
-    foldl (\acc el -> Set.union acc (refsArrayElem el)) (localRefsInExpr fn) args
-  JsArrow params body -> Set.difference (localRefsInStmts body) (Set.fromFoldable params)
-  JsUnary _ e -> localRefsInExpr e
-  JsBinary _ a b -> Set.union (localRefsInExpr a) (localRefsInExpr b)
-  JsTernary c t f ->
-    Set.union (localRefsInExpr c) (Set.union (localRefsInExpr t) (localRefsInExpr f))
-  JsAssign a b -> Set.union (localRefsInExpr a) (localRefsInExpr b)
-  JsSeq es -> foldl (\acc e -> Set.union acc (localRefsInExpr e)) Set.empty es
-  JsPure e -> localRefsInExpr e
-  JsComment _ e -> localRefsInExpr e
-  _ -> Set.empty
-  where
-  refsArrayElem = case _ of
-    JsArrayVal e -> localRefsInExpr e
-    JsArraySpread e -> localRefsInExpr e
+localRefsInExpr expr = addLocalRefsExpr Set.empty expr
 
-  refsObjElem = case _ of
-    JsObjProp _ e -> localRefsInExpr e
-    JsObjSpread e -> localRefsInExpr e
+addLocalRefsStmts :: Set JsIdent -> Array JsStmt -> Set JsIdent
+addLocalRefsStmts acc stmts = foldl addLocalRefsStmt acc stmts
+
+addLocalRefsStmt :: Set JsIdent -> JsStmt -> Set JsIdent
+addLocalRefsStmt acc = case _ of
+  JsConst bs ->
+    foldl (\a (Tuple _ e) -> addLocalRefsExpr a e) acc bs
+  JsLet bs ->
+    foldl
+      ( \a (Tuple _ mb) -> case mb of
+          Nothing -> a
+          Just e -> addLocalRefsExpr a e
+      )
+      acc
+      bs
+  JsExprStmt e -> addLocalRefsExpr acc e
+  JsReturn Nothing -> acc
+  JsReturn (Just e) -> addLocalRefsExpr acc e
+  JsIf c t f ->
+    addLocalRefsStmts (addLocalRefsStmts (addLocalRefsExpr acc c) t) f
+  JsWhile c b -> addLocalRefsStmts (addLocalRefsExpr acc c) b
+  JsFor r ->
+    let
+      a1 = addLocalRefsExpr acc r.initExpr
+      a2 = case r.endIdent of
+        Nothing -> a1
+        Just (Tuple _ e) -> addLocalRefsExpr a1 e
+    in
+      addLocalRefsStmts (addLocalRefsExpr (addLocalRefsExpr a2 r.cond) r.step) r.body
+  JsForIn r ->
+    let
+      a1 = addLocalRefsExpr acc r.objExpr
+      inner = addLocalRefsStmts Set.empty r.body
+      pruned = Set.delete r.keyIdent inner
+    in
+      if Set.isEmpty pruned then a1 else Set.union a1 pruned
+  JsLabeled _ b -> addLocalRefsStmts acc b
+  _ -> acc
+
+addLocalRefsExpr :: Set JsIdent -> JsExpr -> Set JsIdent
+addLocalRefsExpr acc = case _ of
+  JsVar (Qualified Nothing id) ->
+    if Set.member id acc then acc else Set.insert id acc
+  JsRuntimeCall _ args -> foldl addLocalRefsExpr acc args
+  JsArray elems -> foldl addArr acc elems
+  JsObject elems -> foldl addObj acc elems
+  JsProp e _ -> addLocalRefsExpr acc e
+  JsIndex a b -> addLocalRefsExpr (addLocalRefsExpr acc a) b
+  JsCall fn args -> foldl addArr (addLocalRefsExpr acc fn) args
+  JsNew fn args -> foldl addArr (addLocalRefsExpr acc fn) args
+  JsArrow params body ->
+    if Array.null params then
+      addLocalRefsStmts acc body
+    else
+      let
+        inner = addLocalRefsStmts Set.empty body
+        pruned = foldl (\s p -> Set.delete p s) inner params
+      in
+        if Set.isEmpty pruned then acc else Set.union acc pruned
+  JsUnary _ e -> addLocalRefsExpr acc e
+  JsBinary _ a b -> addLocalRefsExpr (addLocalRefsExpr acc a) b
+  JsTernary c t f -> addLocalRefsExpr (addLocalRefsExpr (addLocalRefsExpr acc c) t) f
+  JsAssign a b -> addLocalRefsExpr (addLocalRefsExpr acc a) b
+  JsSeq es -> foldl addLocalRefsExpr acc es
+  JsPure e -> addLocalRefsExpr acc e
+  JsComment _ e -> addLocalRefsExpr acc e
+  _ -> acc
+  where
+  addArr a = case _ of
+    JsArrayVal e -> addLocalRefsExpr a e
+    JsArraySpread e -> addLocalRefsExpr a e
+
+  addObj a = case _ of
+    JsObjProp _ e -> addLocalRefsExpr a e
+    JsObjSpread e -> addLocalRefsExpr a e
 
 countLocalRefsStmts :: JsIdent -> Array JsStmt -> Int
 countLocalRefsStmts target = foldl (\acc s -> acc + countLocalRefsStmt target s) 0
@@ -317,6 +338,157 @@ substExpr target replacement = go
     JsObjProp k e -> JsObjProp k (go e)
     JsObjSpread e -> JsObjSpread (go e)
 
+-- | Sharing-preserving array map: returns `Nothing` with zero allocations when
+-- | no element changes, and copies the unchanged prefix only on the first hit.
+mapArrayOpt :: forall a. (a -> Maybe a) -> Array a -> Maybe (Array a)
+mapArrayOpt f xs = case xs of
+  [] -> Nothing
+  [ a ] -> case f a of
+    Nothing -> Nothing
+    Just a' -> Just [ a' ]
+  [ a, b ] -> case f a, f b of
+    Nothing, Nothing -> Nothing
+    Just a', Nothing -> Just [ a', b ]
+    Nothing, Just b' -> Just [ a, b' ]
+    Just a', Just b' -> Just [ a', b' ]
+  _ ->
+    let
+      n = Array.length xs
+      scan i =
+        if i >= n then Nothing
+        else case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case f x of
+            Nothing -> scan (i + 1)
+            Just x' ->
+              let
+                prefix = Array.slice 0 i xs
+                fill j acc =
+                  if j >= n then acc
+                  else case Array.index xs j of
+                    Nothing -> acc
+                    Just y -> fill (j + 1) (Array.snoc acc (fromMaybe y (f y)))
+              in
+                Just (fill (i + 1) (Array.snoc prefix x'))
+    in
+      scan 0
+
+mapNeaOpt
+  :: forall a
+   . (a -> Maybe a)
+  -> NonEmptyArray.NonEmptyArray a
+  -> Maybe (NonEmptyArray.NonEmptyArray a)
+mapNeaOpt f xs =
+  case mapArrayOpt f (NonEmptyArray.toArray xs) of
+    Nothing -> Nothing
+    Just arr' -> NonEmptyArray.fromArray arr'
+
+mapMaybeOpt :: forall a. (a -> Maybe a) -> Maybe a -> Maybe (Maybe a)
+mapMaybeOpt _ Nothing = Nothing
+mapMaybeOpt f (Just a) = map Just (f a)
+
+mapTupleSndOpt :: forall a b. (b -> Maybe b) -> Tuple a b -> Maybe (Tuple a b)
+mapTupleSndOpt f (Tuple a b) = case f b of
+  Nothing -> Nothing
+  Just b' -> Just (Tuple a b')
+
+mapTupleMaybeSndOpt :: forall a b. (b -> Maybe b) -> Tuple a (Maybe b) -> Maybe (Tuple a (Maybe b))
+mapTupleMaybeSndOpt _ (Tuple _ Nothing) = Nothing
+mapTupleMaybeSndOpt f (Tuple a (Just b)) = case f b of
+  Nothing -> Nothing
+  Just b' -> Just (Tuple a (Just b'))
+
+-- | Sharing-preserving bottom-up block traversal: returns `Nothing` with zero
+-- | AST allocations whenever neither children nor `f` modify any block.
+mapBlocksBottomUpOpt
+  :: Boolean -> (Array JsStmt -> Maybe (Array JsStmt)) -> Array JsStmt -> Maybe (Array JsStmt)
+mapBlocksBottomUpOpt applyTopLevel f stmts =
+  case mapArrayOpt descendStmt stmts of
+    Nothing -> if applyTopLevel then f stmts else Nothing
+    Just descended ->
+      if applyTopLevel then Just (fromMaybe descended (f descended))
+      else Just descended
+  where
+  descendBlock bs = case mapArrayOpt descendStmt bs of
+    Nothing -> f bs
+    Just bs' -> Just (fromMaybe bs' (f bs'))
+
+  descendStmt = case _ of
+    JsConst bs -> map JsConst (mapNeaOpt (mapTupleSndOpt descendExpr) bs)
+    JsLet bs -> map JsLet (mapNeaOpt (mapTupleMaybeSndOpt descendExpr) bs)
+    JsExprStmt e -> map JsExprStmt (descendExpr e)
+    JsReturn mb -> map JsReturn (mapMaybeOpt descendExpr mb)
+    JsIf c t el -> case descendExpr c, descendBlock t, descendBlock el of
+      Nothing, Nothing, Nothing -> Nothing
+      mc, mt, mel -> Just (JsIf (fromMaybe c mc) (fromMaybe t mt) (fromMaybe el mel))
+    JsWhile c b -> case descendExpr c, descendBlock b of
+      Nothing, Nothing -> Nothing
+      mc, mb -> Just (JsWhile (fromMaybe c mc) (fromMaybe b mb))
+    JsFor r ->
+      let
+        mi = descendExpr r.initExpr
+        me = mapMaybeOpt (mapTupleSndOpt descendExpr) r.endIdent
+        mc = descendExpr r.cond
+        ms = descendExpr r.step
+        mb = descendBlock r.body
+      in
+        case mi, me, mc, ms, mb of
+          Nothing, Nothing, Nothing, Nothing, Nothing -> Nothing
+          _, _, _, _, _ ->
+            Just
+              ( JsFor r
+                  { initExpr = fromMaybe r.initExpr mi
+                  , endIdent = fromMaybe r.endIdent me
+                  , cond = fromMaybe r.cond mc
+                  , step = fromMaybe r.step ms
+                  , body = fromMaybe r.body mb
+                  }
+              )
+    JsForIn r -> case descendExpr r.objExpr, descendBlock r.body of
+      Nothing, Nothing -> Nothing
+      mo, mb ->
+        Just (JsForIn r { objExpr = fromMaybe r.objExpr mo, body = fromMaybe r.body mb })
+    JsLabeled l b -> map (JsLabeled l) (descendBlock b)
+    _ -> Nothing
+
+  descendExpr = case _ of
+    JsRuntimeCall h args -> map (JsRuntimeCall h) (mapArrayOpt descendExpr args)
+    JsArray elems -> map JsArray (mapArrayOpt descendArr elems)
+    JsObject elems -> map JsObject (mapArrayOpt descendObj elems)
+    JsProp e p -> map (\e' -> JsProp e' p) (descendExpr e)
+    JsIndex a b -> case descendExpr a, descendExpr b of
+      Nothing, Nothing -> Nothing
+      ma, mb -> Just (JsIndex (fromMaybe a ma) (fromMaybe b mb))
+    JsCall fn args -> case descendExpr fn, mapArrayOpt descendArr args of
+      Nothing, Nothing -> Nothing
+      mfn, margs -> Just (JsCall (fromMaybe fn mfn) (fromMaybe args margs))
+    JsNew fn args -> case descendExpr fn, mapArrayOpt descendArr args of
+      Nothing, Nothing -> Nothing
+      mfn, margs -> Just (JsNew (fromMaybe fn mfn) (fromMaybe args margs))
+    JsArrow params body -> map (JsArrow params) (descendBlock body)
+    JsUnary op e -> map (JsUnary op) (descendExpr e)
+    JsBinary op a b -> case descendExpr a, descendExpr b of
+      Nothing, Nothing -> Nothing
+      ma, mb -> Just (JsBinary op (fromMaybe a ma) (fromMaybe b mb))
+    JsTernary c t el -> case descendExpr c, descendExpr t, descendExpr el of
+      Nothing, Nothing, Nothing -> Nothing
+      mc, mt, mel -> Just (JsTernary (fromMaybe c mc) (fromMaybe t mt) (fromMaybe el mel))
+    JsAssign a b -> case descendExpr a, descendExpr b of
+      Nothing, Nothing -> Nothing
+      ma, mb -> Just (JsAssign (fromMaybe a ma) (fromMaybe b mb))
+    JsSeq es -> map JsSeq (mapArrayOpt descendExpr es)
+    JsPure e -> map JsPure (descendExpr e)
+    JsComment l e -> map (JsComment l) (descendExpr e)
+    _ -> Nothing
+
+  descendArr = case _ of
+    JsArrayVal e -> map JsArrayVal (descendExpr e)
+    JsArraySpread e -> map JsArraySpread (descendExpr e)
+
+  descendObj = case _ of
+    JsObjProp k e -> map (JsObjProp k) (descendExpr e)
+    JsObjSpread e -> map JsObjSpread (descendExpr e)
+
 -- | Apply a statement-block rewrite bottom-up across all nested function bodies
 -- | and control-flow blocks (does NOT apply `f` to the top-level module list
 -- | itself unless requested via `applyTopLevel`).
@@ -372,6 +544,91 @@ mapBlocksBottomUp applyTopLevel f stmts =
   descendObj = case _ of
     JsObjProp k e -> JsObjProp k (descendExpr e)
     JsObjSpread e -> JsObjSpread (descendExpr e)
+
+-- | Sharing-preserving bottom-up expression rewrite across all statements and sub-expressions.
+mapExprsBottomUpOpt :: (JsExpr -> Maybe JsExpr) -> Array JsStmt -> Maybe (Array JsStmt)
+mapExprsBottomUpOpt f = mapArrayOpt goStmt
+  where
+  goStmt = case _ of
+    JsConst bs -> map JsConst (mapNeaOpt (mapTupleSndOpt goExpr) bs)
+    JsLet bs -> map JsLet (mapNeaOpt (mapTupleMaybeSndOpt goExpr) bs)
+    JsExprStmt e -> map JsExprStmt (goExpr e)
+    JsReturn mb -> map JsReturn (mapMaybeOpt goExpr mb)
+    JsIf c t el -> case goExpr c, mapArrayOpt goStmt t, mapArrayOpt goStmt el of
+      Nothing, Nothing, Nothing -> Nothing
+      mc, mt, mel -> Just (JsIf (fromMaybe c mc) (fromMaybe t mt) (fromMaybe el mel))
+    JsWhile c b -> case goExpr c, mapArrayOpt goStmt b of
+      Nothing, Nothing -> Nothing
+      mc, mb -> Just (JsWhile (fromMaybe c mc) (fromMaybe b mb))
+    JsFor r ->
+      let
+        mi = goExpr r.initExpr
+        me = mapMaybeOpt (mapTupleSndOpt goExpr) r.endIdent
+        mc = goExpr r.cond
+        ms = goExpr r.step
+        mb = mapArrayOpt goStmt r.body
+      in
+        case mi, me, mc, ms, mb of
+          Nothing, Nothing, Nothing, Nothing, Nothing -> Nothing
+          _, _, _, _, _ ->
+            Just
+              ( JsFor r
+                  { initExpr = fromMaybe r.initExpr mi
+                  , endIdent = fromMaybe r.endIdent me
+                  , cond = fromMaybe r.cond mc
+                  , step = fromMaybe r.step ms
+                  , body = fromMaybe r.body mb
+                  }
+              )
+    JsForIn r -> case goExpr r.objExpr, mapArrayOpt goStmt r.body of
+      Nothing, Nothing -> Nothing
+      mo, mb -> Just (JsForIn r { objExpr = fromMaybe r.objExpr mo, body = fromMaybe r.body mb })
+    JsLabeled l b -> map (JsLabeled l) (mapArrayOpt goStmt b)
+    _ -> Nothing
+
+  goExpr expr =
+    let
+      mInner = case expr of
+        JsRuntimeCall h args -> map (JsRuntimeCall h) (mapArrayOpt goExpr args)
+        JsArray elems -> map JsArray (mapArrayOpt goArr elems)
+        JsObject elems -> map JsObject (mapArrayOpt goObj elems)
+        JsProp e p -> map (\e' -> JsProp e' p) (goExpr e)
+        JsIndex a b -> case goExpr a, goExpr b of
+          Nothing, Nothing -> Nothing
+          ma, mb -> Just (JsIndex (fromMaybe a ma) (fromMaybe b mb))
+        JsCall fn args -> case goExpr fn, mapArrayOpt goArr args of
+          Nothing, Nothing -> Nothing
+          mfn, margs -> Just (JsCall (fromMaybe fn mfn) (fromMaybe args margs))
+        JsNew fn args -> case goExpr fn, mapArrayOpt goArr args of
+          Nothing, Nothing -> Nothing
+          mfn, margs -> Just (JsNew (fromMaybe fn mfn) (fromMaybe args margs))
+        JsArrow params body -> map (JsArrow params) (mapArrayOpt goStmt body)
+        JsUnary op e -> map (JsUnary op) (goExpr e)
+        JsBinary op a b -> case goExpr a, goExpr b of
+          Nothing, Nothing -> Nothing
+          ma, mb -> Just (JsBinary op (fromMaybe a ma) (fromMaybe b mb))
+        JsTernary c t el -> case goExpr c, goExpr t, goExpr el of
+          Nothing, Nothing, Nothing -> Nothing
+          mc, mt, mel -> Just (JsTernary (fromMaybe c mc) (fromMaybe t mt) (fromMaybe el mel))
+        JsAssign a b -> case goExpr a, goExpr b of
+          Nothing, Nothing -> Nothing
+          ma, mb -> Just (JsAssign (fromMaybe a ma) (fromMaybe b mb))
+        JsSeq es -> map JsSeq (mapArrayOpt goExpr es)
+        JsPure e -> map JsPure (goExpr e)
+        JsComment l e -> map (JsComment l) (goExpr e)
+        _ -> Nothing
+    in
+      case mInner of
+        Nothing -> f expr
+        Just inner' -> Just (fromMaybe inner' (f inner'))
+
+  goArr = case _ of
+    JsArrayVal e -> map JsArrayVal (goExpr e)
+    JsArraySpread e -> map JsArraySpread (goExpr e)
+
+  goObj = case _ of
+    JsObjProp k e -> map (JsObjProp k) (goExpr e)
+    JsObjSpread e -> map JsObjSpread (goExpr e)
 
 -- | Apply an expression rewrite bottom-up across all statements and sub-expressions.
 mapExprsBottomUp :: (JsExpr -> JsExpr) -> Array JsStmt -> Array JsStmt

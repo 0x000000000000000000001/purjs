@@ -24,7 +24,7 @@ fn created_dirs() -> &'static RwLock<FxHashSet<String>> {
 
 fn ensure_cache_dir(dir: &Path) -> std::io::Result<()> {
     let key = dir.to_string_lossy();
-    if created_dirs().read().unwrap().contains(key.as_ref()) {
+    if created_dirs().read().unwrap().contains(key.as_ref()) && dir.is_dir() {
         return Ok(());
     }
     fs::create_dir_all(dir)?;

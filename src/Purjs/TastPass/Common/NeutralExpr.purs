@@ -2,6 +2,7 @@
 module Purjs.TastPass.Common.NeutralExpr
   ( Binder
   , LetFrame
+  , appSpineHead
   , bounded
   , collectFlatApps
   , distinct
@@ -194,6 +195,11 @@ peelOuterTyped e = Tuple [] e
 
 rewrapOuterTyped :: Array ExprType -> NeutralExpr -> NeutralExpr
 rewrapOuterTyped tys e = foldr (\ty acc -> NeutralExpr (Typed ty acc)) e tys
+
+appSpineHead :: NeutralExpr -> NeutralExpr
+appSpineHead e = case peel e of
+  App fn _ -> appSpineHead fn
+  _ -> e
 
 collectFlatApps :: NeutralExpr -> Tuple NeutralExpr (Array NeutralExpr)
 collectFlatApps e = case peel e of

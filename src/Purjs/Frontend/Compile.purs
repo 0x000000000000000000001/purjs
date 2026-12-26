@@ -31,6 +31,7 @@ import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.Scope (FrontendConfig) as ReExport
 import Purjs.Frontend.Scope
   ( FrontendConfig
+  , SpagoProject
   , baseCompileOptions
   , buildScopePaths
   , compileWithFastScopeEffect
@@ -43,6 +44,8 @@ import PureScript.Backend.Optimizer.CoreFn.Sort (sortModules)
 type FrontendResult =
   { modules :: List (Module Ann)
   , moduleEntries :: Array Mu.ModuleManifestEntry
+  , warmCache :: Maybe Mu.WarmMuCache
+  , spagoProject :: SpagoProject
   }
 
 type LazyFrontendResult =
@@ -51,6 +54,8 @@ type LazyFrontendResult =
   , compiledMap :: Map String (Module Ann)
   , materializeKeys :: Array String -> Aff (Map String (Module Ann))
   , materializeOne :: String -> Effect (Either String (Module Ann))
+  , warmCache :: Maybe Mu.WarmMuCache
+  , spagoProject :: SpagoProject
   }
 
 -- | Run `mu` and eagerly materialize all reachable modules (used when backend
@@ -66,6 +71,8 @@ runMuFrontend config = do
   pure
     { modules: sortModules (List.fromFoldable orderedMods)
     , moduleEntries: lazy.moduleEntries
+    , warmCache: lazy.warmCache
+    , spagoProject: lazy.spagoProject
     }
 
 -- | Run `mu` with fast-scope discovery and return compiled modules plus lazy
@@ -120,6 +127,8 @@ runMuFrontendLazy config = do
     , compiledMap
     , materializeKeys: mat.materializeKeys
     , materializeOne: mat.materializeOne
+    , warmCache: res.warmCache
+    , spagoProject: runCtx.proj
     }
 
 makeMaterializer

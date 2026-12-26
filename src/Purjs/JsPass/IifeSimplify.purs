@@ -10,6 +10,7 @@
 -- |    the enclosing function (eliminating per-call closures on TCO loops).
 module Purjs.JsPass.IifeSimplify
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -17,7 +18,7 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -38,8 +39,8 @@ import Purjs.JsPass.AstUtil
   , localRefsInExpr
   , localRefsInStmt
   , localRefsInStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   , substExpr
   , substStmts
   )
@@ -54,29 +55,41 @@ import Purjs.JsPass.Scope
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp simplifyIifeExpr <<< mapBlocksBottomUp false flattenBlock <<< BetaReduce.run
+run stmts = fromMaybe stmts (runOpt stmts)
 
-simplifyIifeExpr :: JsExpr -> JsExpr
-simplifyIifeExpr = case _ of
-  JsBinary op a b -> foldBinary op a b
-  JsTernary (JsBool true) t _ -> t
-  JsTernary (JsBool false) _ f -> f
-  JsCall (JsArrow [] body) [] ->
-    case stmtsToExpr body of
-      Just e -> e
-      Nothing -> JsCall (JsArrow [] body) []
-  other -> other
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts =
+  let
+    m1 = BetaReduce.runOpt stmts
+    s1 = fromMaybe stmts m1
+    m2 = mapBlocksBottomUpOpt false flattenBlockOpt s1
+    s2 = fromMaybe s1 m2
+    m3 = mapExprsBottomUpOpt simplifyIifeExprOpt s2
+  in
+    case m1, m2, m3 of
+      Nothing, Nothing, Nothing -> Nothing
+      _, _, Just s3 -> Just s3
+      _, Just s2', Nothing -> Just s2'
+      Just s1', Nothing, Nothing -> Just s1'
 
-foldBinary :: JsBinaryOp -> JsExpr -> JsExpr -> JsExpr
-foldBinary op a b = case op of
-  JsNotEq | isNothingExpr a && isNothingExpr b -> JsBool false
-  JsEq | isNothingExpr a && isNothingExpr b -> JsBool true
+simplifyIifeExprOpt :: JsExpr -> Maybe JsExpr
+simplifyIifeExprOpt = case _ of
+  JsBinary op a b -> foldBinaryOpt op a b
+  JsTernary (JsBool true) t _ -> Just t
+  JsTernary (JsBool false) _ f -> Just f
+  JsCall (JsArrow [] body) [] -> stmtsToExpr body
+  _ -> Nothing
+
+foldBinaryOpt :: JsBinaryOp -> JsExpr -> JsExpr -> Maybe JsExpr
+foldBinaryOpt op a b = case op of
+  JsNotEq | isNothingExpr a && isNothingExpr b -> Just (JsBool false)
+  JsEq | isNothingExpr a && isNothingExpr b -> Just (JsBool true)
   JsAdd -> case a, b of
-    JsString s1, JsString s2 -> JsString (s1 <> s2)
-    JsString s1, JsBinary JsAdd (JsString s2) x -> JsBinary JsAdd (JsString (s1 <> s2)) x
-    JsBinary JsAdd x (JsString s1), JsString s2 -> JsBinary JsAdd x (JsString (s1 <> s2))
-    _, _ -> JsBinary JsAdd a b
-  _ -> JsBinary op a b
+    JsString s1, JsString s2 -> Just (JsString (s1 <> s2))
+    JsString s1, JsBinary JsAdd (JsString s2) x -> Just (JsBinary JsAdd (JsString (s1 <> s2)) x)
+    JsBinary JsAdd x (JsString s1), JsString s2 -> Just (JsBinary JsAdd x (JsString (s1 <> s2)))
+    _, _ -> Nothing
+  _ -> Nothing
 
 isNothingExpr :: JsExpr -> Boolean
 isNothingExpr = case _ of
@@ -110,20 +123,24 @@ stmtsToExpr stmts = case Array.uncons stmts of
     Just (JsTernary cond t f)
   _ -> Nothing
 
-flattenBlock :: Array JsStmt -> Array JsStmt
-flattenBlock stmts
-  | not (hasFlattenableIife stmts) = inlineTailLocalCalls stmts
+flattenBlockOpt :: Array JsStmt -> Maybe (Array JsStmt)
+flattenBlockOpt stmts
+  | not (hasFlattenableIife stmts) = inlineTailLocalCallsOpt stmts
   | otherwise =
       let
         initDecls = declaredInStmts stmts
+        stmtRefs = map localRefsInStmt stmts
+        Tuple allRefs suffixRefs = buildSuffixRefs stmtRefs
         initUsed = Set.union initDecls
-          (Set.union (allDeclaredInStmts stmts) (localRefsInStmts stmts))
-        suffixRefs = buildSuffixRefs (map localRefsInStmt stmts)
-        res = foldlWithIndex (flattenStep suffixRefs)
-          { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] }
+          (Set.union (allDeclaredInStmts stmts) allRefs)
+        Tuple changed res = foldlWithIndex (flattenStep stmtRefs suffixRefs)
+          (Tuple false { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] })
           stmts
       in
-        inlineTailLocalCalls res.out
+        if changed then
+          Just (fromMaybe res.out (inlineTailLocalCallsOpt res.out))
+        else
+          inlineTailLocalCallsOpt stmts
 
 hasFlattenableIife :: Array JsStmt -> Boolean
 hasFlattenableIife = Array.any case _ of
@@ -140,18 +157,18 @@ hasFlattenableIife = Array.any case _ of
     JsUnary _ (JsCall (JsArrow [] _) []) -> true
     _ -> false
 
-buildSuffixRefs :: Array (Set.Set JsIdent) -> Array (Set.Set JsIdent)
+buildSuffixRefs :: Array (Set.Set JsIdent) -> Tuple (Set.Set JsIdent) (Array (Set.Set JsIdent))
 buildSuffixRefs refs = go (Array.length refs - 1) [] Set.empty
   where
-  go ix acc cur
-    | ix < 0 = acc
+  go ix revAcc cur
+    | ix < 0 = Tuple cur (Array.reverse revAcc)
     | otherwise =
         let
           r = case Array.index refs ix of
             Just s -> s
             Nothing -> Set.empty
         in
-          go (ix - 1) (Array.cons cur acc) (Set.union r cur)
+          go (ix - 1) (Array.snoc revAcc cur) (Set.union r cur)
 
 foldlWithIndex :: forall a b. (Int -> b -> a -> b) -> b -> Array a -> b
 foldlWithIndex f z = _.acc <<< foldl (\st el -> { ix: st.ix + 1, acc: f st.ix st.acc el })
@@ -198,16 +215,25 @@ spliceInitIntoAcc extraForb extraUsed acc init retExpr mkFinal =
     , out: acc.out <> emitted
     }
 
-emitPlain :: FlattenAcc -> JsStmt -> FlattenAcc
-emitPlain acc stmt =
+emitPlain :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> FlattenAcc
+emitPlain stmtRef acc stmt =
   acc
-    { prefixRefs = Set.union acc.prefixRefs (localRefsInStmt stmt)
+    { prefixRefs = Set.union acc.prefixRefs stmtRef
     , out = Array.snoc acc.out stmt
     }
 
-flattenStep :: Array (Set.Set JsIdent) -> Int -> FlattenAcc -> JsStmt -> FlattenAcc
-flattenStep suffixRefs ix acc stmt =
+flattenStep
+  :: Array (Set.Set JsIdent)
+  -> Array (Set.Set JsIdent)
+  -> Int
+  -> Tuple Boolean FlattenAcc
+  -> JsStmt
+  -> Tuple Boolean FlattenAcc
+flattenStep stmtRefs suffixRefs ix (Tuple ch acc) stmt =
   let
+    curRef = case Array.index stmtRefs ix of
+      Just s -> s
+      Nothing -> Set.empty
     suf = case Array.index suffixRefs ix of
       Just s -> s
       Nothing -> Set.empty
@@ -216,26 +242,33 @@ flattenStep suffixRefs ix acc stmt =
   in
     case stmt of
       JsReturn (Just retExpr) ->
-        flattenReturnStep otherRefs baseForb acc stmt retExpr
+        flattenReturnStep ch curRef otherRefs baseForb acc stmt retExpr
       JsExprStmt (JsAssign lhs@(JsVar (Qualified Nothing lhsId)) (JsCall (JsArrow [] body) [])) ->
         case rewriteReturnsToAssign lhs body of
           Just rewritten | not (Set.member lhsId (allDeclaredInStmts rewritten)) ->
-            spliceIntoAcc (Set.insert lhsId baseForb) acc rewritten
-          _ -> emitPlain acc stmt
+            Tuple true (spliceIntoAcc (Set.insert lhsId baseForb) acc rewritten)
+          _ -> Tuple ch (emitPlain curRef acc stmt)
       JsExprStmt (JsCall (JsArrow [] body) []) ->
         case stripVoidReturn body of
-          Just stripped -> spliceIntoAcc baseForb acc stripped
-          Nothing -> emitPlain acc stmt
+          Just stripped -> Tuple true (spliceIntoAcc baseForb acc stripped)
+          Nothing -> Tuple ch (emitPlain curRef acc stmt)
       JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs ->
-        flattenConstStep otherRefs acc stmt id rhs
+        flattenConstStep ch curRef otherRefs acc stmt id rhs
       _ ->
-        emitPlain acc stmt
+        Tuple ch (emitPlain curRef acc stmt)
 
 flattenReturnStep
-  :: Set.Set JsIdent -> Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsExpr -> FlattenAcc
-flattenReturnStep otherRefs baseForb acc stmt = case _ of
+  :: Boolean
+  -> Set.Set JsIdent
+  -> Set.Set JsIdent
+  -> Set.Set JsIdent
+  -> FlattenAcc
+  -> JsStmt
+  -> JsExpr
+  -> Tuple Boolean FlattenAcc
+flattenReturnStep ch curRef otherRefs baseForb acc stmt = case _ of
   JsCall (JsArrow [] body) [] ->
-    spliceIntoAcc baseForb acc body
+    Tuple true (spliceIntoAcc baseForb acc body)
   JsBinary op (JsCall (JsArrow [] body) []) rhs
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init)
@@ -243,8 +276,10 @@ flattenReturnStep otherRefs baseForb acc stmt = case _ of
         let
           r = localRefsInExpr rhs
         in
-          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
-            (\e -> JsReturn (Just (JsBinary op e rhs)))
+          Tuple true
+            ( spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+                (\e -> JsReturn (Just (JsBinary op e rhs)))
+            )
   JsBinary op lhs (JsCall (JsArrow [] body) [])
     | op /= JsAnd && op /= JsOr
     , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
@@ -253,23 +288,37 @@ flattenReturnStep otherRefs baseForb acc stmt = case _ of
         let
           r = localRefsInExpr lhs
         in
-          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
-            (\e -> JsReturn (Just (JsBinary op lhs e)))
+          Tuple true
+            ( spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+                (\e -> JsReturn (Just (JsBinary op lhs e)))
+            )
   JsUnary op (JsCall (JsArrow [] body) [])
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init) ->
-        spliceInitIntoAcc otherRefs Set.empty acc init retExpr
-          (\e -> JsReturn (Just (JsUnary op e)))
+        Tuple true
+          ( spliceInitIntoAcc otherRefs Set.empty acc init retExpr
+              (\e -> JsReturn (Just (JsUnary op e)))
+          )
   _ ->
-    emitPlain acc stmt
+    Tuple ch (emitPlain curRef acc stmt)
 
-flattenConstStep :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsIdent -> JsExpr -> FlattenAcc
-flattenConstStep otherRefs acc stmt id = case _ of
+flattenConstStep
+  :: Boolean
+  -> Set.Set JsIdent
+  -> Set.Set JsIdent
+  -> FlattenAcc
+  -> JsStmt
+  -> JsIdent
+  -> JsExpr
+  -> Tuple Boolean FlattenAcc
+flattenConstStep ch curRef otherRefs acc stmt id = case _ of
   JsCall (JsArrow [] body) []
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init) ->
-        spliceInitIntoAcc (Set.insert id otherRefs) (Set.singleton id) acc init retExpr
-          (\e -> JsConst (NonEmptyArray.singleton (Tuple id e)))
+        Tuple true
+          ( spliceInitIntoAcc (Set.insert id otherRefs) (Set.singleton id) acc init retExpr
+              (\e -> JsConst (NonEmptyArray.singleton (Tuple id e)))
+          )
   JsBinary op (JsCall (JsArrow [] body) []) rhs
     | Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
     , not (hasReturnInStmts init)
@@ -277,8 +326,10 @@ flattenConstStep otherRefs acc stmt id = case _ of
         let
           r = Set.insert id (localRefsInExpr rhs)
         in
-          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
-            (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op e rhs))))
+          Tuple true
+            ( spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+                (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op e rhs))))
+            )
   JsBinary op lhs (JsCall (JsArrow [] body) [])
     | op /= JsAnd && op /= JsOr
     , Just { init, last: JsReturn (Just retExpr) } <- Array.unsnoc body
@@ -287,20 +338,22 @@ flattenConstStep otherRefs acc stmt id = case _ of
         let
           r = Set.insert id (localRefsInExpr lhs)
         in
-          spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
-            (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs e))))
+          Tuple true
+            ( spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
+                (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs e))))
+            )
   _ ->
-    emitPlain acc stmt
+    Tuple ch (emitPlain curRef acc stmt)
 
 -- | Inline `const fn = (p1, ...) => { <non-recursive body> }; return fn(a1, ...);`
 -- | when `fn` is defined immediately before its sole tail call (typical result
 -- | after TCO converts a local `go` into a `while (true)` loop).
-inlineTailLocalCalls :: Array JsStmt -> Array JsStmt
-inlineTailLocalCalls stmts =
+inlineTailLocalCallsOpt :: Array JsStmt -> Maybe (Array JsStmt)
+inlineTailLocalCallsOpt stmts =
   let
     n = Array.length stmts
   in
-    if n < 2 then stmts
+    if n < 2 then Nothing
     else case Array.index stmts (n - 2), Array.index stmts (n - 1) of
       Just (JsConst bs), Just (JsReturn (Just (JsCall (JsVar (Qualified Nothing callId)) args)))
         | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs
@@ -312,7 +365,7 @@ inlineTailLocalCalls stmts =
               prefix = Array.take (n - 2) stmts
               argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
             in
-              if countLocalRefsStmts fnId prefix > 0 || Set.member fnId argRefs then stmts
+              if countLocalRefsStmts fnId prefix > 0 || Set.member fnId argRefs then Nothing
               else
                 let
                   outerDecls = Set.unions
@@ -326,8 +379,8 @@ inlineTailLocalCalls stmts =
                     , Set.fromFoldable params
                     ]
                 in
-                  prefix <> bindTailParams outerDecls outerUsed params argExprs body
-      _, _ -> stmts
+                  Just (prefix <> bindTailParams outerDecls outerUsed params argExprs body)
+      _, _ -> Nothing
 
 bindTailParams
   :: Set JsIdent -> Set JsIdent -> Array JsIdent -> Array JsExpr -> Array JsStmt -> Array JsStmt

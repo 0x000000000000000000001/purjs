@@ -8,6 +8,7 @@
 -- | 3. Strips redundant trailing `continue;` at the end of `while` / `for` bodies.
 module Purjs.JsPass.LoopClean
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -16,7 +17,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -25,22 +26,26 @@ import Purjs.JsPass.AstUtil
   ( endsWithControlTransfer
   , isPureExpr
   , localRefsInExpr
-  , mapBlocksBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = map cleanTopStmt
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapArrayOpt cleanTopStmtOpt stmts
   where
-  cleanTopStmt stmt
-    | not (stmtNeedsClean stmt) = stmt
+  cleanTopStmtOpt stmt
+    | not (stmtNeedsClean stmt) = Nothing
     | otherwise =
         let
           mutated = mutatedVarsInStmts [ stmt ]
         in
-          case mapBlocksBottomUp false (cleanBlock mutated) [ stmt ] of
-            [ s' ] -> s'
-            _ -> stmt
+          case mapBlocksBottomUpOpt false (cleanBlockOpt mutated) [ stmt ] of
+            Just [ s' ] -> Just s'
+            _ -> Nothing
 
 stmtNeedsClean :: JsStmt -> Boolean
 stmtNeedsClean = case _ of
@@ -86,18 +91,26 @@ stmtNeedsClean = case _ of
     JsObjProp _ e -> e
     JsObjSpread e -> e
 
-cleanBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
-cleanBlock mutated stmts =
+cleanBlockOpt :: Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+cleanBlockOpt mutated stmts =
   let
-    folded =
-      if Array.any needsGuardFold stmts then foldKnownGuards mutated Map.empty stmts
-      else stmts
-    pruned =
-      if Array.length folded <= 1 then folded
-      else trimDeadAfterTransfer folded
+    mFolded =
+      if Array.any needsGuardFold stmts then foldKnownGuardsOpt mutated Map.empty stmts
+      else Nothing
+    s1 = fromMaybe stmts mFolded
+    mPruned =
+      if Array.length s1 <= 1 then Nothing
+      else trimDeadAfterTransferOpt s1
+    s2 = fromMaybe s1 mPruned
+    mLooped =
+      if Array.any isLoopStmt s2 then mapArrayOpt cleanLoopStmtOpt s2
+      else Nothing
   in
-    if Array.any isLoopStmt pruned then map cleanLoopStmt pruned
-    else pruned
+    case mFolded, mPruned, mLooped of
+      Nothing, Nothing, Nothing -> Nothing
+      _, _, Just s3 -> Just s3
+      _, Just s2', Nothing -> Just s2'
+      Just s1', Nothing, Nothing -> Just s1'
   where
   needsGuardFold = case _ of
     JsIf _ _ _ -> true
@@ -120,20 +133,24 @@ type GuardState =
   , out :: Array JsStmt
   }
 
-foldKnownGuards :: Set JsIdent -> Map.Map JsIdent Int -> Array JsStmt -> Array JsStmt
-foldKnownGuards mutated initTags stmts =
-  ( foldl step
-      { constInts: Map.empty, knownTags: initTags, knownEq: [], knownNotEq: [], out: [] }
+foldKnownGuardsOpt :: Set JsIdent -> Map.Map JsIdent Int -> Array JsStmt -> Maybe (Array JsStmt)
+foldKnownGuardsOpt mutated initTags stmts =
+  let
+    Tuple changed finalSt = foldl step
+      ( Tuple false
+          { constInts: Map.empty, knownTags: initTags, knownEq: [], knownNotEq: [], out: [] }
+      )
       stmts
-  ).out
+  in
+    if changed then Just finalSt.out else Nothing
   where
   isImmutablePure e =
     isPureExpr e && Set.isEmpty (Set.intersection mutated (localRefsInExpr e))
 
-  step acc stmt = case stmt of
+  step (Tuple ch acc) stmt = case stmt of
     JsConst bs
       | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs ->
-          acc { out = Array.snoc acc.out (JsExprStmt (JsRuntimeCall "fail" [])) }
+          Tuple true (acc { out = Array.snoc acc.out (JsExprStmt (JsRuntimeCall "fail" [])) })
       | otherwise ->
           let
             arr = NonEmptyArray.toArray bs
@@ -146,26 +163,30 @@ foldKnownGuards mutated initTags stmts =
               arr
             nextTags = foldl (\m (Tuple id _) -> Map.delete id m) acc.knownTags arr
           in
-            acc { constInts = nextInts, knownTags = nextTags, out = Array.snoc acc.out stmt }
+            Tuple ch
+              (acc { constInts = nextInts, knownTags = nextTags, out = Array.snoc acc.out stmt })
     JsIf cond thenBody elseBody -> case evalKnownCond acc cond of
-      Just true -> acc { out = acc.out <> thenBody }
-      Just false -> acc { out = acc.out <> elseBody }
+      Just true -> Tuple true (acc { out = acc.out <> thenBody })
+      Just false -> Tuple true (acc { out = acc.out <> elseBody })
       Nothing ->
         let
           thenTags = refineTagsFromCond mutated acc.knownTags cond
-          thenBody' =
-            if Map.isEmpty thenTags then thenBody else foldKnownGuards mutated thenTags thenBody
+          Tuple ch' thenBody' =
+            if Map.isEmpty thenTags then Tuple ch thenBody
+            else case foldKnownGuardsOpt mutated thenTags thenBody of
+              Just tb' -> Tuple true tb'
+              Nothing -> Tuple ch thenBody
           acc' = acc { out = Array.snoc acc.out (JsIf cond thenBody' elseBody) }
         in
           if Array.null elseBody && endsWithControlTransfer thenBody' then
             case cond of
               JsBinary JsEq a b | isImmutablePure a && isImmutablePure b ->
-                acc' { knownNotEq = Array.snoc acc'.knownNotEq (Tuple a b) }
+                Tuple ch' (acc' { knownNotEq = Array.snoc acc'.knownNotEq (Tuple a b) })
               JsBinary JsNotEq a b | isImmutablePure a && isImmutablePure b ->
-                acc' { knownEq = Array.snoc acc'.knownEq (Tuple a b) }
-              _ -> acc'
-          else acc'
-    _ -> acc { out = Array.snoc acc.out stmt }
+                Tuple ch' (acc' { knownEq = Array.snoc acc'.knownEq (Tuple a b) })
+              _ -> Tuple ch' acc'
+          else Tuple ch' acc'
+    _ -> Tuple ch (acc { out = Array.snoc acc.out stmt })
 
 evalKnownCond :: GuardState -> JsExpr -> Maybe Boolean
 evalKnownCond acc = case _ of
@@ -195,65 +216,69 @@ refineTagsFromCond mutated cur = case _ of
   _ -> cur
 
 mutatedVarsInStmts :: Array JsStmt -> Set JsIdent
-mutatedVarsInStmts = foldl (\acc s -> Set.union acc (mutatedInStmt s)) Set.empty
+mutatedVarsInStmts stmts = addMutStmts Set.empty stmts
   where
-  mutatedInStmt = case _ of
-    JsConst bs -> foldl (\a (Tuple _ e) -> Set.union a (mutatedInExpr e)) Set.empty bs
+  addMutStmts acc xs = foldl addMutStmt acc xs
+
+  addMutStmt acc = case _ of
+    JsConst bs -> foldl (\a (Tuple _ e) -> addMutExpr a e) acc bs
     JsLet bs ->
       foldl
         ( \a (Tuple id mb) ->
-            Set.insert id
-              ( case mb of
-                  Nothing -> a
-                  Just e -> Set.union a (mutatedInExpr e)
-              )
+            let
+              a1 = if Set.member id a then a else Set.insert id a
+            in
+              case mb of
+                Nothing -> a1
+                Just e -> addMutExpr a1 e
         )
-        Set.empty
+        acc
         bs
-    JsExprStmt e -> mutatedInExpr e
-    JsReturn Nothing -> Set.empty
-    JsReturn (Just e) -> mutatedInExpr e
-    JsIf c t f ->
-      Set.union (mutatedInExpr c) (Set.union (mutatedVarsInStmts t) (mutatedVarsInStmts f))
-    JsWhile c b -> Set.union (mutatedInExpr c) (mutatedVarsInStmts b)
+    JsExprStmt e -> addMutExpr acc e
+    JsReturn Nothing -> acc
+    JsReturn (Just e) -> addMutExpr acc e
+    JsIf c t f -> addMutStmts (addMutStmts (addMutExpr acc c) t) f
+    JsWhile c b -> addMutStmts (addMutExpr acc c) b
     JsFor r ->
-      Set.insert r.initIdent
-        ( Set.union (mutatedInExpr r.initExpr)
-            ( Set.union (mutatedInExpr r.cond)
-                (Set.union (mutatedInExpr r.step) (mutatedVarsInStmts r.body))
-            )
-        )
+      let
+        a0 = if Set.member r.initIdent acc then acc else Set.insert r.initIdent acc
+      in
+        addMutStmts (addMutExpr (addMutExpr (addMutExpr a0 r.initExpr) r.cond) r.step) r.body
     JsForIn r ->
-      Set.insert r.keyIdent (Set.union (mutatedInExpr r.objExpr) (mutatedVarsInStmts r.body))
-    JsLabeled _ b -> mutatedVarsInStmts b
-    _ -> Set.empty
+      let
+        a0 = if Set.member r.keyIdent acc then acc else Set.insert r.keyIdent acc
+      in
+        addMutStmts (addMutExpr a0 r.objExpr) r.body
+    JsLabeled _ b -> addMutStmts acc b
+    _ -> acc
 
-  mutatedInExpr = case _ of
-    JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedInExpr rhs)
-    JsAssign lhs rhs -> Set.union (mutatedInExpr lhs) (mutatedInExpr rhs)
-    JsRuntimeCall _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
-    JsArray elems -> foldl (\a el -> Set.union a (mutArr el)) Set.empty elems
-    JsObject elems -> foldl (\a el -> Set.union a (mutObj el)) Set.empty elems
-    JsProp e _ -> mutatedInExpr e
-    JsIndex a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsCall fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsNew fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsArrow _ body -> mutatedVarsInStmts body
-    JsUnary _ e -> mutatedInExpr e
-    JsBinary _ a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsTernary c t f -> Set.union (mutatedInExpr c) (Set.union (mutatedInExpr t) (mutatedInExpr f))
-    JsSeq es -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty es
-    JsPure e -> mutatedInExpr e
-    JsComment _ e -> mutatedInExpr e
-    _ -> Set.empty
+  addMutExpr acc = case _ of
+    JsAssign (JsVar (Qualified Nothing id)) rhs ->
+      addMutExpr (if Set.member id acc then acc else Set.insert id acc) rhs
+    JsAssign lhs rhs -> addMutExpr (addMutExpr acc lhs) rhs
+    JsRuntimeCall _ args -> foldl addMutExpr acc args
+    JsArray elems -> foldl mutArr acc elems
+    JsObject elems -> foldl mutObj acc elems
+    JsProp e _ -> addMutExpr acc e
+    JsIndex a b -> addMutExpr (addMutExpr acc a) b
+    JsCall fn args -> foldl mutArr (addMutExpr acc fn) args
+    JsNew fn args -> foldl mutArr (addMutExpr acc fn) args
+    JsArrow _ body -> addMutStmts acc body
+    JsUnary _ e -> addMutExpr acc e
+    JsBinary _ a b -> addMutExpr (addMutExpr acc a) b
+    JsTernary c t f -> addMutExpr (addMutExpr (addMutExpr acc c) t) f
+    JsSeq es -> foldl addMutExpr acc es
+    JsPure e -> addMutExpr acc e
+    JsComment _ e -> addMutExpr acc e
+    _ -> acc
 
-  mutArr = case _ of
-    JsArrayVal e -> mutatedInExpr e
-    JsArraySpread e -> mutatedInExpr e
+  mutArr a = case _ of
+    JsArrayVal e -> addMutExpr a e
+    JsArraySpread e -> addMutExpr a e
 
-  mutObj = case _ of
-    JsObjProp _ e -> mutatedInExpr e
-    JsObjSpread e -> mutatedInExpr e
+  mutObj a = case _ of
+    JsObjProp _ e -> addMutExpr a e
+    JsObjSpread e -> addMutExpr a e
 
 extractInt :: JsExpr -> Maybe Int
 extractInt = case _ of
@@ -261,32 +286,34 @@ extractInt = case _ of
   JsComment _ (JsInt n) -> Just n
   _ -> Nothing
 
-trimDeadAfterTransfer :: Array JsStmt -> Array JsStmt
-trimDeadAfterTransfer stmts = (foldl step { dead: false, out: [] } stmts).out
-  where
-  step acc stmt
-    | acc.dead = acc
-    | otherwise =
-        let
-          out' = Array.snoc acc.out stmt
-          isTerminal = endsWithControlTransfer [ stmt ]
-        in
-          { dead: isTerminal, out: out' }
+trimDeadAfterTransferOpt :: Array JsStmt -> Maybe (Array JsStmt)
+trimDeadAfterTransferOpt stmts =
+  let
+    n = Array.length stmts
+    scan i
+      | i + 1 >= n = Nothing
+      | otherwise = case Array.index stmts i of
+          Just s | endsWithControlTransfer [ s ] -> Just (Array.take (i + 1) stmts)
+          _ -> scan (i + 1)
+  in
+    scan 0
 
-cleanLoopStmt :: JsStmt -> JsStmt
-cleanLoopStmt = case _ of
-  JsWhile c b -> JsWhile c (stripTrailingContinue b)
-  JsFor r -> JsFor r { body = stripTrailingContinue r.body }
-  JsForIn r -> JsForIn r { body = stripTrailingContinue r.body }
-  other -> other
+cleanLoopStmtOpt :: JsStmt -> Maybe JsStmt
+cleanLoopStmtOpt = case _ of
+  JsWhile c b -> map (JsWhile c) (stripTrailingContinueOpt b)
+  JsFor r -> map (\b' -> JsFor r { body = b' }) (stripTrailingContinueOpt r.body)
+  JsForIn r -> map (\b' -> JsForIn r { body = b' }) (stripTrailingContinueOpt r.body)
+  _ -> Nothing
 
-stripTrailingContinue :: Array JsStmt -> Array JsStmt
-stripTrailingContinue stmts = case Array.unsnoc stmts of
-  Just { init, last: JsContinue } -> init
+stripTrailingContinueOpt :: Array JsStmt -> Maybe (Array JsStmt)
+stripTrailingContinueOpt stmts = case Array.unsnoc stmts of
+  Just { init, last: JsContinue } -> Just init
   Just { init, last: JsIf c t f } ->
     let
-      t' = stripTrailingContinue t
-      f' = if Array.null f then [] else stripTrailingContinue f
+      mt = stripTrailingContinueOpt t
+      mf = if Array.null f then Nothing else stripTrailingContinueOpt f
     in
-      Array.snoc init (JsIf c t' f')
-  _ -> stmts
+      case mt, mf of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Array.snoc init (JsIf c (fromMaybe t mt) (fromMaybe f mf)))
+  _ -> Nothing

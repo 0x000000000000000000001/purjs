@@ -53,6 +53,9 @@ type Options =
   , jsonErrors :: Boolean
   , rewriteLimit :: Int
   , noCache :: Boolean
+  , daemon :: Boolean
+  , noDaemon :: Boolean
+  , daemonSocket :: Maybe String
   , verbose :: Boolean
   , quiet :: Boolean
   }
@@ -82,6 +85,9 @@ defaultOptions =
   , jsonErrors: false
   , rewriteLimit: Budget.defaultRewriteLimit
   , noCache: false
+  , daemon: false
+  , noDaemon: false
+  , daemonSocket: Nothing
   , verbose: false
   , quiet: false
   }
@@ -102,6 +108,10 @@ parseOptions args = do
   parsed <- go 0 defaultOptions
   when (parsed.devMode && parsed.releaseFlag) $
     Left "--dev and --release are mutually exclusive"
+  when (parsed.daemon && parsed.noDaemon) $
+    Left "--daemon and --no-daemon are mutually exclusive"
+  when (parsed.daemon && parsed.watch) $
+    Left "--daemon and --watch are mutually exclusive"
   when (parsed.verbose && parsed.quiet) $
     Left "--verbose and --quiet are mutually exclusive"
   when (parsed.rewriteLimit <= 0) $
@@ -172,6 +182,12 @@ parseOptions args = do
               Nothing -> Left ("Invalid integer for --rewrite-limit: " <> v)
           "--no-cache" ->
             go (i + 1) (acc { noCache = true })
+          "--daemon" ->
+            go (i + 1) (acc { daemon = true })
+          "--no-daemon" ->
+            go (i + 1) (acc { noDaemon = true })
+          "--socket" -> needVal flag (i + 1) \v ->
+            go (i + 2) (acc { daemonSocket = Just v })
           "--verbose" ->
             go (i + 1) (acc { verbose = true })
           "-q" ->
@@ -196,10 +212,11 @@ usageText = String.joinWith "\n"
   [ "purjs " <> purjsVersion <> " - Autonomous super-optimized PureScript-to-JavaScript compiler"
   , ""
   , "Usage:"
-  , "  purjs [options]              Compile PureScript to optimized ES2022+ JavaScript"
-  , "  purjs init [dir] [--force]   Scaffold a zero-dependency starter project"
-  , "  purjs --version              Print version and exit"
-  , "  purjs --help                 Print this help message"
+  , "  purjs [options]                       Compile PureScript to optimized ES2022+ JavaScript"
+  , "  purjs init [dir] [--force]            Scaffold a zero-dependency starter project"
+  , "  purjs daemon <start|stop|status>      Manage persistent resident build daemon"
+  , "  purjs --version                       Print version and exit"
+  , "  purjs --help                          Print this help message"
   , ""
   , "Options:"
   , "  --main <Module>         Entry module (enables reachability pruning and entrypoint emission)"
@@ -225,6 +242,9 @@ usageText = String.joinWith "\n"
   , "  --json-errors           Emit PureScript-compatible JSON diagnostics"
   , "  --rewrite-limit <int>   PBO rewrite limit per binding (default: 10000)"
   , "  --no-cache              Disable incremental caches"
+  , "  --daemon                Execute build via persistent resident daemon (or set PURJS_DAEMON=1)"
+  , "  --no-daemon             Disable persistent daemon even when PURJS_DAEMON=1 is set"
+  , "  --socket <path>         Override Unix socket path for --daemon / purjs daemon"
   , "  --verbose               Print detailed phase timings and module diagnostics"
   , "  -q, --quiet             Suppress progress timings on stderr"
   , "  -v, -V, --version       Print version"

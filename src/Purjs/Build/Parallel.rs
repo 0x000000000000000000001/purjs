@@ -9,13 +9,22 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 enum PoolResult {
     Ok(Value),
     PursErr(Arc<PurustExceptionError>),
-    Panic(Box<dyn Any + Send>),
+    Panic(Arc<String>),
 }
 
 fn payload_to_result(payload: Box<dyn Any + Send>) -> PoolResult {
     match payload.downcast::<Arc<PurustExceptionError>>() {
         Ok(err) => PoolResult::PursErr(*err),
-        Err(other) => PoolResult::Panic(other),
+        Err(other) => {
+            let msg = if let Some(s) = other.downcast_ref::<&'static str>() {
+                (*s).to_string()
+            } else if let Some(s) = other.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "worker thread panicked".to_string()
+            };
+            PoolResult::Panic(Arc::new(msg))
+        }
     }
 }
 
@@ -23,7 +32,7 @@ fn raise_result(res: PoolResult) -> Value {
     match res {
         PoolResult::Ok(v) => v,
         PoolResult::PursErr(err) => std::panic::resume_unwind(Box::new(err)),
-        PoolResult::Panic(payload) => std::panic::resume_unwind(payload),
+        PoolResult::Panic(msg) => std::panic::resume_unwind(Box::new((*msg).clone())),
     }
 }
 
@@ -31,7 +40,7 @@ type Task = Box<dyn FnOnce() + Send + 'static>;
 
 struct GlobalPool {
     num_workers: usize,
-    queue: Arc<(Mutex<VecDeque<Task>>, Condvar)>,
+    queue: Arc<(Mutex<(VecDeque<Task>, VecDeque<Task>)>, Condvar)>,
 }
 
 std::thread_local! {
@@ -44,8 +53,10 @@ impl GlobalPool {
     fn global() -> &'static Self {
         GLOBAL_POOL.get_or_init(|| {
             let num_workers = (defaultJobs().clamp(1, 16)) as usize;
-            let queue: Arc<(Mutex<VecDeque<Task>>, Condvar)> =
-                Arc::new((Mutex::new(VecDeque::with_capacity(256)), Condvar::new()));
+            let queue: Arc<(Mutex<(VecDeque<Task>, VecDeque<Task>)>, Condvar)> = Arc::new((
+                Mutex::new((VecDeque::with_capacity(256), VecDeque::with_capacity(256))),
+                Condvar::new(),
+            ));
             for wid in 0..num_workers {
                 let q = queue.clone();
                 let _ = std::thread::Builder::new()
@@ -57,10 +68,10 @@ impl GlobalPool {
                             let task = {
                                 let (lock, cvar) = &*q;
                                 let mut guard = lock.lock().unwrap();
-                                while guard.is_empty() {
+                                while guard.0.is_empty() && guard.1.is_empty() {
                                     guard = cvar.wait(guard).unwrap();
                                 }
-                                guard.pop_front().unwrap()
+                                guard.0.pop_front().or_else(|| guard.1.pop_front()).unwrap()
                             };
                             task();
                         }
@@ -70,9 +81,15 @@ impl GlobalPool {
         })
     }
 
+    pub fn push_high(&self, t: Task) {
+        let (lock, cvar) = &*self.queue;
+        lock.lock().unwrap().0.push_back(t);
+        cvar.notify_one();
+    }
+
     pub fn push(&self, t: Task) {
         let (lock, cvar) = &*self.queue;
-        lock.lock().unwrap().push_back(t);
+        lock.lock().unwrap().1.push_back(t);
         cvar.notify_one();
     }
 }
@@ -258,7 +275,7 @@ pub fn newJobPool(jobs: i64) -> JobPool {
 
 pub fn forkRaw(pool: &JobPool, action: Value) {
     let results = pool.results.clone();
-    GlobalPool::global().push(Box::new(move || {
+    GlobalPool::global().push_high(Box::new(move || {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = action.call_effect_ref();
         }));
@@ -333,10 +350,10 @@ pub fn awaitFutureImpl(fut: &AnyFuture) -> Value {
             drop(guard);
             std::panic::resume_unwind(Box::new(cloned));
         }
-        PoolResult::Panic(_) => {
-            let taken = guard.take().unwrap();
+        PoolResult::Panic(msg) => {
+            let cloned = (*msg).clone();
             drop(guard);
-            raise_result(taken)
+            std::panic::resume_unwind(Box::new(cloned));
         }
     }
 }

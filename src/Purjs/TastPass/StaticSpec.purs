@@ -5,6 +5,7 @@ module Purjs.TastPass.StaticSpec
   , StaticSpecResult
   , optimize
   , optimizePrepared
+  , optimizePreparedTracked
   , prepareCross
   ) where
 
@@ -14,14 +15,18 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Set (Set)
 import Data.Set as Set
+import Data.Tuple (Tuple(..))
 import Purjs.TastPass.Protocol (smallModule)
 import Purjs.TastPass.StaticSpec.NonRecInline
   ( InlineCandidate
   , collectCrossCandidates
-  , inlineModulePrepared
+  , inlineModulePreparedTracked
   )
 import Purjs.TastPass.StaticSpec.RecAnalysis (RecCandidate)
-import Purjs.TastPass.StaticSpec.RecSpec (collectCrossRecCandidates, specializeModulePrepared)
+import Purjs.TastPass.StaticSpec.RecSpec
+  ( collectCrossRecCandidates
+  , specializeModulePreparedTracked
+  )
 import Purjs.TastPass.StaticSpec.Support (StaticDicts, collectStaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn (Ident, ModuleName, Qualified)
@@ -49,18 +54,27 @@ optimize :: StaticDicts -> BackendModule -> StaticSpecResult
 optimize crossDicts mod = optimizePrepared (prepareCross mod.name crossDicts) mod
 
 optimizePrepared :: PreparedCross -> BackendModule -> StaticSpecResult
-optimizePrepared prep mod
-  | not (smallModule mod) = { module_: mod, privateNames: Set.empty, changed: false }
+optimizePrepared prep mod =
+  let
+    Tuple _ res = optimizePreparedTracked prep mod
+  in
+    res
+
+optimizePreparedTracked :: PreparedCross -> BackendModule -> Tuple (Set Ident) StaticSpecResult
+optimizePreparedTracked prep mod
+  | not (smallModule mod) =
+      Tuple Set.empty { module_: mod, privateNames: Set.empty, changed: false }
   | otherwise =
       let
         dicts0 = Map.union (collectStaticDicts mod) prep.crossDicts
-        recRes = specializeModulePrepared dicts0 prep.crossRecCands mod
+        Tuple recDirty recRes = specializeModulePreparedTracked dicts0 prep.crossRecCands mod
         mod1 = recRes.result.module_
         dicts1 =
           if recRes.changed then Map.union (collectStaticDicts mod1) prep.crossDicts else dicts0
-        inlRes = inlineModulePrepared dicts1 prep.crossInlCands mod1
+        Tuple inlDirty inlRes = inlineModulePreparedTracked dicts1 prep.crossInlCands mod1
       in
-        { module_: inlRes.module_
-        , privateNames: recRes.result.privateNames
-        , changed: recRes.changed || inlRes.changed
-        }
+        Tuple (Set.union recDirty inlDirty)
+          { module_: inlRes.module_
+          , privateNames: recRes.result.privateNames
+          , changed: recRes.changed || inlRes.changed
+          }

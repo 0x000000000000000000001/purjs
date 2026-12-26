@@ -439,10 +439,27 @@ generateUncached cfg emitModular emitBundle = do
       Array.mapWithIndex (\i (Module m) -> Tuple (unwrap m.name) i) modArr
   pboPool <- liftEffect $ Parallel.newJobPool jobs
   trPool <- liftEffect $ Parallel.newJobPool jobs
+  trMap <- liftEffect Parallel.newFutureMap
   ownerExports <- liftEffect Bin.newOwnerStore
   cgFutures <- liftEffect Bin.newOwnerStore
   pendingRef <- liftEffect $ Ref.new Nil
   let
+    mkTranslateArgs curIdx coreFnMod backendMod =
+      { cfg
+      , session: Nothing
+      , preloaded: Nothing
+      , ownerExports
+      , cgFutures
+      , indexByName
+      , curIdx
+      , emitModular
+      , emitBundle
+      , coreFnMod
+      , backendMod
+      , preEncodedImpl: Nothing
+      , publishForEarlyCutoff: false
+      }
+
     scheduler :: JobScheduler Aff
     scheduler =
       { fork: \task -> liftEffect $ Parallel.forkRaw pboPool $ runAff_
@@ -452,6 +469,19 @@ generateUncached cfg emitModular emitBundle = do
                 when (Profile.enabled cfg.profile && not job.cached) $
                   Profile.recordOptimization cfg.profile (unwrap job.backendMod.name)
                     job.attemptMillis
+                when (not job.cached && Set.isEmpty job.pendingDeps) do
+                  let
+                    modName = job.backendMod.name
+                    modNameStr = unwrap modName
+                    preRefs = ModuleCache.collectExternalRefs modName job.backendMod
+                    needed = earlierNames indexByName job.index
+                      (map unwrap (Set.toUnfoldable preRefs.mods) <> [ "Control.Monad.Rec.Class" ])
+                  ready <- allOwnersReady ownerExports needed
+                  when ready do
+                    fut <- Parallel.spawnFuture trPool \_ ->
+                      translateAndEmit (mkTranslateArgs job.index job.coreFnModule job.backendMod)
+                    Bin.putOwner cgFutures modNameStr fut
+                    Parallel.putFuture trMap job.index fut
                 Parallel.completeJob pboPool job
           )
           (task unit)
@@ -459,22 +489,8 @@ generateUncached cfg emitModular emitBundle = do
       }
     onCodegen buildEnv coreFnMod backendMod _ = liftEffect do
       let modNameStr = unwrap backendMod.name
-      fut <- Parallel.spawnFuture trPool \_ ->
-        translateAndEmit
-          { cfg
-          , session: Nothing
-          , preloaded: Nothing
-          , ownerExports
-          , cgFutures
-          , indexByName
-          , curIdx: buildEnv.moduleIndex
-          , emitModular
-          , emitBundle
-          , coreFnMod
-          , backendMod
-          , preEncodedImpl: Nothing
-          , publishForEarlyCutoff: false
-          }
+      fut <- Parallel.takeOrSpawnFuture trPool trMap buildEnv.moduleIndex \_ ->
+        translateAndEmit (mkTranslateArgs buildEnv.moduleIndex coreFnMod backendMod)
       Bin.putOwner cgFutures modNameStr fut
       Ref.modify_ (Cons fut) pendingRef
   buildModulesParallelWithBindingLookupAndProfile

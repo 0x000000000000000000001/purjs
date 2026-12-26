@@ -3,6 +3,7 @@
 -- | skips PBO, `MuBridge`, `TastPass`, `ModuleCache`, and `Effect.Aff`.
 module Main.Generate.DevDirect
   ( runDevBuild
+  , runDevBuildWithWarm
   , runDevBuildAff
   ) where
 
@@ -25,6 +26,8 @@ import Effect (Effect)
 import Effect.Aff (Aff, throwError)
 import Effect.Class (liftEffect)
 import Effect.Exception (error)
+import Effect.Ref (Ref)
+import Effect.Ref as Ref
 import Main.Generate.DevStream
   ( DevStreamState
   , devStampValue
@@ -49,6 +52,7 @@ import Purjs.Frontend.DevCompile (DevFrontendResult, runMuFrontendDevDirect)
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.MuHost.Fs as HostFs
 import Purjs.Frontend.Path (joinPath)
+import Purjs.Frontend.Scope (DaemonWarmState)
 import PureScript.Backend.Optimizer.CoreFn (ModuleName(..))
 
 runDevBuildAff :: Options -> Aff Unit
@@ -58,16 +62,23 @@ runDevBuildAff options =
     Left err -> throwError (error err)
 
 runDevBuild :: Options -> Effect (Either String Unit)
-runDevBuild options =
+runDevBuild = runDevBuildWithWarm Nothing
+
+runDevBuildWithWarm :: Maybe (Ref DaemonWarmState) -> Options -> Effect (Either String Unit)
+runDevBuildWithWarm mbWarmRef options =
   Metrics.measureWithEffect options.quiet "backend total" \_ ->
     Profile.withProfileEffect options.profileBuild \profile ->
-      compileDevDirect profile options
+      compileDevDirect mbWarmRef profile options
 
-compileDevDirect :: Profile.Profile -> Options -> Effect (Either String Unit)
-compileDevDirect profile options = do
+compileDevDirect
+  :: Maybe (Ref DaemonWarmState) -> Profile.Profile -> Options -> Effect (Either String Unit)
+compileDevDirect mbWarmRef profile options = do
   defaultJ <- Parallel.defaultJobs
   foreignCache <- newForeignScanCache
   mbStream <- initDevStream profile options foreignCache
+  warmState <- case mbWarmRef of
+    Nothing -> pure { muCache: Nothing, project: Nothing }
+    Just r -> Ref.read r
   let
     jobs = max 1 (fromMaybe defaultJ options.jobs)
     detailed = options.verbose || options.profileBuild
@@ -90,6 +101,8 @@ compileDevDirect profile options = do
       , verbose: detailed
       , foreignCache: Just foreignCache
       , onModuleCompiled: map _.onModuleCompiled mbStream
+      , warmCache: warmState.muCache
+      , cachedProject: warmState.project
       }
   eRes <- Metrics.measureDetailedEffect options.quiet detailed "mu frontend" \_ ->
     runMuFrontendDevDirect frontendCfg
@@ -98,6 +111,8 @@ compileDevDirect profile options = do
       for_ mbStream _.drain
       pure (Left err)
     Right front -> do
+      for_ mbWarmRef \r ->
+        Ref.write { muCache: front.warmCache, project: Just front.spagoProject } r
       eStreamed <- case mbStream of
         Just h -> h.readState
         Nothing -> pure (Right emptyStreamState)

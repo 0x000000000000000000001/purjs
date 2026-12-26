@@ -1,7 +1,9 @@
 -- | Shared source discovery, fast-scope caching, diagnostic reporting, and
 -- | foreign-reference reachability helpers for `Purjs.Frontend`.
 module Purjs.Frontend.Scope
-  ( FrontendConfig
+  ( module ReExport
+  , DaemonWarmState
+  , FrontendConfig
   , ScopePaths
   , buildScopePaths
   , baseCompileOptions
@@ -37,7 +39,13 @@ import Purjs.Foreign.JsFiles
   )
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.Path (dedupPreserve)
+import Purjs.Frontend.SpagoSources (SpagoProject) as ReExport
 import Purjs.Frontend.SpagoSources (SpagoProject, discoverSpagoProject)
+
+type DaemonWarmState =
+  { muCache :: Maybe Mu.WarmMuCache
+  , project :: Maybe SpagoProject
+  }
 
 type FrontendConfig =
   { workspaceDir :: String
@@ -58,6 +66,8 @@ type FrontendConfig =
   , verbose :: Boolean
   , foreignCache :: Maybe ForeignScanCache
   , onModuleCompiled :: Maybe (Mu.CompiledModuleMem -> String)
+  , warmCache :: Maybe Mu.WarmMuCache
+  , cachedProject :: Maybe SpagoProject
   }
 
 type ScopePaths =
@@ -101,6 +111,7 @@ baseCompileOptions config paths =
       , skipCacheWrite = config.noCache
       , onModuleCompiled = config.onModuleCompiled
       , pruneFilter = prePruneFilter
+      , warmCache = config.warmCache
       }
 
 compileWithFastScopeEffect
@@ -114,34 +125,40 @@ compileWithFastScopeEffect
            , usedFast :: Boolean
            }
        )
-compileWithFastScopeEffect config paths muOpts = do
-  fastHit <-
-    if
-      config.spagoMode && Array.null config.sources && not config.forceBuild && not config.noCache
-        && paths.scopeKey /= "" then
-      Host.tryFastSpagoScope paths.fastScopePath paths.scopePath paths.scopeKey
-        "spago.yaml"
-        "spago.lock"
-        config.spagoTest
-        paths.pkgNameStr
-    else pure { ok: false, files: [], packageDirs: [], censorWarnings: [] }
-  if fastHit.ok then do
-    hasForeignModRefs <- anyFileHasForeignRefsCached config.foreignCache fastHit.files
-    if hasForeignModRefs then compileFull
-    else do
-      resFast <- Mu.compileFilesWithHost Host.muHost muOpts fastHit.files
-      case resFast of
-        Right res -> pure $ Right
-          { proj:
-              { files: fastHit.files
-              , packageDirs: fastHit.packageDirs
-              , censorWarnings: fastHit.censorWarnings
+compileWithFastScopeEffect config paths muOpts =
+  case config.cachedProject of
+    Just proj | not config.forceBuild && not config.noCache && not (Array.null proj.files) -> do
+      muRes <- Mu.compileFilesWithHost Host.muHost muOpts proj.files
+      pure (Right { proj, muRes, usedFast: true })
+    _ -> do
+      fastHit <-
+        if
+          config.spagoMode && Array.null config.sources && not config.forceBuild
+            && not config.noCache
+            && paths.scopeKey /= "" then
+          Host.tryFastSpagoScope paths.fastScopePath paths.scopePath paths.scopeKey
+            "spago.yaml"
+            "spago.lock"
+            config.spagoTest
+            paths.pkgNameStr
+        else pure { ok: false, files: [], packageDirs: [], censorWarnings: [] }
+      if fastHit.ok then do
+        hasForeignModRefs <- anyFileHasForeignRefsCached config.foreignCache fastHit.files
+        if hasForeignModRefs then compileFull
+        else do
+          resFast <- Mu.compileFilesWithHost Host.muHost muOpts fastHit.files
+          case resFast of
+            Right res -> pure $ Right
+              { proj:
+                  { files: fastHit.files
+                  , packageDirs: fastHit.packageDirs
+                  , censorWarnings: fastHit.censorWarnings
+                  }
+              , muRes: Right res
+              , usedFast: true
               }
-          , muRes: Right res
-          , usedFast: true
-          }
-        Left _ -> compileFull
-  else compileFull
+            Left _ -> compileFull
+      else compileFull
   where
   compileFull = discoverSourcesEffect config >>= case _ of
     Left err -> pure (Left err)

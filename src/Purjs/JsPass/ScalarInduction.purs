@@ -5,6 +5,7 @@
 -- | original loop unchanged with exact 32-bit wrapping semantics.
 module Purjs.JsPass.ScalarInduction
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -14,7 +15,7 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (all)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -24,21 +25,42 @@ import Purjs.JsAst
   , JsStmt(..)
   , identToString
   )
-import Purjs.JsPass.AstUtil (isSimpleAtom, mapBlocksBottomUp)
+import Purjs.JsPass.AstUtil (isSimpleAtom, mapBlocksBottomUpOpt)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false rewriteBlock
+run stmts = fromMaybe stmts (runOpt stmts)
 
-rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts = Array.concatMap rewriteStmt stmts
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapBlocksBottomUpOpt false rewriteBlockOpt stmts
 
-rewriteStmt :: JsStmt -> Array JsStmt
-rewriteStmt stmt = case stmt of
-  JsWhile (JsBool true) body -> case matchAffineCountedLoop body of
-    Just guardStmt -> [ guardStmt, stmt ]
-    Nothing -> [ stmt ]
-  other -> [ other ]
+rewriteBlockOpt :: Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt stmts = scan 0
+  where
+  len = Array.length stmts
+
+  scan ix
+    | ix >= len = Nothing
+    | otherwise = case Array.index stmts ix of
+        Just (JsWhile (JsBool true) body) -> case matchAffineCountedLoop body of
+          Just guardStmt ->
+            Just
+              ( go (ix + 1)
+                  ( Array.snoc (Array.snoc (Array.slice 0 ix stmts) guardStmt)
+                      (JsWhile (JsBool true) body)
+                  )
+              )
+          Nothing -> scan (ix + 1)
+        _ -> scan (ix + 1)
+
+  go ix acc
+    | ix >= len = acc
+    | otherwise = case Array.index stmts ix of
+        Nothing -> acc
+        Just stmt@(JsWhile (JsBool true) body) -> case matchAffineCountedLoop body of
+          Just guardStmt -> go (ix + 1) (Array.snoc (Array.snoc acc guardStmt) stmt)
+          Nothing -> go (ix + 1) (Array.snoc acc stmt)
+        Just stmt -> go (ix + 1) (Array.snoc acc stmt)
 
 data AccUpdate
   = AccAdd JsExpr

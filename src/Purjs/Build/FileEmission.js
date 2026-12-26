@@ -18,3 +18,11 @@ export const writeFileDirect = (dir) => (filePath) => (contents) => () => {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(filePath, contents, 'utf8');
 };
+
+export const writeModuleFilesDirect =
+  (dir) => (indexCode) => (hasForeign) => (foreignCode) => (hasMap) => (mapCode) => () => {
+    fs.mkdirSync(dir, { recursive: true });
+    if (hasForeign) fs.writeFileSync(`${dir}/foreign.js`, foreignCode, 'utf8');
+    fs.writeFileSync(`${dir}/index.js`, indexCode, 'utf8');
+    if (hasMap) fs.writeFileSync(`${dir}/index.js.map`, mapCode, 'utf8');
+  };

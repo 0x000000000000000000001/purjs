@@ -7,27 +7,27 @@ module Purjs.TastPass.StaticSpec.RecSpec
   ( collectCrossRecCandidates
   , specializeModule
   , specializeModulePrepared
+  , specializeModulePreparedTracked
   ) where
 
 import Prelude
 
-import Control.Monad.State (State, evalState, get, modify_, runState)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Newtype (unwrap)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
-import Purjs.TastPass.Common.Freshen (freshenBindersM)
+import Purjs.TastPass.Common.Freshen (freshenBindersDirect)
 import Purjs.TastPass.Common.Names (freshPrefixFor)
-import Purjs.TastPass.Common.NeutralExpr (Binder, bounded, collectFlatApps, peel)
+import Purjs.TastPass.Common.NeutralExpr (Binder, appSpineHead, bounded, collectFlatApps, peel)
 import Purjs.TastPass.Common.Scope (maxLevel, replaceLevelWithExpr)
+import Purjs.TastPass.Common.ScopeWalk (mapSyntaxOpt, stateArrayOpt, stateSyntaxOpt)
 import Purjs.TastPass.Protocol (Result)
 import Purjs.TastPass.StaticSpec.RecAnalysis
   ( RecCandidate
@@ -64,10 +64,21 @@ specializeModulePrepared
   -> { result :: Result, changed :: Boolean }
 specializeModulePrepared dicts crossRecCands mod =
   let
+    Tuple _ res = specializeModulePreparedTracked dicts crossRecCands mod
+  in
+    res
+
+specializeModulePreparedTracked
+  :: StaticDicts
+  -> Map (Qualified Ident) RecCandidate
+  -> BackendModule
+  -> Tuple (Set Ident) { result :: Result, changed :: Boolean }
+specializeModulePreparedTracked dicts crossRecCands mod =
+  let
     recCands = Map.union (collectLocalRecCandidates mod) crossRecCands
   in
     if Map.isEmpty recCands then
-      { result: { module_: mod, privateNames: Set.empty }, changed: false }
+      Tuple Set.empty { result: { module_: mod, privateNames: Set.empty }, changed: false }
     else
       let
         prefix = freshPrefixFor "__purjs_spec_" mod
@@ -78,16 +89,56 @@ specializeModulePrepared dicts crossRecCands mod =
           , cache: Map.empty
           , changed: false
           }
-        Tuple rewrittenChunks st1 = runState
-          (traverse (rewriteGroup mod.name prefix dicts recCands) mod.bindings)
-          st0
+        len = A.length mod.bindings
+        addWorkerDirty d wgs =
+          foldl (\dr wg -> foldl (\dr' (Tuple wi _) -> Set.insert wi dr') dr wg.bindings) d wgs
+        rewriteOneGroup st dirty g =
+          let
+            beforeLen = A.length st.workers
+            ownNames = Set.fromFoldable
+              (map (\(Tuple i _) -> Qualified (Just mod.name) i) g.bindings)
+            stepBind (Tuple s dr) (Tuple ident expr) =
+              case rewriteBindingOpt mod.name prefix dicts recCands ownNames s expr of
+                Nothing -> Nothing
+                Just (Tuple s' expr') ->
+                  Just (Tuple (Tuple s' (Set.insert ident dr)) (Tuple ident expr'))
+          in
+            case stateArrayOpt stepBind (Tuple st dirty) g.bindings of
+              Nothing -> Nothing
+              Just (Tuple (Tuple st' d') bs') ->
+                let
+                  newWorkers = A.drop beforeLen st'.workers
+                  d'' = addWorkerDirty d' newWorkers
+                in
+                  Just (Tuple (Tuple st' d'') (newWorkers <> [ g { bindings = bs' } ]))
+        scan i
+          | i >= len =
+              Tuple Set.empty { result: { module_: mod, privateNames: Set.empty }, changed: false }
+          | otherwise = case A.index mod.bindings i of
+              Nothing ->
+                Tuple Set.empty
+                  { result: { module_: mod, privateNames: Set.empty }, changed: false }
+              Just g -> case rewriteOneGroup st0 Set.empty g of
+                Nothing -> scan (i + 1)
+                Just (Tuple (Tuple st1 d1) grpChunks) ->
+                  build (i + 1) st1 d1 (A.slice 0 i mod.bindings <> grpChunks)
+        build i st d acc
+          | i >= len =
+              Tuple d
+                { result:
+                    { module_: mod { bindings = acc }
+                    , privateNames: st.privateNames
+                    }
+                , changed: st.changed
+                }
+          | otherwise = case A.index mod.bindings i of
+              Nothing -> build len st d acc
+              Just g -> case rewriteOneGroup st d g of
+                Nothing -> build (i + 1) st d (A.snoc acc g)
+                Just (Tuple (Tuple st' d') grpChunks) ->
+                  build (i + 1) st' d' (acc <> grpChunks)
       in
-        { result:
-            { module_: mod { bindings = A.concat rewrittenChunks }
-            , privateNames: st1.privateNames
-            }
-        , changed: st1.changed
-        }
+        scan 0
 
 collectLocalRecCandidates :: BackendModule -> Map (Qualified Ident) RecCandidate
 collectLocalRecCandidates mod = foldl addGroup Map.empty mod.bindings
@@ -112,72 +163,111 @@ collectCrossRecCandidates ownMod dicts =
     | otherwise = acc
   addEntry acc _ = acc
 
-rewriteGroup
-  :: ModuleName
-  -> String
-  -> StaticDicts
-  -> Map (Qualified Ident) RecCandidate
-  -> BackendBindingGroup Ident NeutralExpr
-  -> State SpecState (Array (BackendBindingGroup Ident NeutralExpr))
-rewriteGroup modName prefix dicts recCands g = do
-  before <- get
-  let ownNames = Set.fromFoldable (map (\(Tuple i _) -> Qualified (Just modName) i) g.bindings)
-  bs <- traverse (rewriteBinding modName prefix dicts recCands ownNames) g.bindings
-  after <- get
-  let newWorkers = A.drop (A.length before.workers) after.workers
-  pure (newWorkers <> [ g { bindings = bs } ])
-
-rewriteBinding
+rewriteBindingOpt
   :: ModuleName
   -> String
   -> StaticDicts
   -> Map (Qualified Ident) RecCandidate
   -> Set (Qualified Ident)
-  -> Tuple Ident NeutralExpr
-  -> State SpecState (Tuple Ident NeutralExpr)
-rewriteBinding modName prefix dicts recCands ownNames (Tuple ident expr) =
-  if not (bounded Budget.scanNodes expr) then pure (Tuple ident expr)
-  else Tuple ident <$> go expr
+  -> SpecState
+  -> NeutralExpr
+  -> Maybe (Tuple SpecState NeutralExpr)
+rewriteBindingOpt modName prefix dicts recCands ownNames st0 expr0 =
+  if not (bounded Budget.scanNodes expr0) then Nothing
+  else go st0 expr0
   where
-  go e@(NeutralExpr syntax) = case syntax of
-    App _ _ -> rewriteCurriedApp e
-    UncurriedApp head rawArgs -> rewriteUncurriedApp head rawArgs
-    other -> NeutralExpr <$> traverse go other
-
-  rewriteCurriedApp e = do
-    let Tuple head rawArgs = collectFlatApps e
-    head' <- go head
-    args' <- traverse go rawArgs
-    case peel head' of
+  go st e@(NeutralExpr syntax) = case syntax of
+    App _ _ -> case peel (appSpineHead e) of
       Var q@(Qualified (Just _) _)
         | not (Set.member q ownNames)
         , Just cand <- Map.lookup q recCands
-        , not cand.isUncurried
-        , A.length args' >= A.length cand.fn.params ->
-            trySpecializeCall modName prefix dicts cand args' head'
-      _ -> pure (rebuildApp false head' args')
-
-  rewriteUncurriedApp head rawArgs = do
-    head' <- go head
-    args' <- traverse go rawArgs
-    case peel head' of
+        , not cand.isUncurried ->
+            rewriteCurriedCandidate st e cand
+      _ -> case stateSyntaxOpt go st syntax of
+        Nothing -> Nothing
+        Just (Tuple st1 s1) ->
+          let
+            e1 = NeutralExpr s1
+          in
+            case peel (appSpineHead e1) of
+              Var q@(Qualified (Just _) _)
+                | not (Set.member q ownNames)
+                , Just cand <- Map.lookup q recCands
+                , not cand.isUncurried ->
+                    let
+                      Tuple _ args' = collectFlatApps e1
+                    in
+                      if A.length args' >= A.length cand.fn.params then
+                        case trySpecializeCallOpt modName prefix dicts cand args' st1 of
+                          Just res -> Just res
+                          Nothing -> Just (Tuple st1 e1)
+                      else Just (Tuple st1 e1)
+              _ -> Just (Tuple st1 e1)
+    UncurriedApp head rawArgs -> case peel head of
       Var q@(Qualified (Just _) _)
         | not (Set.member q ownNames)
         , Just cand <- Map.lookup q recCands
         , cand.isUncurried
-        , A.length args' == A.length cand.fn.params ->
-            trySpecializeCall modName prefix dicts cand args' head'
-      _ -> pure (rebuildApp true head' args')
+        , A.length rawArgs == A.length cand.fn.params ->
+            rewriteUncurriedCandidate st head rawArgs cand
+      _ -> case stateSyntaxOpt go st syntax of
+        Nothing -> Nothing
+        Just (Tuple st1 s1) -> case s1 of
+          UncurriedApp head' args' -> case peel head' of
+            Var q@(Qualified (Just _) _)
+              | not (Set.member q ownNames)
+              , Just cand <- Map.lookup q recCands
+              , cand.isUncurried
+              , A.length args' == A.length cand.fn.params ->
+                  case trySpecializeCallOpt modName prefix dicts cand args' st1 of
+                    Just res -> Just res
+                    Nothing -> Just (Tuple st1 (NeutralExpr s1))
+            _ -> Just (Tuple st1 (NeutralExpr s1))
+          _ -> Just (Tuple st1 (NeutralExpr s1))
+    other -> case stateSyntaxOpt go st other of
+      Nothing -> Nothing
+      Just (Tuple st1 s1) -> Just (Tuple st1 (NeutralExpr s1))
 
-trySpecializeCall
+  rewriteCurriedCandidate st e cand =
+    let
+      Tuple head rawArgs = collectFlatApps e
+      Tuple headChanged (Tuple st1 head') = case go st head of
+        Nothing -> Tuple false (Tuple st head)
+        Just (Tuple s' h') -> Tuple true (Tuple s' h')
+      Tuple argsChanged (Tuple st2 args') = case stateArrayOpt go st1 rawArgs of
+        Nothing -> Tuple false (Tuple st1 rawArgs)
+        Just (Tuple s' as') -> Tuple true (Tuple s' as')
+    in
+      if A.length args' >= A.length cand.fn.params then
+        case trySpecializeCallOpt modName prefix dicts cand args' st2 of
+          Just res -> Just res
+          Nothing ->
+            if headChanged || argsChanged then Just (Tuple st2 (rebuildApp false head' args'))
+            else Nothing
+      else if headChanged || argsChanged then Just (Tuple st2 (rebuildApp false head' args'))
+      else Nothing
+
+  rewriteUncurriedCandidate st head rawArgs cand =
+    let
+      Tuple argsChanged (Tuple st1 args') = case stateArrayOpt go st rawArgs of
+        Nothing -> Tuple false (Tuple st rawArgs)
+        Just (Tuple s' as') -> Tuple true (Tuple s' as')
+    in
+      case trySpecializeCallOpt modName prefix dicts cand args' st1 of
+        Just res -> Just res
+        Nothing ->
+          if argsChanged then Just (Tuple st1 (NeutralExpr (UncurriedApp head args')))
+          else Nothing
+
+trySpecializeCallOpt
   :: ModuleName
   -> String
   -> StaticDicts
   -> RecCandidate
   -> Array NeutralExpr
-  -> NeutralExpr
-  -> State SpecState NeutralExpr
-trySpecializeCall modName prefix dicts cand args origHead =
+  -> SpecState
+  -> Maybe (Tuple SpecState NeutralExpr)
+trySpecializeCallOpt modName prefix dicts cand args st =
   let
     k = A.length cand.fn.params
     specPairs = A.mapMaybe
@@ -190,30 +280,38 @@ trySpecializeCall modName prefix dicts cand args origHead =
     keptIndices = A.filter (\i -> not (Map.member i specMap)) (A.range 0 (k - 1))
     origQual = Qualified (Just cand.originMod) cand.ident
   in
-    if A.null specPairs || A.null keptIndices then pure (rebuildApp cand.isUncurried origHead args)
-    else do
-      st <- get
-      let mbKey = cacheKey origQual specPairs
-      case mbKey >>= (\key -> Map.lookup key st.cache) of
-        Just existingWorker -> do
-          modify_ \s -> s { changed = true }
-          pure (callWorker cand.isUncurried modName existingWorker keptIndices k args)
-        Nothing ->
-          if st.count >= Budget.workerLimit then pure (rebuildApp cand.isUncurried origHead args)
-          else do
-            let workerIdent = Ident (prefix <> unwrap cand.ident <> "_" <> show st.count)
-            let workerExpr = buildWorker modName cand workerIdent specMap keptIndices
-            let workerGroup = { recursive: true, bindings: [ Tuple workerIdent workerExpr ] }
-            modify_ \s -> s
-              { workers = A.snoc s.workers workerGroup
-              , privateNames = Set.insert workerIdent s.privateNames
-              , count = s.count + 1
-              , cache = case mbKey of
-                  Just key -> Map.insert key workerIdent s.cache
-                  Nothing -> s.cache
-              , changed = true
-              }
-            pure (callWorker cand.isUncurried modName workerIdent keptIndices k args)
+    if A.null specPairs || A.null keptIndices then Nothing
+    else
+      let
+        mbKey = cacheKey origQual specPairs
+      in
+        case mbKey >>= (\key -> Map.lookup key st.cache) of
+          Just existingWorker ->
+            Just
+              ( Tuple (st { changed = true })
+                  (callWorker cand.isUncurried modName existingWorker keptIndices k args)
+              )
+          Nothing ->
+            if st.count >= Budget.workerLimit then Nothing
+            else
+              let
+                workerIdent = Ident (prefix <> unwrap cand.ident <> "_" <> show st.count)
+                workerExpr = buildWorker modName cand workerIdent specMap keptIndices
+                workerGroup = { recursive: true, bindings: [ Tuple workerIdent workerExpr ] }
+                st' = st
+                  { workers = A.snoc st.workers workerGroup
+                  , privateNames = Set.insert workerIdent st.privateNames
+                  , count = st.count + 1
+                  , cache = case mbKey of
+                      Just key -> Map.insert key workerIdent st.cache
+                      Nothing -> st.cache
+                  , changed = true
+                  }
+              in
+                Just
+                  ( Tuple st'
+                      (callWorker cand.isUncurried modName workerIdent keptIndices k args)
+                  )
 
 rebuildApp :: Boolean -> NeutralExpr -> Array NeutralExpr -> NeutralExpr
 rebuildApp isUncurried head args
@@ -253,33 +351,34 @@ buildWorker callerMod cand workerIdent specMap keptIndices =
       rewrittenBody
       stageLets
     nextLvl0 = maxLevel withStageLets + 1
-    Tuple subbedBody _ = runState (applyStaticArgs cand.fn.params specMap withStageLets) nextLvl0
+    Tuple _ subbedBody = applyStaticArgs nextLvl0 cand.fn.params specMap withStageLets
     keptParams = A.mapMaybe (A.index cand.fn.params) keptIndices
     wrapped =
       if cand.isUncurried then NeutralExpr (UncurriedAbs keptParams subbedBody)
       else case NEA.fromArray keptParams of
         Just ne -> NeutralExpr (Abs ne subbedBody)
         Nothing -> subbedBody
+    Tuple _ freshWrapped = freshenBindersDirect 0 wrapped
   in
-    evalState (freshenBindersM wrapped) 0
+    freshWrapped
   where
   extractStageLet = case _ of
     StageLet b v -> Just (Tuple b v)
     StageAbs _ -> Nothing
 
 applyStaticArgs
-  :: Array Binder -> Map Int NeutralExpr -> NeutralExpr -> State Int NeutralExpr
-applyStaticArgs params specMap body0 = foldl step (pure body0) (A.mapWithIndex Tuple params)
+  :: Int -> Array Binder -> Map Int NeutralExpr -> NeutralExpr -> Tuple Int NeutralExpr
+applyStaticArgs n0 params specMap body0 = foldl step (Tuple n0 body0) (A.mapWithIndex Tuple params)
   where
-  step accM (Tuple idx (Tuple mbId lvl)) = do
-    cur <- accM
-    case Map.lookup idx specMap of
-      Nothing -> pure cur
-      Just arg | isDirectSubArg arg ->
-        pure (replaceLevelWithExpr lvl arg cur)
-      Just arg -> do
-        freshArg <- freshenBindersM arg
-        pure (NeutralExpr (Let mbId lvl freshArg cur))
+  step (Tuple n cur) (Tuple idx (Tuple mbId lvl)) = case Map.lookup idx specMap of
+    Nothing -> Tuple n cur
+    Just arg | isDirectSubArg arg ->
+      Tuple n (replaceLevelWithExpr lvl arg cur)
+    Just arg ->
+      let
+        Tuple n' freshArg = freshenBindersDirect n arg
+      in
+        Tuple n' (NeutralExpr (Let mbId lvl freshArg cur))
 
   isDirectSubArg arg = case peel arg of
     Var _ -> true
@@ -296,28 +395,27 @@ rewriteSelfCalls
   -> Int
   -> NeutralExpr
   -> NeutralExpr
-rewriteSelfCalls isUncurried origMod origIdent callerMod workerIdent keptIndices arity = go
+rewriteSelfCalls isUncurried origMod origIdent callerMod workerIdent keptIndices arity expr0 =
+  fromMaybe expr0 (go expr0)
   where
   go expr@(NeutralExpr syntax) = case syntax of
-    UncurriedApp head rawArgs | isUncurried ->
-      let
-        head' = go head
-        args' = map go rawArgs
-      in
-        case peel head' of
-          Var (Qualified (Just m) i)
-            | m == origMod && i == origIdent && A.length args' == arity ->
-                callWorker true callerMod workerIdent keptIndices arity args'
-          _ -> NeutralExpr (UncurriedApp head' args')
-    App _ _ | not isUncurried ->
-      let
-        Tuple head rawArgs = collectFlatApps expr
-        head' = go head
-        args' = map go rawArgs
-      in
-        case peel head' of
-          Var (Qualified (Just m) i)
-            | m == origMod && i == origIdent && A.length args' >= arity ->
-                callWorker false callerMod workerIdent keptIndices arity args'
-          _ -> rebuildApp false head' args'
-    other -> NeutralExpr (map go other)
+    UncurriedApp head rawArgs | isUncurried -> case peel head of
+      Var (Qualified (Just m) i)
+        | m == origMod && i == origIdent && A.length rawArgs == arity ->
+            let
+              args' = map (\a -> fromMaybe a (go a)) rawArgs
+            in
+              Just (callWorker true callerMod workerIdent keptIndices arity args')
+      _ -> map NeutralExpr (mapSyntaxOpt go syntax)
+    App _ _ | not isUncurried -> case peel (appSpineHead expr) of
+      Var (Qualified (Just m) i) | m == origMod && i == origIdent ->
+        let
+          Tuple _ rawArgs = collectFlatApps expr
+          args' = map (\a -> fromMaybe a (go a)) rawArgs
+        in
+          if A.length args' >= arity then
+            Just (callWorker false callerMod workerIdent keptIndices arity args')
+          else
+            map NeutralExpr (mapSyntaxOpt go syntax)
+      _ -> map NeutralExpr (mapSyntaxOpt go syntax)
+    other -> map NeutralExpr (mapSyntaxOpt go other)

@@ -7,6 +7,7 @@
 -- | exact evaluation order and avoid recomputation.
 module Purjs.JsPass.ProductDeforest
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -18,7 +19,7 @@ import Data.Foldable (all, foldl)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), maybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
@@ -37,35 +38,44 @@ import Purjs.JsPass.AstUtil
   , localRefsInExpr
   , localRefsInStmt
   , localRefsInStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   )
-import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreads)
+import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreadsOpt)
 import Purjs.JsPass.ProductDeforest.Ternary (matchTernaryRecordScalarize)
 import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = step <<< step
-  where
-  step = mapExprsBottomUp simplifyObjSpreads <<< mapBlocksBottomUp false rewriteBlock
+run stmts = fromMaybe stmts (runOpt stmts)
 
-rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts =
-  if not (Array.any isCandidateConst stmts) then stmts
-  else go 0 [] Set.empty
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = case stepOpt stmts of
+  Nothing -> Nothing
+  Just s1 -> Just (fromMaybe s1 (stepOpt s1))
+  where
+  stepOpt s =
+    case mapBlocksBottomUpOpt false rewriteBlockOpt s of
+      Nothing -> mapExprsBottomUpOpt simplifyObjSpreadsOpt s
+      Just s1 -> Just (fromMaybe s1 (mapExprsBottomUpOpt simplifyObjSpreadsOpt s1))
+
+rewriteBlockOpt :: Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt stmts =
+  if not (Array.any isCandidateConst stmts) then Nothing
+  else go 0 false [] Set.empty
   where
   len = Array.length stmts
 
-  go ix acc accRefs
-    | ix >= len = acc
+  go ix changed acc accRefs
+    | ix >= len = if changed then Just acc else Nothing
     | otherwise = case Array.index stmts ix of
-        Nothing -> acc
+        Nothing -> if changed then Just acc else Nothing
         Just stmt -> case candidateConstId stmt of
-          Nothing -> go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+          Nothing -> go (ix + 1) changed (Array.snoc acc stmt)
+            (Set.union accRefs (localRefsInStmt stmt))
           Just id
             | Set.member id accRefs ->
-                go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+                go (ix + 1) changed (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
             | otherwise ->
                 let
                   rest = Array.drop (ix + 1) stmts
@@ -80,9 +90,11 @@ rewriteBlock stmts =
                       <|> tryDeforestProduct stmt rest
                 in
                   case mbRewritten of
-                    Just rewritten -> acc <> rewriteBlock rewritten
+                    Just rewritten ->
+                      Just (acc <> fromMaybe rewritten (rewriteBlockOpt rewritten))
                     Nothing ->
-                      go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+                      go (ix + 1) changed (Array.snoc acc stmt)
+                        (Set.union accRefs (localRefsInStmt stmt))
 
 isCandidateConst :: JsStmt -> Boolean
 isCandidateConst stmt = case candidateConstId stmt of

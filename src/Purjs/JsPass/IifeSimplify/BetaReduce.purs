@@ -6,6 +6,7 @@
 -- | allocate zero closures.
 module Purjs.JsPass.IifeSimplify.BetaReduce
   ( run
+  , runOpt
   , extractPlainArgs
   ) where
 
@@ -14,7 +15,7 @@ import Prelude
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (foldl)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst (JsArrayElem(..), JsExpr(..), JsIdent(..), JsObjElem(..), JsStmt(..))
@@ -24,21 +25,31 @@ import Purjs.JsPass.AstUtil
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   )
 import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false flattenWrappedReturnIife <<< mapExprsBottomUp betaReduceExpr
+run stmts = fromMaybe stmts (runOpt stmts)
 
-flattenWrappedReturnIife :: Array JsStmt -> Array JsStmt
-flattenWrappedReturnIife = map \stmt -> case stmt of
-  JsReturn (Just (JsObject [ JsObjProp prop (JsCall (JsArrow [] body) []) ]))
-    | Just wrapped <- wrapAllReturns (\e -> JsObject [ JsObjProp prop e ]) body ->
-        JsReturn (Just (JsCall (JsArrow [] wrapped) []))
-  other -> other
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts =
+  case mapExprsBottomUpOpt betaReduceExprOpt stmts of
+    Nothing -> mapBlocksBottomUpOpt false flattenWrappedReturnIifeOpt stmts
+    Just s1 -> Just (fromMaybe s1 (mapBlocksBottomUpOpt false flattenWrappedReturnIifeOpt s1))
+
+flattenWrappedReturnIifeOpt :: Array JsStmt -> Maybe (Array JsStmt)
+flattenWrappedReturnIifeOpt stmts = mapArrayOpt
+  ( \stmt -> case stmt of
+      JsReturn (Just (JsObject [ JsObjProp prop (JsCall (JsArrow [] body) []) ]))
+        | Just wrapped <- wrapAllReturns (\e -> JsObject [ JsObjProp prop e ]) body ->
+            Just (JsReturn (Just (JsCall (JsArrow [] wrapped) [])))
+      _ -> Nothing
+  )
+  stmts
 
 wrapAllReturns :: (JsExpr -> JsExpr) -> Array JsStmt -> Maybe (Array JsStmt)
 wrapAllReturns wrap = go []
@@ -57,27 +68,27 @@ wrapAllReturns wrap = go []
       JsForIn _ -> Nothing
       other -> go (A.snoc acc other) tail
 
-betaReduceExpr :: JsExpr -> JsExpr
-betaReduceExpr = case _ of
+betaReduceExprOpt :: JsExpr -> Maybe JsExpr
+betaReduceExprOpt = case _ of
   JsCall (JsCall (JsArrow [] body) []) []
     | Just reduced <- tryFlattenNullaryReturnIife body ->
-        JsCall (JsArrow [] reduced) []
+        Just (JsCall (JsArrow [] reduced) [])
   JsCall (JsCall (JsArrow [] body) []) argElems
     | Just argExprs <- extractPlainArgs argElems
     , A.length argExprs == 1
     , Just arg0 <- A.head argExprs
     , Just reduced <- tryPushArgIntoIife body arg0 ->
-        JsCall (JsArrow [] reduced) []
+        Just (JsCall (JsArrow [] reduced) [])
   JsCall (JsArrow params body) argElems
     | Just argExprs <- extractPlainArgs argElems
     , A.length params == A.length argExprs
-    , Just [ JsReturn (Just retExpr) ] <- Just body
+    , [ JsReturn (Just retExpr) ] <- body
     , A.all isSimpleAtom argExprs
     , Set.isEmpty (Set.intersection (Set.fromFoldable params) (allArgRefs argExprs)) ->
         -- Direct single-expression beta-reduction when arguments are atoms
         -- and params don't collide with argument references (avoiding TDZ).
-        JsCall (JsArrow [] (bindParamsStmts params argExprs [ JsReturn (Just retExpr) ])) []
-  other -> other
+        Just (JsCall (JsArrow [] (bindParamsStmts params argExprs [ JsReturn (Just retExpr) ])) [])
+  _ -> Nothing
 
 tryFlattenNullaryReturnIife :: Array JsStmt -> Maybe (Array JsStmt)
 tryFlattenNullaryReturnIife body = case A.unsnoc body of

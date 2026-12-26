@@ -18,8 +18,9 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
+import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Purjs.TastPass.Common.NeutralExpr (collectFlatApps, local, peel)
+import Purjs.TastPass.Common.NeutralExpr (appSpineHead, collectFlatApps, local, peel)
 import Purjs.TastPass.Common.Scope (allNonShadowedTracking, bindsLevel, hasFreeLevel)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Qualified(..))
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
@@ -75,21 +76,23 @@ isAtomicSub val body = case peel val of
   _ -> false
 
 capturesAny :: Level -> Set Level -> NeutralExpr -> Boolean
-capturesAny target fvs = not <<< go false
+capturesAny target fvs expr =
+  if Set.isEmpty fvs then false
+  else not (go false expr)
   where
   go shadowed (NeutralExpr syntax) = case syntax of
     Local _ l -> l /= target || not shadowed
     other -> allNonShadowedTracking target fvs shadowed go other
 
 allUsesAreCalls :: Level -> Set Level -> NeutralExpr -> Boolean
-allUsesAreCalls target fvs = go false
+allUsesAreCalls target fvs expr0 = go false expr0
   where
   go shadowed expr@(NeutralExpr syntax) = case syntax of
     Local _ l -> l /= target
     App _ _
-      | Tuple head callArgs <- collectFlatApps expr
-      , Local _ l <- peel head
-      , l == target ->
+      | Local _ l <- peel (appSpineHead expr)
+      , l == target
+      , Tuple _ callArgs <- collectFlatApps expr ->
           not shadowed && A.all (go shadowed) callArgs
     UncurriedApp fn callArgs
       | Local _ l <- peel fn

@@ -5,6 +5,8 @@
 -- | chained ternary checks.
 module Purjs.JsPass.MaybeDeforest
   ( run
+  , runOpt
+  , runWithTagsOpt
   ) where
 
 import Prelude
@@ -13,7 +15,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsBinaryOp(..)
@@ -26,7 +28,7 @@ import Purjs.JsPass.AstUtil
   , endsWithControlTransfer
   , isPureExpr
   , isSimpleAtom
-  , mapBlocksBottomUp
+  , mapBlocksBottomUpOpt
   )
 import Purjs.JsPass.MaybeDeforest.Fields
   ( CtorApp
@@ -52,11 +54,13 @@ import Purjs.JsPass.MaybeDeforest.IifeCtor
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts =
-  let
-    constTags = collectConstTagFns stmts
-  in
-    mapBlocksBottomUp false (rewriteBlock constTags) stmts
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = runWithTagsOpt (collectConstTagFns stmts) stmts
+
+runWithTagsOpt :: ConstTagMap -> Array JsStmt -> Maybe (Array JsStmt)
+runWithTagsOpt constTags stmts = mapBlocksBottomUpOpt false (rewriteBlockOpt constTags) stmts
 
 type RewriteStep =
   { nextIx :: Int
@@ -64,9 +68,18 @@ type RewriteStep =
   }
 
 rewriteBlock :: ConstTagMap -> Array JsStmt -> Array JsStmt
-rewriteBlock constTags stmts = go 0 []
+rewriteBlock constTags stmts = fromMaybe stmts (rewriteBlockOpt constTags stmts)
+
+rewriteBlockOpt :: ConstTagMap -> Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt constTags stmts = scan 0
   where
   len = Array.length stmts
+
+  scan ix
+    | ix >= len = Nothing
+    | otherwise = case tryRewriteAt constTags stmts ix of
+        Just { nextIx, emitted } -> Just (go nextIx (Array.slice 0 ix stmts <> emitted))
+        Nothing -> scan (ix + 1)
 
   go ix acc
     | ix >= len = acc

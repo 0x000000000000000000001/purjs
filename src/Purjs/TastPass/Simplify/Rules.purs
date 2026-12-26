@@ -5,8 +5,9 @@
 -- |    (`OpIsTag q x => CtorSaturated q [x._0, ..., x._n]` -> `x`).
 -- | 4. Detection of single-use partial `traverseArrayImpl` bindings for fusion.
 module Purjs.TastPass.Simplify.Rules
-  ( tryApplyPureFfi
+  ( tryApplyPureFfiDirect
   , mergeRecordUpdate
+  , matchIdentityCtorArm
   , simplifyIdentityCtorArm
   , matchNullaryTag
   , caseOfCaseFits
@@ -16,19 +17,17 @@ module Purjs.TastPass.Simplify.Rules
 
 import Prelude
 
-import Control.Monad.State (State)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (any)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), isJust)
-import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.Foreign.PureFfi (PureFfiMap, PureFfiRule(..))
-import Purjs.TastPass.Common.Freshen (freshLevel)
 import Purjs.TastPass.Common.NeutralExpr (peel)
 import Purjs.TastPass.Common.Scope (exprSizeCap)
+import Purjs.TastPass.Common.ScopeWalk (syntaxAny)
 import Purjs.TastPass.Simplify.EtaLift (canEtaLift)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
@@ -47,33 +46,37 @@ import PureScript.Backend.Optimizer.Syntax
   , BackendOperatorNum(..)
   , BackendOperatorOrd(..)
   , BackendSyntax(..)
+  , Level
   , Pair(..)
   )
 
-tryApplyPureFfi
+tryApplyPureFfiDirect
   :: PureFfiMap
   -> (NeutralExpr -> Boolean)
+  -> (Int -> Tuple Int Level)
+  -> Int
   -> NeutralExpr
   -> NEA.NonEmptyArray NeutralExpr
-  -> State Int (Maybe NeutralExpr)
-tryApplyPureFfi pureFfi isPure fn args = case tryInlinePurePrim isPure fn args of
-  Just rewritten -> pure (Just rewritten)
-  Nothing ->
-    tryInlinePrimOrd isPure fn args >>= case _ of
-      Just rewritten -> pure (Just rewritten)
-      Nothing
-        | Map.isEmpty pureFfi -> pure Nothing
-        | Var q <- peel fn
-        , Just rule <- Map.lookup q pureFfi ->
-            applyPureFfiRule isPure rule (NEA.toArray args)
-        | otherwise -> pure Nothing
+  -> Maybe (Tuple Int NeutralExpr)
+tryApplyPureFfiDirect pureFfi isPure allocLvl n0 fn args = case tryInlinePurePrim isPure fn args of
+  Just rewritten -> Just (Tuple n0 rewritten)
+  Nothing -> case tryInlinePrimOrdDirect isPure allocLvl n0 fn args of
+    Just r -> Just r
+    Nothing
+      | Map.isEmpty pureFfi -> Nothing
+      | Var q <- peel fn
+      , Just rule <- Map.lookup q pureFfi ->
+          applyPureFfiRuleDirect isPure allocLvl n0 rule (NEA.toArray args)
+      | otherwise -> Nothing
 
-tryInlinePrimOrd
+tryInlinePrimOrdDirect
   :: (NeutralExpr -> Boolean)
+  -> (Int -> Tuple Int Level)
+  -> Int
   -> NeutralExpr
   -> NEA.NonEmptyArray NeutralExpr
-  -> State Int (Maybe NeutralExpr)
-tryInlinePrimOrd isPure fn args = case peel fn, NEA.toArray args of
+  -> Maybe (Tuple Int NeutralExpr)
+tryInlinePrimOrdDirect isPure allocLvl n0 fn args = case peel fn, NEA.toArray args of
   Var (Qualified (Just (ModuleName "Data.Ord")) (Ident fnName)), aArr
     | Just mkOrd <- primOrdOp fnName
     , Just lt <- A.index aArr 0
@@ -81,10 +84,10 @@ tryInlinePrimOrd isPure fn args = case peel fn, NEA.toArray args of
     , Just gt <- A.index aArr 2
     , Just x <- A.index aArr 3
     , Just y <- A.index aArr 4
-    , isPure lt && isPure eq_ && isPure gt -> do
-        Tuple wrapX xRef <- bindIfNonAtom x
-        Tuple wrapY yRef <- bindIfNonAtom y
+    , isPure lt && isPure eq_ && isPure gt ->
         let
+          Tuple n1 (Tuple wrapX xRef) = bindIfNonAtom n0 x
+          Tuple n2 (Tuple wrapY yRef) = bindIfNonAtom n1 y
           branch = NeutralExpr
             ( Branch
                 ( NEA.cons' (Pair (NeutralExpr (PrimOp (Op2 (mkOrd OpLt) xRef yRef))) lt)
@@ -93,10 +96,12 @@ tryInlinePrimOrd isPure fn args = case peel fn, NEA.toArray args of
                 gt
             )
           res = wrapX (wrapY branch)
-        pure $ Just case NEA.fromArray (A.drop 5 aArr) of
-          Nothing -> res
-          Just rest -> NeutralExpr (App res rest)
-  _, _ -> pure Nothing
+          out = case NEA.fromArray (A.drop 5 aArr) of
+            Nothing -> res
+            Just rest -> NeutralExpr (App res rest)
+        in
+          Just (Tuple n2 out)
+  _, _ -> Nothing
   where
   primOrdOp = case _ of
     "ordIntImpl" -> Just OpIntOrd
@@ -106,13 +111,16 @@ tryInlinePrimOrd isPure fn args = case peel fn, NEA.toArray args of
     "ordBooleanImpl" -> Just OpBooleanOrd
     _ -> Nothing
 
-  bindIfNonAtom e = case peel e of
-    Local _ _ -> pure (Tuple identity e)
-    Var _ -> pure (Tuple identity e)
-    Lit _ -> pure (Tuple identity e)
-    _ -> do
-      l <- freshLevel
-      pure (Tuple (\body -> NeutralExpr (Let Nothing l e body)) (NeutralExpr (Local Nothing l)))
+  bindIfNonAtom n e = case peel e of
+    Local _ _ -> Tuple n (Tuple identity e)
+    Var _ -> Tuple n (Tuple identity e)
+    Lit _ -> Tuple n (Tuple identity e)
+    _ ->
+      let
+        Tuple n' l = allocLvl n
+      in
+        Tuple n'
+          (Tuple (\body -> NeutralExpr (Let Nothing l e body)) (NeutralExpr (Local Nothing l)))
 
 tryInlinePurePrim
   :: (NeutralExpr -> Boolean) -> NeutralExpr -> NEA.NonEmptyArray NeutralExpr -> Maybe NeutralExpr
@@ -146,14 +154,19 @@ tryInlinePurePrim isPure fn args = case peel fn, NEA.toArray args of
             _, _ -> Nothing
   _, _ -> Nothing
 
-applyPureFfiRule
-  :: (NeutralExpr -> Boolean) -> PureFfiRule -> Array NeutralExpr -> State Int (Maybe NeutralExpr)
-applyPureFfiRule isPure rule aArr =
+applyPureFfiRuleDirect
+  :: (NeutralExpr -> Boolean)
+  -> (Int -> Tuple Int Level)
+  -> Int
+  -> PureFfiRule
+  -> Array NeutralExpr
+  -> Maybe (Tuple Int NeutralExpr)
+applyPureFfiRuleDirect isPure allocLvl n0 rule aArr =
   let
     nArgs = A.length aArr
     applyRest base arity = case NEA.fromArray (A.drop arity aArr) of
-      Nothing -> Just base
-      Just rest -> Just (NeutralExpr (App base rest))
+      Nothing -> Just (Tuple n0 base)
+      Just rest -> Just (Tuple n0 (NeutralExpr (App base rest)))
     allDroppedPure arity keptSet =
       A.all identity
         (A.mapWithIndex (\i a -> A.elem i keptSet || isPure a) (A.take arity aArr))
@@ -161,36 +174,49 @@ applyPureFfiRule isPure rule aArr =
     case rule of
       FfiProj { arity, index }
         | nArgs >= arity, allDroppedPure arity [ index ], Just target <- A.index aArr index ->
-            pure (applyRest target arity)
+            applyRest target arity
         | nArgs < arity, allDroppedPure nArgs [ index ] ->
-            etaExpandFfi aArr arity (\full -> A.index full index)
+            etaExpandFfiDirect allocLvl n0 aArr arity (\full -> A.index full index)
       FfiApply { arity, fnIndex, argIndices }
         | nArgs >= arity
         , allDroppedPure arity (A.cons fnIndex argIndices)
         , Just body <- buildFfiApply aArr fnIndex argIndices ->
-            pure (applyRest body arity)
+            applyRest body arity
         | nArgs < arity, allDroppedPure nArgs (A.cons fnIndex argIndices) ->
-            etaExpandFfi aArr arity (\full -> buildFfiApply full fnIndex argIndices)
+            etaExpandFfiDirect allocLvl n0 aArr arity
+              (\full -> buildFfiApply full fnIndex argIndices)
       FfiApplyEmptyObj { arity, fnIndex }
         | nArgs >= arity
         , allDroppedPure arity [ fnIndex ]
         , Just body <- buildFfiEmptyObj aArr fnIndex ->
-            pure (applyRest body arity)
+            applyRest body arity
         | nArgs < arity, allDroppedPure nArgs [ fnIndex ] ->
-            etaExpandFfi aArr arity (\full -> buildFfiEmptyObj full fnIndex)
-      _ -> pure Nothing
+            etaExpandFfiDirect allocLvl n0 aArr arity (\full -> buildFfiEmptyObj full fnIndex)
+      _ -> Nothing
 
-etaExpandFfi
-  :: Array NeutralExpr
+etaExpandFfiDirect
+  :: (Int -> Tuple Int Level)
+  -> Int
+  -> Array NeutralExpr
   -> Int
   -> (Array NeutralExpr -> Maybe NeutralExpr)
-  -> State Int (Maybe NeutralExpr)
-etaExpandFfi aArr arity mkBody = do
-  missing <- traverse (\_ -> Tuple Nothing <$> freshLevel) (A.range (A.length aArr) (arity - 1))
-  let fullArgs = aArr <> map (\(Tuple id l) -> NeutralExpr (Local id l)) missing
-  case NEA.fromArray missing, mkBody fullArgs of
-    Just neMissing, Just body -> pure (Just (NeutralExpr (Abs neMissing body)))
-    _, _ -> pure Nothing
+  -> Maybe (Tuple Int NeutralExpr)
+etaExpandFfiDirect allocLvl n0 aArr arity mkBody =
+  let
+    need = arity - A.length aArr
+    go i n acc
+      | i >= need = Tuple n acc
+      | otherwise =
+          let
+            Tuple n' l = allocLvl n
+          in
+            go (i + 1) n' (A.snoc acc (Tuple Nothing l))
+    Tuple n1 missing = go 0 n0 []
+    fullArgs = aArr <> map (\(Tuple id l) -> NeutralExpr (Local id l)) missing
+  in
+    case NEA.fromArray missing, mkBody fullArgs of
+      Just neMissing, Just body -> Just (Tuple n1 (NeutralExpr (Abs neMissing body)))
+      _, _ -> Nothing
 
 buildFfiApply :: Array NeutralExpr -> Int -> Array Int -> Maybe NeutralExpr
 buildFfiApply arr fnIndex argIndices = do
@@ -357,4 +383,4 @@ moduleNeedsPreSimplify pureFfi mod =
         (\(Pair c b) -> isJust (matchIdentityCtorArm c b) || exprHasTrigger c || exprHasTrigger b)
         pairs
         || exprHasTrigger def
-    other -> any exprHasTrigger other
+    other -> syntaxAny exprHasTrigger other

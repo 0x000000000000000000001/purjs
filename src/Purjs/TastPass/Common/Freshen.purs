@@ -1,105 +1,154 @@
--- | Monotonic binder alpha-renaming (`State Int`) for `Purjs.TastPass`.
+-- | Monotonic binder alpha-renaming for `Purjs.TastPass` (direct uncurried
+-- | state-threading without `Control.Monad.State` or `Traversable` closures).
 module Purjs.TastPass.Common.Freshen
   ( freshLevel
+  , freshenAbsDirect
   , freshenAbsM
+  , freshenBindersDirect
   , freshenBindersM
+  , freshenWithEnvDirect
   ) where
 
 import Prelude
 
-import Control.Monad.State (State, get, modify_)
+import Control.Monad.State (State, get, put)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
-import Data.Foldable (foldM)
-import Data.List (List(..))
-import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.TastPass.Common.NeutralExpr (Binder)
+import Purjs.TastPass.Common.ScopeWalk (stateArray, stateNea, stateSyntax)
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..), Level(..))
 
 freshLevel :: State Int Level
 freshLevel = do
   n <- get
-  modify_ (_ + 1)
+  put (n + 1)
   pure (Level n)
 
-freshenPair :: Map Binder Level -> Binder -> State Int (Tuple (Map Binder Level) Binder)
-freshenPair env b@(Tuple mbId _) = do
-  l' <- freshLevel
-  pure (Tuple (Map.insert b l' env) (Tuple mbId l'))
-
-freshenBindersArr
-  :: Map Binder Level -> Array Binder -> State Int (Tuple (Map Binder Level) (Array Binder))
-freshenBindersArr env0 bs = do
-  Tuple env' rev <- foldM step (Tuple env0 Nil) bs
-  pure (Tuple env' (A.fromFoldable (List.reverse rev)))
-  where
-  step (Tuple env acc) b = do
-    Tuple env' b' <- freshenPair env b
-    pure (Tuple env' (Cons b' acc))
-
-freshenBindersNea
+freshenBindersArrDirect
   :: Map Binder Level
+  -> Int
+  -> Array Binder
+  -> Tuple Int (Tuple (Map Binder Level) (Array Binder))
+freshenBindersArrDirect env0 n0 bs =
+  let
+    Tuple (Tuple n1 env1) out = stateArray step (Tuple n0 env0) bs
+  in
+    Tuple n1 (Tuple env1 out)
+  where
+  step (Tuple n env) b@(Tuple mbId _) =
+    let
+      l' = Level n
+    in
+      Tuple (Tuple (n + 1) (Map.insert b l' env)) (Tuple mbId l')
+
+freshenBindersNeaDirect
+  :: Map Binder Level
+  -> Int
   -> NEA.NonEmptyArray Binder
-  -> State Int (Tuple (Map Binder Level) (NEA.NonEmptyArray Binder))
-freshenBindersNea env0 ps = case A.uncons (NEA.toArray ps) of
-  Nothing -> pure (Tuple env0 ps)
-  Just { head, tail } -> do
-    Tuple env1 h' <- freshenPair env0 head
-    Tuple env2 t' <- freshenBindersArr env1 tail
-    pure (Tuple env2 (NEA.cons' h' t'))
+  -> Tuple Int (Tuple (Map Binder Level) (NEA.NonEmptyArray Binder))
+freshenBindersNeaDirect env0 n0 ps =
+  let
+    Tuple (Tuple n1 env1) out = stateNea step (Tuple n0 env0) ps
+  in
+    Tuple n1 (Tuple env1 out)
+  where
+  step (Tuple n env) b@(Tuple mbId _) =
+    let
+      l' = Level n
+    in
+      Tuple (Tuple (n + 1) (Map.insert b l' env)) (Tuple mbId l')
+
+freshenBindersDirect :: Int -> NeutralExpr -> Tuple Int NeutralExpr
+freshenBindersDirect n0 expr = freshenWithEnvDirect Map.empty n0 expr
+
+freshenAbsDirect
+  :: Int
+  -> NEA.NonEmptyArray Binder
+  -> NeutralExpr
+  -> Tuple Int (Tuple (NEA.NonEmptyArray Binder) NeutralExpr)
+freshenAbsDirect n0 params body =
+  let
+    Tuple n1 (Tuple env' ps') = freshenBindersNeaDirect Map.empty n0 params
+    Tuple n2 body' = freshenWithEnvDirect env' n1 body
+  in
+    Tuple n2 (Tuple ps' body')
+
+freshenWithEnvDirect :: Map Binder Level -> Int -> NeutralExpr -> Tuple Int NeutralExpr
+freshenWithEnvDirect env n0 expr@(NeutralExpr syntax) = case syntax of
+  Local mbId l ->
+    case Map.lookup (Tuple mbId l) env of
+      Just l' -> Tuple n0 (NeutralExpr (Local mbId l'))
+      Nothing -> Tuple n0 expr
+  Let ident l v b ->
+    let
+      Tuple n1 v' = freshenWithEnvDirect env n0 v
+      l' = Level n1
+      Tuple n2 b' = freshenWithEnvDirect (Map.insert (Tuple ident l) l' env) (n1 + 1) b
+    in
+      Tuple n2 (NeutralExpr (Let ident l' v' b'))
+  EffectBind ident l v b ->
+    let
+      Tuple n1 v' = freshenWithEnvDirect env n0 v
+      l' = Level n1
+      Tuple n2 b' = freshenWithEnvDirect (Map.insert (Tuple ident l) l' env) (n1 + 1) b
+    in
+      Tuple n2 (NeutralExpr (EffectBind ident l' v' b'))
+  Abs params b ->
+    let
+      Tuple n1 (Tuple env' ps') = freshenBindersNeaDirect env n0 params
+      Tuple n2 b' = freshenWithEnvDirect env' n1 b
+    in
+      Tuple n2 (NeutralExpr (Abs ps' b'))
+  UncurriedAbs params b ->
+    let
+      Tuple n1 (Tuple env' ps') = freshenBindersArrDirect env n0 params
+      Tuple n2 b' = freshenWithEnvDirect env' n1 b
+    in
+      Tuple n2 (NeutralExpr (UncurriedAbs ps' b'))
+  UncurriedEffectAbs params b ->
+    let
+      Tuple n1 (Tuple env' ps') = freshenBindersArrDirect env n0 params
+      Tuple n2 b' = freshenWithEnvDirect env' n1 b
+    in
+      Tuple n2 (NeutralExpr (UncurriedEffectAbs ps' b'))
+  LetRec l binds b ->
+    let
+      l' = Level n0
+      env' = A.foldl (\acc (Tuple id _) -> Map.insert (Tuple (Just id) l) l' acc) env
+        (NEA.toArray binds)
+      Tuple n1 binds' = stateNea
+        ( \n (Tuple id v) ->
+            let Tuple n' v' = freshenWithEnvDirect env' n v in Tuple n' (Tuple id v')
+        )
+        (n0 + 1)
+        binds
+      Tuple n2 b' = freshenWithEnvDirect env' n1 b
+    in
+      Tuple n2 (NeutralExpr (LetRec l' binds' b'))
+  other ->
+    let
+      Tuple n1 s' = stateSyntax (freshenWithEnvDirect env) n0 other
+    in
+      Tuple n1 (NeutralExpr s')
 
 freshenBindersM :: NeutralExpr -> State Int NeutralExpr
-freshenBindersM = freshenWithEnv Map.empty
+freshenBindersM expr = do
+  n0 <- get
+  let Tuple n1 res = freshenBindersDirect n0 expr
+  put n1
+  pure res
 
 freshenAbsM
   :: NEA.NonEmptyArray Binder
   -> NeutralExpr
   -> State Int (Tuple (NEA.NonEmptyArray Binder) NeutralExpr)
 freshenAbsM params body = do
-  Tuple env' ps' <- freshenBindersNea Map.empty params
-  body' <- freshenWithEnv env' body
-  pure (Tuple ps' body')
-
-freshenWithEnv :: Map Binder Level -> NeutralExpr -> State Int NeutralExpr
-freshenWithEnv env (NeutralExpr syntax) = case syntax of
-  Local mbId l ->
-    case Map.lookup (Tuple mbId l) env of
-      Just l' -> pure (NeutralExpr (Local mbId l'))
-      Nothing -> pure (NeutralExpr (Local mbId l))
-  Let ident l v b -> do
-    v' <- freshenWithEnv env v
-    l' <- freshLevel
-    b' <- freshenWithEnv (Map.insert (Tuple ident l) l' env) b
-    pure (NeutralExpr (Let ident l' v' b'))
-  EffectBind ident l v b -> do
-    v' <- freshenWithEnv env v
-    l' <- freshLevel
-    b' <- freshenWithEnv (Map.insert (Tuple ident l) l' env) b
-    pure (NeutralExpr (EffectBind ident l' v' b'))
-  Abs params b -> do
-    Tuple env' ps' <- freshenBindersNea env params
-    b' <- freshenWithEnv env' b
-    pure (NeutralExpr (Abs ps' b'))
-  UncurriedAbs params b -> do
-    Tuple env' ps' <- freshenBindersArr env params
-    b' <- freshenWithEnv env' b
-    pure (NeutralExpr (UncurriedAbs ps' b'))
-  UncurriedEffectAbs params b -> do
-    Tuple env' ps' <- freshenBindersArr env params
-    b' <- freshenWithEnv env' b
-    pure (NeutralExpr (UncurriedEffectAbs ps' b'))
-  LetRec l binds b -> do
-    l' <- freshLevel
-    let
-      env' = A.foldl (\acc (Tuple id _) -> Map.insert (Tuple (Just id) l) l' acc) env
-        (NEA.toArray binds)
-    binds' <- traverse (\(Tuple id v) -> Tuple id <$> freshenWithEnv env' v) binds
-    b' <- freshenWithEnv env' b
-    pure (NeutralExpr (LetRec l' binds' b'))
-  other -> NeutralExpr <$> traverse (freshenWithEnv env) other
+  n0 <- get
+  let Tuple n1 res = freshenAbsDirect n0 params body
+  put n1
+  pure res

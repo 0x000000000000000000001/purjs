@@ -6,6 +6,7 @@
 -- | while preserving aliasing and simultaneous-update semantics.
 module Purjs.JsPass.TcoRecordOpt
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -32,7 +33,7 @@ import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , isSimpleAtom
   , localRefsInExpr
-  , mapBlocksBottomUp
+  , mapBlocksBottomUpOpt
   )
 import Purjs.JsPass.TcoRecordOpt.Shape
   ( ShapeKind(..)
@@ -46,17 +47,21 @@ import Purjs.JsPass.TcoRecordOpt.Shape
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false (iterateFix 8)
+run stmts = fromMaybe stmts (runOpt stmts)
 
-iterateFix :: Int -> Array JsStmt -> Array JsStmt
-iterateFix remaining stmts
-  | remaining <= 0 = stmts
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapBlocksBottomUpOpt false (iterateFixOpt 8 false) stmts
+
+iterateFixOpt :: Int -> Boolean -> Array JsStmt -> Maybe (Array JsStmt)
+iterateFixOpt remaining anyChanged stmts
+  | remaining <= 0 = if anyChanged then Just stmts else Nothing
   | otherwise =
       let
         res = rewriteBlockOnce stmts
       in
-        if res.changed then iterateFix (remaining - 1) res.stmts
-        else res.stmts
+        if res.changed then iterateFixOpt (remaining - 1) true res.stmts
+        else if anyChanged then Just stmts
+        else Nothing
 
 rewriteBlockOnce :: Array JsStmt -> { changed :: Boolean, stmts :: Array JsStmt }
 rewriteBlockOnce stmts = go 0 false []

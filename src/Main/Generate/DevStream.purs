@@ -20,7 +20,7 @@ import Data.Either (Either(..))
 import Data.Foldable (foldl, for_)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust)
+import Data.Maybe (Maybe(..), fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set as Set
 import Effect (Effect)
@@ -29,7 +29,7 @@ import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Main.Options (EmissionMode(..), Options)
 import Mu.Api as Mu
-import Purjs.Build.FileEmission (mkdirAndWriteIfChanged, writeFileDirect)
+import Purjs.Build.FileEmission (mkdirAndWriteIfChanged, writeFileDirect, writeModuleFilesDirect)
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
 import Purjs.CodeGen.DevDirect (codegenMuModule)
@@ -152,12 +152,14 @@ streamOne profile options foreignCache stateRef errRef cm = do
             { code: res.code, sourceMap: Just res.sourceMap }
         else { code: printModule jsMod, sourceMap: Nothing }
       let modDir = joinPath options.outputDir modNameStr
-      Profile.measureEffect profile "js.write" modNameStr do
-        for_ mbForeign \fSrc ->
-          writeFileDirect modDir (joinPath modDir "foreign.js") fSrc
-        writeFileDirect modDir (joinPath modDir "index.js") rendered.code
-        for_ rendered.sourceMap \sm ->
-          writeFileDirect modDir (joinPath modDir "index.js.map") sm
+      Profile.measureEffect profile "js.write" modNameStr $
+        writeModuleFilesDirect
+          modDir
+          rendered.code
+          (isJust mbForeign)
+          (fromMaybe "" mbForeign)
+          (isJust rendered.sourceMap)
+          (fromMaybe "" rendered.sourceMap)
       let hasMain = Array.elem "main" cm.coreModule.exports
       Ref.modify_
         ( \s ->

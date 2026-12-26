@@ -9,13 +9,14 @@
 -- |    Number, String, Char, and Boolean).
 module Purjs.JsPass.OrdDeforest
   ( run
+  , runOpt
   ) where
 
 import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -28,13 +29,19 @@ import Purjs.JsAst
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
   , isSimpleAtom
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   )
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = mapExprsBottomUp hoistStandaloneOrd <<< mapBlocksBottomUp false rewriteBlock
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts =
+  case mapBlocksBottomUpOpt false rewriteBlockOpt stmts of
+    Nothing -> mapExprsBottomUpOpt hoistStandaloneOrdOpt stmts
+    Just s1 -> Just (fromMaybe s1 (mapExprsBottomUpOpt hoistStandaloneOrdOpt s1))
 
 data PrimOrdKind = PrimInt | PrimNumber | PrimString | PrimChar | PrimBoolean
 
@@ -104,22 +111,26 @@ matchPrimCompare2 = case _ of
 
 -- | Replace any remaining standalone `ord<Prim>Impl(LT)(EQ)(GT)` with `ord<Prim>.compare`
 -- | and direct `ord<Prim>Impl(LT)(EQ)(GT)(a)(b) === 0/1/2` comparisons.
-hoistStandaloneOrd :: JsExpr -> JsExpr
-hoistStandaloneOrd expr = case expr of
+hoistStandaloneOrdOpt :: JsExpr -> Maybe JsExpr
+hoistStandaloneOrdOpt expr = case expr of
   JsBinary JsEq lhs rhs
     | Just cmp <- matchPrimCompare2 lhs
     , Just tag <- extractOrdTag rhs ->
         case tag of
-          0 -> JsBinary JsLt cmp.lhs cmp.rhs
-          2 -> JsBinary JsEq cmp.lhs cmp.rhs
-          1 | cmp.kind /= PrimNumber -> JsBinary JsGt cmp.lhs cmp.rhs
-          _ -> expr
+          0 -> Just (JsBinary JsLt cmp.lhs cmp.rhs)
+          2 -> Just (JsBinary JsEq cmp.lhs cmp.rhs)
+          1 | cmp.kind /= PrimNumber -> Just (JsBinary JsGt cmp.lhs cmp.rhs)
+          _ -> Nothing
   _ -> case matchOrdImpl3 expr of
     Just kind ->
-      JsProp
-        (JsVar (Qualified (Just (ModuleName "Data.Ord")) (JsUserIdent (Ident (ordDictName kind)))))
-        "compare"
-    Nothing -> expr
+      Just
+        ( JsProp
+            ( JsVar
+                (Qualified (Just (ModuleName "Data.Ord")) (JsUserIdent (Ident (ordDictName kind))))
+            )
+            "compare"
+        )
+    Nothing -> Nothing
 
 extractOrdTag :: JsExpr -> Maybe Int
 extractOrdTag = case _ of
@@ -127,10 +138,16 @@ extractOrdTag = case _ of
   JsComment _ (JsInt n) | n >= 0 && n <= 2 -> Just n
   _ -> Nothing
 
-rewriteBlock :: Array JsStmt -> Array JsStmt
-rewriteBlock stmts = go 0 []
+rewriteBlockOpt :: Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt stmts = scan 0
   where
   len = Array.length stmts
+
+  scan ix
+    | ix >= len = Nothing
+    | otherwise = case tryDeforestAt ix of
+        Just { nextIx, emitted } -> Just (go nextIx (Array.slice 0 ix stmts <> emitted))
+        Nothing -> scan (ix + 1)
 
   go ix acc
     | ix >= len = acc

@@ -37,7 +37,8 @@ runInit exitFailure args = case parseInitArgs args of
     let
       dir = opts.targetDir
       files =
-        [ { rel: "spago.yaml", body: starterSpagoYaml }
+        [ { rel: "package.json", body: starterPackageJson }
+        , { rel: "spago.yaml", body: starterSpagoYaml }
         , { rel: "src/Main.purs", body: starterMainPurs }
         , { rel: "src/Main.js", body: starterMainJs }
         , { rel: ".gitignore", body: starterGitignore }
@@ -71,6 +72,22 @@ runInit exitFailure args = case parseInitArgs args of
       Console.log "Next steps:"
       when (dir /= ".") $ Console.log ("  cd " <> dir)
       Console.log "  purjs --main Main && node output/Main/main.mjs"
+      Console.log "  purjs --daemon --dev --main Main   (fast inner loop)"
+
+starterPackageJson :: String
+starterPackageJson = String.joinWith "\n"
+  [ "{"
+  , "  \"name\": \"hello\","
+  , "  \"private\": true,"
+  , "  \"type\": \"module\","
+  , "  \"scripts\": {"
+  , "    \"dev\": \"purjs --daemon --dev --main Main\","
+  , "    \"build\": \"purjs --main Main\","
+  , "    \"start\": \"node output/Main/main.mjs\""
+  , "  }"
+  , "}"
+  , ""
+  ]
 
 starterSpagoYaml :: String
 starterSpagoYaml = String.joinWith "\n"

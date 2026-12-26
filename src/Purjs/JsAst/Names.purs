@@ -44,8 +44,94 @@ escapeModuleIdent mn =
 
 escapeIdent :: String -> String
 escapeIdent str
-  | Set.member str reservedNames = "$$" <> str
+  | isReservedName str = "$$" <> str
   | otherwise = escapeSpecial str
+
+-- | O(1) first-character + length dispatch for JS reserved names (avoids both
+-- | `Data.Set` binary search and 120-way linear string chains on AOT targets).
+isReservedName :: String -> Boolean
+isReservedName str =
+  let
+    len = SCU.length str
+  in
+    if len < 2 || len > 22 then false
+    else case SCU.charAt 0 str of
+      Just '$' -> str == "$runtime" || str == "$foreign"
+      Just 'A' ->
+        str == "AggregateError" || str == "Array" || str == "ArrayBuffer"
+          || str == "AsyncFunction"
+          || str == "AsyncGenerator"
+          || str == "AsyncGeneratorFunction"
+          || str == "Atomics"
+      Just 'B' ->
+        str == "BigInt" || str == "BigInt64Array" || str == "BigUint64Array" || str == "Boolean"
+      Just 'D' -> str == "DataView" || str == "Date"
+      Just 'E' -> str == "Error" || str == "EvalError"
+      Just 'F' -> str == "Float32Array" || str == "Float64Array" || str == "Function"
+      Just 'G' -> str == "Generator" || str == "GeneratorFunction"
+      Just 'I' ->
+        str == "Infinity" || str == "Int16Array" || str == "Int32Array"
+          || str == "Int8Array"
+          || str == "Intl"
+      Just 'J' -> str == "JSON"
+      Just 'M' -> str == "Map" || str == "Math"
+      Just 'N' -> str == "NaN" || str == "Number"
+      Just 'O' -> str == "Object"
+      Just 'P' -> str == "Promise" || str == "Proxy"
+      Just 'R' ->
+        str == "RangeError" || str == "ReferenceError" || str == "Reflect" || str == "RegExp"
+      Just 'S' ->
+        str == "Set" || str == "SharedArrayBuffer" || str == "String"
+          || str == "Symbol"
+          || str == "SyntaxError"
+      Just 'T' -> str == "TypeError"
+      Just 'U' ->
+        str == "URIError" || str == "Uint16Array" || str == "Uint32Array"
+          || str == "Uint8Array"
+          || str == "Uint8ClampedArray"
+      Just 'W' -> str == "WeakMap" || str == "WeakSet" || str == "WebAssembly"
+      Just 'a' -> str == "abstract" || str == "arguments" || str == "await"
+      Just 'b' -> str == "boolean" || str == "break" || str == "byte"
+      Just 'c' ->
+        str == "case" || str == "catch" || str == "char" || str == "class"
+          || str == "const"
+          || str == "continue"
+      Just 'd' ->
+        str == "debugger" || str == "default" || str == "delete"
+          || str == "do"
+          || str == "double"
+      Just 'e' ->
+        str == "else" || str == "enum" || str == "eval" || str == "export" || str == "extends"
+      Just 'f' ->
+        str == "false" || str == "final" || str == "finally"
+          || str == "float"
+          || str == "for"
+          || str == "function"
+      Just 'g' -> str == "get" || str == "globalThis" || str == "goto"
+      Just 'i' ->
+        str == "if" || str == "implements" || str == "import" || str == "in"
+          || str == "instanceof"
+          || str == "int"
+          || str == "interface"
+      Just 'l' -> str == "let" || str == "long"
+      Just 'n' -> str == "native" || str == "new" || str == "null"
+      Just 'p' -> str == "package" || str == "private" || str == "protected" || str == "public"
+      Just 'r' -> str == "return"
+      Just 's' ->
+        str == "set" || str == "short" || str == "static"
+          || str == "super"
+          || str == "switch"
+          || str == "synchronized"
+      Just 't' ->
+        str == "this" || str == "throw" || str == "throws" || str == "transient"
+          || str == "true"
+          || str == "try"
+          || str == "typeof"
+      Just 'u' -> str == "undefined"
+      Just 'v' -> str == "var" || str == "void" || str == "volatile"
+      Just 'w' -> str == "while" || str == "with"
+      Just 'y' -> str == "yield"
+      _ -> false
 
 escapeSpecial :: String -> String
 escapeSpecial str
