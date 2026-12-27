@@ -7,6 +7,8 @@ module Purjs.RuntimeNames
   , intModHelper
   , failHelper
   , leftClassHelper
+  , fromCodePointArrayHelper
+  , toCodePointArrayHelper
   , foreignNamespace
   ) where
 
@@ -30,6 +32,12 @@ failHelper = "fail"
 
 leftClassHelper :: String
 leftClassHelper = "$Left"
+
+fromCodePointArrayHelper :: String
+fromCodePointArrayHelper = "fromCodePointArray"
+
+toCodePointArrayHelper :: String
+toCodePointArrayHelper = "toCodePointArray"
 
 foreignNamespace :: String
 foreignNamespace = "$foreign"

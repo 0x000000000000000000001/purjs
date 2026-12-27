@@ -16,13 +16,22 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
-import Purjs.JsAst (JsArrayElem(..), JsBinaryOp(..), JsExpr(..), JsIdent, JsObjElem(..), JsStmt(..))
+import Purjs.JsAst
+  ( JsArrayElem(..)
+  , JsBinaryOp(..)
+  , JsExpr(..)
+  , JsIdent
+  , JsObjElem(..)
+  , JsStmt(..)
+  , JsUnaryOp(..)
+  )
 import Purjs.JsPass.AstUtil
   ( endsWithControlTransfer
+  , isImmutablePureExpr
   , isPureExpr
   , localRefsInExpr
   , mapBlocksBottomUp
@@ -92,7 +101,7 @@ cleanBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
 cleanBlock mutated stmts =
   let
     folded =
-      if Array.any needsGuardFold stmts then foldKnownGuards mutated Map.empty stmts
+      if Array.any needsGuardFold stmts then foldKnownGuards mutated emptyGuardState stmts
       else stmts
     pruned =
       if Array.length folded <= 1 then folded
@@ -119,19 +128,89 @@ type GuardState =
   , knownTags :: Map.Map JsIdent Int
   , knownEq :: Array (Tuple JsExpr JsExpr)
   , knownNotEq :: Array (Tuple JsExpr JsExpr)
+  , knownTruthy :: Array JsExpr
+  , knownFalsy :: Array JsExpr
   , out :: Array JsStmt
   }
 
-foldKnownGuards :: Set JsIdent -> Map.Map JsIdent Int -> Array JsStmt -> Array JsStmt
-foldKnownGuards mutated initTags stmts =
-  ( foldl step
-      { constInts: Map.empty, knownTags: initTags, knownEq: [], knownNotEq: [], out: [] }
-      stmts
-  ).out
-  where
-  isImmutablePure e =
-    isPureExpr e && Set.isEmpty (Set.intersection mutated (localRefsInExpr e))
+emptyGuardState :: GuardState
+emptyGuardState =
+  { constInts: Map.empty
+  , knownTags: Map.empty
+  , knownEq: []
+  , knownNotEq: []
+  , knownTruthy: []
+  , knownFalsy: []
+  , out: []
+  }
 
+dropBoundFacts :: Set JsIdent -> GuardState -> GuardState
+dropBoundFacts ids st
+  | Set.isEmpty ids = st
+  | otherwise =
+      let
+        keepExpr e = Set.isEmpty (Set.intersection ids (localRefsInExpr e))
+        keepPair (Tuple a b) = keepExpr a && keepExpr b
+      in
+        st
+          { constInts = foldl (flip Map.delete) st.constInts ids
+          , knownTags = foldl (flip Map.delete) st.knownTags ids
+          , knownEq = Array.filter keepPair st.knownEq
+          , knownNotEq = Array.filter keepPair st.knownNotEq
+          , knownTruthy = Array.filter keepExpr st.knownTruthy
+          , knownFalsy = Array.filter keepExpr st.knownFalsy
+          }
+
+dropPropFacts :: GuardState -> GuardState
+dropPropFacts st =
+  let
+    noProp = not <<< hasPropExpr
+    keepPair (Tuple a b) = noProp a && noProp b
+  in
+    st
+      { knownEq = Array.filter keepPair st.knownEq
+      , knownNotEq = Array.filter keepPair st.knownNotEq
+      , knownTruthy = Array.filter noProp st.knownTruthy
+      , knownFalsy = Array.filter noProp st.knownFalsy
+      }
+
+hasPropExpr :: JsExpr -> Boolean
+hasPropExpr = case _ of
+  JsProp _ _ -> true
+  JsUnary _ e -> hasPropExpr e
+  JsBinary _ a b -> hasPropExpr a || hasPropExpr b
+  JsTernary c t f -> hasPropExpr c || hasPropExpr t || hasPropExpr f
+  JsComment _ e -> hasPropExpr e
+  _ -> false
+
+isGuardExpr :: Set JsIdent -> JsExpr -> Boolean
+isGuardExpr mutated = go
+  where
+  go = case _ of
+    JsProp base prop | prop /= "value" && prop /= "length" -> go base
+    JsComment _ e -> go e
+    e -> isImmutablePureExpr mutated e
+
+assumeCond :: Set JsIdent -> Boolean -> JsExpr -> GuardState -> GuardState
+assumeCond mutated truthy cond st = case cond of
+  JsBinary JsEq a b | isGuardExpr mutated a && isGuardExpr mutated b ->
+    if truthy then st { knownEq = Array.snoc st.knownEq (Tuple a b) }
+    else st { knownNotEq = Array.snoc st.knownNotEq (Tuple a b) }
+  JsBinary JsNotEq a b | isGuardExpr mutated a && isGuardExpr mutated b ->
+    if truthy then st { knownNotEq = Array.snoc st.knownNotEq (Tuple a b) }
+    else st { knownEq = Array.snoc st.knownEq (Tuple a b) }
+  JsUnary JsNot inner | isGuardExpr mutated inner ->
+    if truthy then st { knownFalsy = Array.snoc st.knownFalsy inner }
+    else st { knownTruthy = Array.snoc st.knownTruthy inner }
+  e | isGuardExpr mutated e ->
+    if truthy then st { knownTruthy = Array.snoc st.knownTruthy e }
+    else st { knownFalsy = Array.snoc st.knownFalsy e }
+  _ -> st
+
+foldKnownGuards :: Set JsIdent -> GuardState -> Array JsStmt -> Array JsStmt
+foldKnownGuards mutated initState stmts =
+  (foldl step (initState { out = [] }) stmts).out
+  where
   step acc stmt = case stmt of
     JsConst bs
       | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs ->
@@ -139,38 +218,53 @@ foldKnownGuards mutated initTags stmts =
       | otherwise ->
           let
             arr = NonEmptyArray.toArray bs
+            ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
+            acc0 = dropBoundFacts ids acc
+            acc1 =
+              if Array.any (\(Tuple _ e) -> not (isPureExpr e)) arr then dropPropFacts acc0
+              else acc0
             nextInts = foldl
               ( \m (Tuple id e) -> case extractInt e of
                   Just n -> Map.insert id n m
-                  Nothing -> Map.delete id m
+                  Nothing -> m
               )
-              acc.constInts
+              acc1.constInts
               arr
-            nextTags = foldl (\m (Tuple id _) -> Map.delete id m) acc.knownTags arr
           in
-            acc { constInts = nextInts, knownTags = nextTags, out = Array.snoc acc.out stmt }
+            acc1 { constInts = nextInts, out = Array.snoc acc1.out stmt }
+    JsLet bs ->
+      let
+        arr = NonEmptyArray.toArray bs
+        ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
+        acc0 = dropBoundFacts ids acc
+        acc1 =
+          if Array.any (\(Tuple _ mb) -> maybe false (not <<< isPureExpr) mb) arr then
+            dropPropFacts acc0
+          else acc0
+      in
+        acc1 { out = Array.snoc acc1.out stmt }
     JsIf cond thenBody elseBody -> case evalKnownCond acc cond of
-      Just true -> acc { out = acc.out <> thenBody }
-      Just false -> acc { out = acc.out <> elseBody }
+      Just true -> (dropPropFacts acc) { out = acc.out <> foldKnownGuards mutated acc thenBody }
+      Just false -> (dropPropFacts acc) { out = acc.out <> foldKnownGuards mutated acc elseBody }
       Nothing ->
         let
-          thenTags = refineTagsFromCond mutated acc.knownTags cond
-          thenBody' =
-            if Map.isEmpty thenTags then thenBody else foldKnownGuards mutated thenTags thenBody
-          acc' = acc { out = Array.snoc acc.out (JsIf cond thenBody' elseBody) }
+          baseSt = if isPureExpr cond then acc else dropPropFacts acc
+          thenState = assumeCond mutated true cond
+            (baseSt { knownTags = refineTagsFromCond mutated baseSt.knownTags cond })
+          elseState = assumeCond mutated false cond baseSt
+          thenBody' = foldKnownGuards mutated thenState thenBody
+          elseBody' =
+            if Array.null elseBody then []
+            else foldKnownGuards mutated elseState elseBody
+          acc' = baseSt { out = Array.snoc acc.out (JsIf cond thenBody' elseBody') }
         in
-          if Array.null elseBody && endsWithControlTransfer thenBody' then
-            case cond of
-              JsBinary JsEq a b | isImmutablePure a && isImmutablePure b ->
-                acc' { knownNotEq = Array.snoc acc'.knownNotEq (Tuple a b) }
-              JsBinary JsNotEq a b | isImmutablePure a && isImmutablePure b ->
-                acc' { knownEq = Array.snoc acc'.knownEq (Tuple a b) }
-              _ -> acc'
-          else acc'
-    _ -> acc { out = Array.snoc acc.out stmt }
+          if Array.null elseBody' && endsWithControlTransfer thenBody' then
+            assumeCond mutated false cond acc'
+          else dropPropFacts acc'
+    _ -> (dropPropFacts acc) { out = Array.snoc acc.out stmt }
 
 evalKnownCond :: GuardState -> JsExpr -> Maybe Boolean
-evalKnownCond acc = case _ of
+evalKnownCond acc expr = case expr of
   JsBinary JsEq (JsProp (JsVar (Qualified Nothing id)) "tag") rhs
     | Just known <- Map.lookup id acc.knownTags, Just k <- extractInt rhs -> Just (known == k)
   JsBinary JsEq (JsVar (Qualified Nothing id)) rhs
@@ -183,7 +277,13 @@ evalKnownCond acc = case _ of
   JsBinary JsNotEq a b
     | hasPair a b acc.knownNotEq -> Just true
     | hasPair a b acc.knownEq -> Just false
-  _ -> Nothing
+  JsUnary JsNot inner
+    | Array.elem inner acc.knownFalsy -> Just true
+    | Array.elem inner acc.knownTruthy -> Just false
+  _
+    | Array.elem expr acc.knownTruthy -> Just true
+    | Array.elem expr acc.knownFalsy -> Just false
+    | otherwise -> Nothing
   where
   hasPair a b pairs =
     Array.any (\(Tuple x y) -> (x == a && y == b) || (x == b && y == a)) pairs

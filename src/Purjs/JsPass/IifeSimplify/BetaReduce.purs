@@ -88,7 +88,7 @@ tryFlattenNullaryReturnIife body = case A.unsnoc body of
     , Set.isEmpty (Set.intersection (declaredInStmts init) (declaredInStmts innerBody))
     , Set.isEmpty (Set.intersection (localRefsInStmts init) (declaredInStmts innerBody)) ->
         Just (init <> innerBody)
-  _ -> Nothing
+  _ -> tryInlineMultiNullaryArrows body
   where
   anyReturnIn = A.any \s -> case s of
     JsReturn _ -> true
@@ -97,6 +97,56 @@ tryFlattenNullaryReturnIife body = case A.unsnoc body of
     JsFor r -> anyReturnIn r.body
     JsForIn r -> anyReturnIn r.body
     _ -> false
+
+-- | Flatten multi-branch `(() => { if (c) { ... return () => b1; } return () => b2; })()()`
+-- | when every return in the outer IIFE returns a nullary arrow `() => inner`.
+tryInlineMultiNullaryArrows :: Array JsStmt -> Maybe (Array JsStmt)
+tryInlineMultiNullaryArrows body =
+  if not (allReturnsNullary body) then Nothing
+  else Just (inlineBlock Set.empty body)
+  where
+  allReturnsNullary = go false
+    where
+    go seen stmts = case A.uncons stmts of
+      Nothing -> seen
+      Just { head, tail } -> case head of
+        JsReturn (Just (JsArrow [] _)) -> go true tail
+        JsReturn _ -> false
+        JsIf _ t f ->
+          (not (hasAnyRet t) || allReturnsNullary t)
+            && (not (hasAnyRet f) || allReturnsNullary f)
+            && go (seen || hasAnyRet t || hasAnyRet f) tail
+        JsWhile _ b -> not (hasAnyRet b) && go seen tail
+        JsFor r -> not (hasAnyRet r.body) && go seen tail
+        JsForIn r -> not (hasAnyRet r.body) && go seen tail
+        _ -> go seen tail
+
+  hasAnyRet = A.any \s -> case s of
+    JsReturn _ -> true
+    JsIf _ t f -> hasAnyRet t || hasAnyRet f
+    JsWhile _ b -> hasAnyRet b
+    JsFor r -> hasAnyRet r.body
+    JsForIn r -> hasAnyRet r.body
+    _ -> false
+
+  inlineBlock outerDecls stmts =
+    let
+      blkDecls = Set.union outerDecls (declaredInStmts stmts)
+    in
+      A.concatMap (rwStmt blkDecls) stmts
+
+  rwStmt outerDecls = case _ of
+    JsReturn (Just (JsArrow [] innerBody)) ->
+      let
+        innerDecls = declaredInStmts innerBody
+      in
+        if Set.isEmpty (Set.intersection outerDecls innerDecls) then
+          ensureReturn innerBody
+        else
+          [ JsReturn (Just (JsCall (JsArrow [] innerBody) [])) ]
+    JsIf c t f ->
+      [ JsIf c (inlineBlock outerDecls t) (inlineBlock outerDecls f) ]
+    other -> [ other ]
 
 tryPushArgIntoIife :: Array JsStmt -> JsExpr -> Maybe (Array JsStmt)
 tryPushArgIntoIife body argExpr = do

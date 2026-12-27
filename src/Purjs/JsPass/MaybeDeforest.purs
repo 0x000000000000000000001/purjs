@@ -58,6 +58,7 @@ import Purjs.JsPass.MaybeDeforest.IifeCtor
   , tryRewriteCtorIifeConsumer
   , tryRewriteIifeChain
   )
+import Purjs.JsPass.MaybeDeforest.TernaryUnbox (tryUnboxTernaryCtor)
 import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -129,7 +130,9 @@ tryRewriteAt constTags mutated used stmts ix =
                     Nothing ->
                       case tryRewriteIifeChain constTags rw stmts ix of
                         Just r -> Just r
-                        Nothing -> tryRewriteCtorIifeConsumer mutated used rw stmts ix
+                        Nothing -> case tryRewriteCtorIifeConsumer mutated used rw stmts ix of
+                          Just r -> Just r
+                          Nothing -> tryUnboxTernaryCtor mutated used rw stmts ix
 
 tryRewriteTernaryChain
   :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep

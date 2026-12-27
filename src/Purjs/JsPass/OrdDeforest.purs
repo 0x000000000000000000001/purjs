@@ -38,7 +38,14 @@ import Purjs.JsPass.AstUtil
   , mapExprsBottomUp
   , mutatedVarsInStmts
   )
-import Purjs.JsPass.OrdDeforest.Iife (replaceOrdIifeInStmts)
+import Purjs.JsPass.OrdDeforest.Iife
+  ( collapseOrdTernary
+  , extractOrdTag
+  , isOrdCtor
+  , matchInlineOrdTernary
+  , matchOrdTagTernary
+  , replaceOrdIifeInStmts
+  )
 import Purjs.JsPass.Scope (allBoundInExpr, allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
@@ -102,11 +109,6 @@ matchOrdDictCompare = case _ of
       _ -> Nothing
   _ -> Nothing
 
-isOrderingCtor :: String -> JsExpr -> Boolean
-isOrderingCtor ctor = case _ of
-  JsVar (Qualified (Just (ModuleName "Data.Ordering")) (JsUserIdent (Ident name))) -> name == ctor
-  _ -> false
-
 -- | Match `Data_Ord.ord<Prim>Impl(LT)(EQ)(GT)`.
 matchOrdImpl3 :: JsExpr -> Maybe PrimOrdKind
 matchOrdImpl3 = case _ of
@@ -116,22 +118,21 @@ matchOrdImpl3 = case _ of
         [ JsArrayVal eq_ ]
     )
     [ JsArrayVal gt ]
-    | isOrderingCtor "LT" lt
-    , isOrderingCtor "EQ" eq_
-    , isOrderingCtor "GT" gt ->
+    | isOrdCtor "LT" lt
+    , isOrdCtor "EQ" eq_
+    , isOrdCtor "GT" gt ->
         matchOrdImplFn fn
   _ -> Nothing
 
--- | Match `ord<Prim>Impl(LT)(EQ)(GT)(a)(b)` or `ord<Prim>.compare(a)(b)`.
+-- | Match `ord<Prim>Impl(LT)(EQ)(GT)(a)(b)`, `ord<Prim>.compare(a)(b)`, or
+-- | inlined `a < b ? LT : a === b ? EQ : GT`.
 matchPrimCompare2 :: JsExpr -> Maybe { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr }
 matchPrimCompare2 = case _ of
   JsCall (JsCall base [ JsArrayVal lhs ]) [ JsArrayVal rhs ] ->
     case matchOrdImpl3 base of
       Just kind -> Just { kind, lhs, rhs }
-      Nothing -> case matchOrdDictCompare base of
-        Just kind -> Just { kind, lhs, rhs }
-        Nothing -> Nothing
-  _ -> Nothing
+      Nothing -> (\kind -> { kind, lhs, rhs }) <$> matchOrdDictCompare base
+  expr -> (\{ lhs, rhs } -> { kind: PrimNumber, lhs, rhs }) <$> matchInlineOrdTernary expr
 
 -- | Replace any remaining standalone `ord<Prim>Impl(LT)(EQ)(GT)` with `ord<Prim>.compare`
 -- | and direct `ord<Prim>Impl(LT)(EQ)(GT)(a)(b) === 0/1/2` comparisons.
@@ -150,13 +151,7 @@ hoistStandaloneOrd expr = case expr of
       JsProp
         (JsVar (Qualified (Just (ModuleName "Data.Ord")) (JsUserIdent (Ident (ordDictName kind)))))
         "compare"
-    Nothing -> expr
-
-extractOrdTag :: JsExpr -> Maybe Int
-extractOrdTag = case _ of
-  JsInt n | n >= 0 && n <= 2 -> Just n
-  JsComment _ (JsInt n) | n >= 0 && n <= 2 -> Just n
-  _ -> Nothing
+    Nothing -> collapseOrdTernary expr
 
 rewriteBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
 rewriteBlock mutated stmts = go 0 []
@@ -344,7 +339,14 @@ tryDeforestIifeAt mutated stmts ix = do
       ]
     bound = bindOrdOperands used cmpId true unsafeIds cmp.lhs cmp.rhs
     matchIife body = emitOrdExpr bound.lhs bound.rhs <$> matchOrdIifeBody cmpId body
-    rewritten = replaceOrdIifeInStmts matchIife rest
+    matchTern e =
+      ( \r -> emitOrdExpr bound.lhs bound.rhs
+          { lt: [ JsReturn (Just r.lt) ]
+          , gt: [ JsReturn (Just r.gt) ]
+          , eq: [ JsReturn (Just r.eq) ]
+          }
+      ) <$> matchOrdTagTernary cmpId e
+    rewritten = replaceOrdIifeInStmts matchIife matchTern rest
   if rewritten.count == 1 && countLocalRefsStmts cmpId rewritten.stmts == 0 then
     Just { prefix: bound.stmts, rest: rewritten.stmts }
   else Nothing
@@ -385,14 +387,7 @@ matchOrdIifeBody cmpId body = case matchThreeIfs of
     _, _ -> Nothing
 
 assignIfNoRef
-  :: JsIdent
-  -> Int
-  -> Array JsStmt
-  -> Int
-  -> Array JsStmt
-  -> Int
-  -> Array JsStmt
-  -> Maybe OrdBodies
+  :: JsIdent -> Int -> Array JsStmt -> Int -> Array JsStmt -> Int -> Array JsStmt -> Maybe OrdBodies
 assignIfNoRef cmpId t1 b1 t2 b2 t3 b3
   | countLocalRefsStmts cmpId b1 + countLocalRefsStmts cmpId b2 + countLocalRefsStmts cmpId b3 > 0 =
       Nothing

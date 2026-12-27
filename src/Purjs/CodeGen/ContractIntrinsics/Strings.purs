@@ -8,11 +8,13 @@ module Purjs.CodeGen.ContractIntrinsics.Strings
   , emitCodePointsLength
   , matchCodePointsSource
   , tryCodePointsApp
+  , tryCodeUnitsApp
   , tryShowApp
   ) where
 
 import Prelude
 
+import Data.Array as Array
 import Data.Array.NonEmpty as NEA
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
@@ -23,8 +25,9 @@ import Purjs.JsAst
   , JsIdent
   , JsStmt(..)
   )
+import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Qualified(..))
 import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..))
 
 type StringsCtx env =
@@ -153,33 +156,7 @@ emitCodePointsLength genFresh codegenExpr env0 sTco =
 
 emitToCodePointArray :: forall env. StringsCtx env -> TcoExpr -> JsExpr
 emitToCodePointArray ctx sTco =
-  let
-    Tuple sId env1 = ctx.genFresh "cps" ctx.env
-    Tuple lId env2 = ctx.genFresh "cpl" env1
-    Tuple rId env3 = ctx.genFresh "cpr" env2
-    Tuple iId env4 = ctx.genFresh "cpi" env3
-    Tuple cpId _ = ctx.genFresh "cp" env4
-    sVar = JsVar (Qualified Nothing sId)
-    lVar = JsVar (Qualified Nothing lId)
-    rVar = JsVar (Qualified Nothing rId)
-    iVar = JsVar (Qualified Nothing iId)
-    cpVar = JsVar (Qualified Nothing cpId)
-  in
-    JsCall
-      ( JsArrow []
-          [ mkConst sId (ctx.codegenExpr ctx.env sTco)
-          , mkConst lId (JsProp sVar "length")
-          , mkConst rId (JsArray [])
-          , JsLet (NEA.singleton (Tuple iId (Just (JsInt 0))))
-          , JsWhile (JsBinary JsLt iVar lVar)
-              [ mkConst cpId (cpAt sVar iVar)
-              , JsExprStmt (JsCall (JsProp rVar "push") [ JsArrayVal cpVar ])
-              , stepCp iVar cpVar
-              ]
-          , JsReturn (Just rVar)
-          ]
-      )
-      []
+  JsRuntimeCall RN.toCodePointArrayHelper [ ctx.codegenExpr ctx.env sTco ]
 
 emitCodePointsSlice :: forall env. Boolean -> StringsCtx env -> TcoExpr -> TcoExpr -> JsExpr
 emitCodePointsSlice isTake ctx nTco sTco =
@@ -298,40 +275,51 @@ emitCodePointAt ctx nTco sTco =
       []
 
 emitFromCodePointArray :: forall env. StringsCtx env -> TcoExpr -> JsExpr
-emitFromCodePointArray ctx cpsTco =
-  let
-    Tuple aId env1 = ctx.genFresh "cpa" ctx.env
-    Tuple lId env2 = ctx.genFresh "cpl" env1
-    Tuple rId env3 = ctx.genFresh "cpr" env2
-    Tuple iId _ = ctx.genFresh "cpi" env3
-    aVar = JsVar (Qualified Nothing aId)
-    lVar = JsVar (Qualified Nothing lId)
-    rVar = JsVar (Qualified Nothing rId)
-    iVar = JsVar (Qualified Nothing iId)
-    chunkCall = fromCp
-      [ JsArraySpread
-          ( JsCall (JsProp aVar "slice")
-              [ JsArrayVal iVar, JsArrayVal (JsBinary JsAdd iVar (JsInt 4096)) ]
+emitFromCodePointArray ctx cpsTco = case cpsTco of
+  TcoExpr _ (Lit (LitArray elems))
+    | Array.null elems -> JsString ""
+    | Array.length elems < 4096 ->
+        fromCp (JsArrayVal <<< ctx.codegenExpr ctx.env <$> elems)
+  _ ->
+    JsRuntimeCall RN.fromCodePointArrayHelper [ ctx.codegenExpr ctx.env cpsTco ]
+
+tryCodeUnitsApp :: forall env. StringsCtx env -> String -> Array TcoExpr -> Maybe JsExpr
+tryCodeUnitsApp ctx fn args = case fn, args of
+  "contains", [ pat, s ] ->
+    Just
+      ( JsBinary JsNotEq
+          ( JsCall (JsProp (ctx.codegenExpr ctx.env s) "indexOf")
+              [ JsArrayVal (ctx.codegenExpr ctx.env pat) ]
           )
-      ]
+          (JsInt (-1))
+      )
+  "indexOf", [ pat, s ] ->
+    Just (emitStringFind ctx "indexOf" pat s)
+  "lastIndexOf", [ pat, s ] ->
+    Just (emitStringFind ctx "lastIndexOf" pat s)
+  "_lastIndexOf", [ justFn, nothingVal, pat, s ]
+    | isMaybeJust justFn && isMaybeNothing nothingVal ->
+        Just (emitStringFind ctx "lastIndexOf" pat s)
+  _, _ -> Nothing
+
+emitStringFind :: forall env. StringsCtx env -> String -> TcoExpr -> TcoExpr -> JsExpr
+emitStringFind ctx method pat s =
+  let
+    Tuple idxId env1 = ctx.genFresh "idx" ctx.env
+    idxVar = JsVar (Qualified Nothing idxId)
+    findCall = JsCall (JsProp (ctx.codegenExpr ctx.env s) method)
+      [ JsArrayVal (ctx.codegenExpr ctx.env pat) ]
   in
     JsCall
       ( JsArrow []
-          [ mkConst aId (ctx.codegenExpr ctx.env cpsTco)
-          , mkConst lId (JsProp aVar "length")
-          , JsIf (JsBinary JsLt lVar (JsInt 4096))
-              [ JsReturn (Just (fromCp [ JsArraySpread aVar ])) ]
-              []
-          , JsLet (NEA.singleton (Tuple rId (Just (JsString ""))))
-          , JsFor
-              { initIdent: iId
-              , initExpr: JsInt 0
-              , endIdent: Nothing
-              , cond: JsBinary JsLt iVar lVar
-              , step: JsAssign iVar (JsBinary JsAdd iVar (JsInt 4096))
-              , body: [ JsExprStmt (JsAssign rVar (JsBinary JsAdd rVar chunkCall)) ]
-              }
-          , JsReturn (Just rVar)
+          [ mkConst idxId findCall
+          , JsReturn
+              ( Just
+                  ( JsTernary (JsBinary JsEq idxVar (JsInt (-1)))
+                      ctx.ctorNothing
+                      (ctx.ctorJust env1 idxVar)
+                  )
+              )
           ]
       )
       []

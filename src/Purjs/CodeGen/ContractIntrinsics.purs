@@ -101,6 +101,8 @@ tryInlineExtraApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
       Strings.tryShowApp (toStringsCtx ctx) fn args
     "Data.String.CodePoints" | ctx.hasContract "Data.String.CodePoints" ->
       Strings.tryCodePointsApp (toStringsCtx ctx) fn args
+    "Data.String.CodeUnits" | ctx.hasContract "Data.String.CodeUnits" ->
+      Strings.tryCodeUnitsApp (toStringsCtx ctx) fn args
     "Record.Builder" | ctx.hasContract "Record.Builder" ->
       RecordBuilder.tryBuilderApp (toBuilderCtx ctx) fn args
     "Data.Traversable" | ctx.hasContract "Foreign.Object" -> tryTraversableObjApp ctx fn args

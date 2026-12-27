@@ -91,56 +91,139 @@ rewriteConstBlock stmts = go 0 []
   go ix acc
     | ix >= len = acc
     | otherwise = case tryInlineConstAt stmts acc ix of
-        Just emitted -> go (ix + 2) (acc <> emitted)
+        Just { consumed, emitted } -> go (ix + consumed) (acc <> emitted)
         Nothing -> case Array.index stmts ix of
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
-tryInlineConstAt :: Array JsStmt -> Array JsStmt -> Int -> Maybe (Array JsStmt)
+tryInlineConstAt
+  :: Array JsStmt -> Array JsStmt -> Int -> Maybe { consumed :: Int, emitted :: Array JsStmt }
 tryInlineConstAt stmts prefix ix = do
   stmt0 <- Array.index stmts ix
-  stmt1 <- Array.index stmts (ix + 1)
-  case stmt0, stmt1 of
-    JsConst bs0, JsConst bs1
+  case stmt0 of
+    JsConst bs0
       | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs0
-      , [ Tuple resId (JsCall (JsVar (Qualified Nothing callId)) args) ] <-
+      , countLocalRefsStmts fnId body == 0 ->
+          case tryMatchCallAt stmts prefix ix fnId params body 1 of
+            Just r -> Just r
+            Nothing -> tryMatchCallAt stmts prefix ix fnId params body 2
+    _ -> Nothing
+
+tryMatchCallAt
+  :: Array JsStmt
+  -> Array JsStmt
+  -> Int
+  -> JsIdent
+  -> Array JsIdent
+  -> Array JsStmt
+  -> Int
+  -> Maybe { consumed :: Int, emitted :: Array JsStmt }
+tryMatchCallAt stmts prefix ix fnId params body gap = do
+  let
+    mid = Array.slice (ix + 1) (ix + gap) stmts
+    callIx = ix + gap
+  stmtCall <- Array.index stmts callIx
+  let suffix = Array.drop (callIx + 1) stmts
+  if countLocalRefsStmts fnId mid > 0 then Nothing
+  else case stmtCall of
+    JsConst bs1
+      | [ Tuple resId (JsCall (JsVar (Qualified Nothing callId)) args) ] <-
           NonEmptyArray.toArray bs1
       , fnId == callId
       , fnId /= resId
-      , countLocalRefsStmts fnId body == 0
       , Just argExprs <- BetaReduce.extractPlainArgs args
       , Array.length params == Array.length argExprs ->
+          inlineCallInto mid prefix suffix fnId resId true params body argExprs (gap + 1)
+    JsExprStmt
+      (JsAssign (JsVar (Qualified Nothing resId)) (JsCall (JsVar (Qualified Nothing callId)) args))
+      | fnId == callId
+      , fnId /= resId
+      , Just argExprs <- BetaReduce.extractPlainArgs args
+      , Array.length params == Array.length argExprs ->
+          inlineCallInto mid prefix suffix fnId resId false params body argExprs (gap + 1)
+    _ -> Nothing
+
+inlineCallInto
+  :: Array JsStmt
+  -> Array JsStmt
+  -> Array JsStmt
+  -> JsIdent
+  -> JsIdent
+  -> Boolean
+  -> Array JsIdent
+  -> Array JsStmt
+  -> Array JsExpr
+  -> Int
+  -> Maybe { consumed :: Int, emitted :: Array JsStmt }
+inlineCallInto mid prefix suffix fnId resId isConst params body argExprs consumed =
+  let
+    argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
+    midDecls = declaredInStmts mid
+    bodyFree = Set.difference (localRefsInStmts body) (Set.fromFoldable params)
+  in
+    if
+      countLocalRefsStmts fnId prefix > 0
+        || countLocalRefsStmts fnId suffix > 0
+        || Set.member fnId argRefs
+        || not (Set.isEmpty (Set.intersection midDecls bodyFree)) then
+      Nothing
+    else
+      let
+        outerDecls = Set.unions
+          [ Set.singleton resId
+          , declaredInStmts prefix
+          , localRefsInStmts prefix
+          , declaredInStmts mid
+          , localRefsInStmts mid
+          , declaredInStmts suffix
+          , localRefsInStmts suffix
+          , argRefs
+          ]
+        outerUsed = Set.unions
+          [ outerDecls
+          , allDeclaredInStmts prefix
+          , allDeclaredInStmts mid
+          , allDeclaredInStmts suffix
+          , allBoundInStmts body
+          , localRefsInStmts body
+          , Set.fromFoldable params
+          ]
+        inlined = simplifyCopyInit (bindParams outerDecls outerUsed params argExprs body)
+        lowered =
+          if isConst then lowerBoundBody outerUsed resId inlined
+          else lowerAssignBody outerUsed resId inlined
+      in
+        Just { consumed, emitted: mid <> lowered }
+
+lowerAssignBody :: Set JsIdent -> JsIdent -> Array JsStmt -> Array JsStmt
+lowerAssignBody used lhsId body =
+  let
+    resVar = JsVar (Qualified Nothing lhsId)
+    outId =
+      if Set.member lhsId (allBoundInStmts body) then
+        pickFresh (Set.union used (allBoundInStmts body)) (identToString lhsId <> "$r")
+      else lhsId
+    needTmp = outId /= lhsId
+    initLet = if needTmp then [ JsLet (NonEmptyArray.singleton (Tuple outId Nothing)) ] else []
+    finalize =
+      if not needTmp then []
+      else [ JsExprStmt (JsAssign resVar (JsVar (Qualified Nothing outId))) ]
+  in
+    case Array.unsnoc body of
+      Just { init, last: JsReturn (Just e) } | not (hasReturnInStmts init) ->
+        Array.snoc init (JsExprStmt (JsAssign resVar e))
+      Just { init, last: JsWhile (JsBool true) loopBody }
+        | not (hasReturnInStmts init) && returnsOnlyAtLoopTop loopBody ->
+            initLet <> init <> [ JsWhile (JsBool true) (rewriteReturns outId Nothing loopBody) ]
+              <> finalize
+      _ ->
+        if not (hasReturnInStmts body) then
+          Array.snoc body (JsExprStmt (JsAssign resVar JsUndefined))
+        else
           let
-            suffix = Array.drop (ix + 2) stmts
-            argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
+            lbl = pickFreshLabel (collectLabels body) "$inl"
           in
-            if
-              countLocalRefsStmts fnId prefix > 0
-                || countLocalRefsStmts fnId suffix > 0
-                || Set.member fnId argRefs then
-              Nothing
-            else
-              let
-                outerDecls = Set.unions
-                  [ Set.singleton resId
-                  , declaredInStmts prefix
-                  , localRefsInStmts prefix
-                  , declaredInStmts suffix
-                  , localRefsInStmts suffix
-                  , argRefs
-                  ]
-                outerUsed = Set.unions
-                  [ outerDecls
-                  , allDeclaredInStmts prefix
-                  , allDeclaredInStmts suffix
-                  , allBoundInStmts body
-                  , localRefsInStmts body
-                  , Set.fromFoldable params
-                  ]
-                inlined = simplifyCopyInit (bindParams outerDecls outerUsed params argExprs body)
-              in
-                Just (lowerBoundBody outerUsed resId inlined)
-    _, _ -> Nothing
+            initLet <> [ JsLabeled lbl (rewriteReturns outId (Just lbl) body) ] <> finalize
 
 lowerBoundBody :: Set JsIdent -> JsIdent -> Array JsStmt -> Array JsStmt
 lowerBoundBody used resId body =

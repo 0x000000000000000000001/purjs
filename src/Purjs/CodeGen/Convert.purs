@@ -1001,12 +1001,13 @@ codegenBlockBranches mode env bs def = case mode.return of
 
 codegenBindEffect :: CodegenEnv -> TcoExpr -> JsExpr
 codegenBindEffect env tcoExpr@(TcoExpr _ expr) = case expr of
-  PrimEffect a ->
-    codegenPrimEffect env a
-  EffectPure a ->
-    codegenExpr env a
-  Branch _ _ ->
-    JsCall (JsArrow [] (codegenBlockStatements effectMode env tcoExpr)) []
+  PrimEffect a -> codegenPrimEffect env a
+  EffectPure a -> codegenExpr env a
+  Branch _ _ -> runEffectBlock unit
+  EffectBind _ _ _ _ -> runEffectBlock unit
+  EffectDefer _ -> runEffectBlock unit
+  Let _ _ _ _ -> runEffectBlock unit
+  LetRec _ _ _ -> runEffectBlock unit
   App a bs
     | Just { expr: workerExpr, arity } <- lookupEffectWorker env a
     , NonEmptyArray.length bs == arity ->
@@ -1018,8 +1019,9 @@ codegenBindEffect env tcoExpr@(TcoExpr _ expr) = case expr of
             expr'
       _ ->
         JsCall (codegenExpr env a) (JsArrayVal <<< codegenExpr env <$> bs)
-  _ ->
-    JsCall (codegenExpr env tcoExpr) []
+  _ -> JsCall (codegenExpr env tcoExpr) []
+  where
+  runEffectBlock _ = JsCall (JsArrow [] (codegenBlockStatements effectMode env tcoExpr)) []
 
 codegenPrimEffect :: CodegenEnv -> BackendEffect TcoExpr -> JsExpr
 codegenPrimEffect env@(CodegenEnv { names }) = case _ of
@@ -1427,12 +1429,10 @@ inlineApp
     inlineForeach env arr args body
   "Control.Monad.ST.Internal", "while", InlineApp [ cond, body ] ->
     Just $ JsArrow []
-      [ JsWhile (JsCall (codegenExpr env cond) []) (codegenBlockStatements effectLoopMode env body)
-      ]
+      [ JsWhile (codegenBindEffect env cond) (codegenBlockStatements effectLoopMode env body) ]
   "Effect", "whileE", InlineApp [ cond, body ] ->
     Just $ JsArrow []
-      [ JsWhile (JsCall (codegenExpr env cond) []) (codegenBlockStatements effectLoopMode env body)
-      ]
+      [ JsWhile (codegenBindEffect env cond) (codegenBlockStatements effectLoopMode env body) ]
   "Effect", "untilE", InlineApp [ body ] ->
     Just $ JsArrow []
       [ JsWhile (JsBool true) (codegenBlockStatements (effectMode { return = UntilBreak }) env body)

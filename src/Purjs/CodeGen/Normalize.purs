@@ -25,6 +25,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Traversable (mapAccumL)
 import Data.Tuple (Tuple(..), fst, snd)
+import Purjs.CodeGen.Normalize.EffectDesugar as EffectDesugar
 import Purjs.CodeGen.TailBool as TailBool
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup)
 import PureScript.Backend.Optimizer.CoreFn
@@ -55,11 +56,13 @@ normalizeGroup modName devMode verifiedContracts g =
 normalizeExpr :: Boolean -> Set ModuleName -> NeutralExpr -> NeutralExpr
 normalizeExpr devMode verifiedContracts root =
   if devMode then goDev root
-  else snd
-    ( go (Set.member (ModuleName "Record.Builder") verifiedContracts) Map.empty
+  else
+    let
+      Tuple lvl1 expr1 = go (Set.member (ModuleName "Record.Builder") verifiedContracts) Map.empty
         (maxExprLevel root + 1)
         root
-    )
+    in
+      snd (EffectDesugar.desugarEffects lvl1 expr1)
 
 goDev :: NeutralExpr -> NeutralExpr
 goDev (NeutralExpr expr) = case expr of

@@ -3,6 +3,8 @@ module Purjs.JsPass.IifeSimplify.MultiReturn
   ( rewriteReturnsToAssign
   , canFlattenConstMultiReturn
   , flattenWhileCondIife
+  , stripVoidReturn
+  , canInlineConstInExpr
   ) where
 
 import Prelude
@@ -14,16 +16,21 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsExpr(..)
+  ( JsBinaryOp(..)
+  , JsExpr(..)
   , JsIdent
   , JsStmt(..)
   , JsUnaryOp(..)
   , identToString
   )
 import Purjs.JsPass.AstUtil
-  ( declaredInStmts
+  ( countLocalRefsExpr
+  , countLocalRefsStmts
+  , declaredInStmts
   , endsWithControlTransfer
   , hasReturnInStmts
+  , isPureExpr
+  , isSimpleAtom
   , localRefsInStmts
   )
 import Purjs.JsPass.Scope
@@ -77,24 +84,129 @@ rewriteReturnsToAssign lhs stmts = case Array.uncons stmts of
 
 -- | Lower `while ((() => { <condBody> })()) { <loopBody> }` into
 -- | `while (true) { let $c; <rewritten condBody>; if (!$c) { break; } <loopBody> }`.
+-- | When `<loopBody>` is empty and `<condBody>` returns only boolean literals
+-- | with no nested loops, emit `continue` / `break` directly without `$wcond`.
 flattenWhileCondIife :: Set JsIdent -> Array JsStmt -> Array JsStmt -> Maybe JsStmt
-flattenWhileCondIife outerUsed condBody loopBody = do
-  let
-    loopDecls = declaredInStmts loopBody
-    loopRefs = localRefsInStmts loopBody
-    usedAll = Set.unions
-      [ outerUsed
-      , loopDecls
-      , allDeclaredInStmts loopBody
-      , loopRefs
-      , allBoundInStmts condBody
-      , localRefsInStmts condBody
-      ]
-    condId = pickFresh usedAll "$wcond"
-  rewritten <- rewriteReturnsToAssign (JsVar (Qualified Nothing condId)) condBody
-  let
-    forbidden = Set.unions [ Set.singleton condId, loopDecls, loopRefs ]
-    renamed = renameCollidingDecls forbidden (Set.insert condId usedAll) rewritten
-    letStmt = JsLet (NonEmptyArray.singleton (Tuple condId Nothing))
-    breakStmt = JsIf (JsUnary JsNot (JsVar (Qualified Nothing condId))) [ JsBreak ] []
-  Just (JsWhile (JsBool true) ([ letStmt ] <> renamed <> [ breakStmt ] <> loopBody))
+flattenWhileCondIife outerUsed condBody loopBody
+  | Array.null loopBody
+  , Just direct <- rewriteEmptyBodyCond condBody =
+      Just (JsWhile (JsBool true) direct)
+  | otherwise = do
+      let
+        loopDecls = declaredInStmts loopBody
+        loopRefs = localRefsInStmts loopBody
+        usedAll = Set.unions
+          [ outerUsed
+          , loopDecls
+          , allDeclaredInStmts loopBody
+          , loopRefs
+          , allBoundInStmts condBody
+          , localRefsInStmts condBody
+          ]
+        condId = pickFresh usedAll "$wcond"
+      rewritten <- rewriteReturnsToAssign (JsVar (Qualified Nothing condId)) condBody
+      let
+        forbidden = Set.unions [ Set.singleton condId, loopDecls, loopRefs ]
+        renamed = renameCollidingDecls forbidden (Set.insert condId usedAll) rewritten
+        letStmt = JsLet (NonEmptyArray.singleton (Tuple condId Nothing))
+        breakStmt = JsIf (JsUnary JsNot (JsVar (Qualified Nothing condId))) [ JsBreak ] []
+      Just (JsWhile (JsBool true) ([ letStmt ] <> renamed <> [ breakStmt ] <> loopBody))
+
+rewriteEmptyBodyCond :: Array JsStmt -> Maybe (Array JsStmt)
+rewriteEmptyBodyCond stmts = case Array.uncons stmts of
+  Nothing -> Nothing
+  Just { head, tail } -> case head of
+    JsReturn (Just (JsBool true)) | Array.null tail -> Just [ JsContinue ]
+    JsReturn (Just (JsBool false)) | Array.null tail -> Just [ JsBreak ]
+    JsExprStmt (JsRuntimeCall "fail" []) | Array.null tail -> Just [ head ]
+    JsIf c t f
+      | Array.null f && not (Array.null tail) && endsWithControlTransfer t -> do
+          t' <- rewriteEmptyBodyCond t
+          tail' <- rewriteEmptyBodyCond tail
+          Just [ JsIf c t' tail' ]
+      | not (Array.null f) && Array.null tail -> do
+          t' <- rewriteEmptyBodyCond t
+          f' <- rewriteEmptyBodyCond f
+          Just [ JsIf c t' f' ]
+      | not (hasReturnInStmts [ head ]) && not (hasLoopIn [ head ]) ->
+          Array.cons head <$> rewriteEmptyBodyCond tail
+      | otherwise -> Nothing
+    _
+      | not (hasReturnInStmts [ head ]) && not (hasLoopIn [ head ]) && not (Array.null tail) ->
+          Array.cons head <$> rewriteEmptyBodyCond tail
+      | otherwise -> Nothing
+  where
+  hasLoopIn = Array.any \s -> case s of
+    JsWhile _ _ -> true
+    JsFor _ -> true
+    JsForIn _ -> true
+    JsIf _ t f -> hasLoopIn t || hasLoopIn f
+    JsLabeled _ b -> hasLoopIn b
+    _ -> false
+
+-- | Strip void returns from a statement-position IIFE body, including
+-- | structured early `if (c) { ...; return undefined; }` guards.
+stripVoidReturn :: Array JsStmt -> Maybe (Array JsStmt)
+stripVoidReturn body = case Array.unsnoc body of
+  Nothing -> Just []
+  Just { init, last: JsReturn Nothing } | not (hasReturnInStmts init) -> Just init
+  Just { init, last: JsReturn (Just JsUndefined) } | not (hasReturnInStmts init) -> Just init
+  Just { init, last: JsReturn (Just e) } | not (hasReturnInStmts init) ->
+    Just (if isPureExpr e then init else Array.snoc init (JsExprStmt e))
+  _ | not (hasReturnInStmts body) -> Just body
+  _ -> stripStructuredVoid body
+
+stripStructuredVoid :: Array JsStmt -> Maybe (Array JsStmt)
+stripStructuredVoid stmts = case Array.uncons stmts of
+  Nothing -> Just []
+  Just { head, tail } -> case head of
+    JsReturn Nothing | Array.null tail -> Just []
+    JsReturn (Just JsUndefined) | Array.null tail -> Just []
+    JsReturn (Just e) | Array.null tail ->
+      Just (if isPureExpr e then [] else [ JsExprStmt e ])
+    JsExprStmt (JsRuntimeCall "fail" []) | Array.null tail -> Just [ head ]
+    JsIf c t f
+      | Array.null f && endsWithControlTransfer t -> do
+          t' <- stripStructuredVoid t
+          tail' <- stripStructuredVoid tail
+          Just [ JsIf c t' tail' ]
+      | not (Array.null f) && Array.null tail -> do
+          t' <- stripStructuredVoid t
+          f' <- stripStructuredVoid f
+          Just [ JsIf c t' f' ]
+      | not (hasReturnInStmts [ head ]) -> Array.cons head <$> stripStructuredVoid tail
+      | otherwise -> Nothing
+    _
+      | not (hasReturnInStmts [ head ]) -> Array.cons head <$> stripStructuredVoid tail
+      | otherwise -> Nothing
+
+canInlineConstInExpr :: JsIdent -> JsExpr -> Array JsStmt -> Boolean
+canInlineConstInExpr id rhs tail
+  | isSimpleAtom rhs = true
+  | countLocalRefsStmts id tail == 1 && isPureExpr rhs = true
+  | isCheapTotalArith rhs && countLocalRefsStmts id tail <= 2 = true
+  | [ JsReturn (Just retExpr) ] <- tail
+  , isSimplePropChain rhs
+  , countLocalRefsExpr id retExpr >= 1
+  , isPureExpr retExpr = true
+  | otherwise = false
+
+isCheapTotalArith :: JsExpr -> Boolean
+isCheapTotalArith = go 0
+  where
+  go depth e
+    | depth > 2 = false
+    | otherwise = case e of
+        JsVar _ -> true
+        JsInt _ -> true
+        JsBool _ -> true
+        JsUnary op a -> op /= JsDelete && go (depth + 1) a
+        JsBinary op a b ->
+          op /= JsInstanceOf && go (depth + 1) a && go (depth + 1) b
+        _ -> false
+
+isSimplePropChain :: JsExpr -> Boolean
+isSimplePropChain = case _ of
+  JsProp (JsVar (Qualified Nothing _)) _ -> true
+  JsProp (JsProp (JsVar (Qualified Nothing _)) _) _ -> true
+  _ -> false

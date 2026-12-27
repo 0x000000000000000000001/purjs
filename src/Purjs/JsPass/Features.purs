@@ -116,6 +116,7 @@ scanStmt isTop acc = case _ of
 scanExpr :: AstFeatures -> JsExpr -> AstFeatures
 scanExpr acc = case _ of
   JsVar (Qualified (Just (ModuleName "Data.Ord")) _) -> acc { hasDataOrd = true }
+  JsVar (Qualified (Just (ModuleName "Data.Ordering")) _) -> acc { hasDataOrd = true }
   JsVar (Qualified (Just (ModuleName "Data.Either")) _) -> acc { hasEitherCtor = true }
   JsVar _ -> acc
   JsForeignVar _ -> acc

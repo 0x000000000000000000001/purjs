@@ -24,7 +24,7 @@
     "src/Purjs/CodeGen/Convert.purs::codegenModule": 94,
     "src/Purjs/CodeGen/Convert.purs::codegenTcoMutualLoopBindings": 88,
     "src/Purjs/CodeGen/Convert.purs::codegenTopLevelBindingGroup": 107,
-    "src/Purjs/CodeGen/Convert.purs::inlineApp": 97,
+    "src/Purjs/CodeGen/Convert.purs::inlineApp": 95,
     "src/Purjs/Foreign/Contracts.purs::sha256K": 67,
     "src/Purjs/JsAst/Names.purs::reservedNames": 124,
     "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 126,
