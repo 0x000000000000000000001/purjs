@@ -9,6 +9,7 @@ module Purjs.RuntimeNames
   , leftClassHelper
   , fromCodePointArrayHelper
   , toCodePointArrayHelper
+  , i32SliceToArrayHelper
   , foreignNamespace
   ) where
 
@@ -38,6 +39,9 @@ fromCodePointArrayHelper = "fromCodePointArray"
 
 toCodePointArrayHelper :: String
 toCodePointArrayHelper = "toCodePointArray"
+
+i32SliceToArrayHelper :: String
+i32SliceToArrayHelper = "i32SliceToArray"
 
 foreignNamespace :: String
 foreignNamespace = "$foreign"

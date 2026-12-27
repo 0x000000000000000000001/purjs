@@ -61,6 +61,8 @@ import Purjs.Build.CacheWire.Analysis
   , writeAnalysis
   , writeExternImpl
   )
+import Purjs.Build.CacheWire.Bundle (readBundleBlock, writeBundleBlock)
+import Purjs.Build.CacheWire.IntSafe (IntSafeWire, readIntSafe, writeIntSafe)
 import Purjs.Build.CacheWire.ExprType (WireReader, openWireReader, wireReaderAtEnd)
 import Purjs.Build.CacheWire.Primitives
   ( readArray
@@ -80,7 +82,7 @@ import Purjs.CodeGen.Convert (CtorMetaMap, FnConv(..))
 import Purjs.Printer (BundleBlock)
 import Purjs.TastPass.StaticSpec.Support (StaticDict, StaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendImplementations, BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName, Qualified(..))
 import PureScript.Backend.Optimizer.Semantics
   ( EvalRef(..)
   , InlineAccessor(..)
@@ -116,6 +118,7 @@ type CachedMeta =
   , ctors :: Array CtorRecord
   , ctorsHash :: String
   , arities :: Map String Int
+  , intSafe :: IntSafeWire
   , dictHashes :: Array ImplHash
   , implHashes :: Array ImplHash
   , readImpls :: Array ReadImpl
@@ -332,26 +335,6 @@ decodeImplSection bytes = runDecode bytes \wr -> do
   exportedDicts <- readMap wr.r readQualIdent (\_ -> readStaticDict wr)
   pure { implementations, exportedDicts }
 
-writeBundleBlock :: BinWriter -> BundleBlock -> Effect Unit
-writeBundleBlock w b = do
-  let ModuleName mn = b.name
-  writeStr w mn
-  writeArray w (\w' (ModuleName m) -> writeStr w' m) b.imports
-  writeArray w writeStr (Set.toUnfoldable b.runtimeHelpers :: Array String)
-  writeArray w writeStr b.foreignRefs
-  writeArray w writeStr b.hoistedImports
-  writeStr w b.code
-
-readBundleBlock :: BinReader -> Effect BundleBlock
-readBundleBlock r = do
-  name <- ModuleName <$> readStr r
-  imports <- readArray r (\r' -> ModuleName <$> readStr r')
-  runtimeHelpers <- Set.fromFoldable <$> readArray r readStr
-  foreignRefs <- readArray r readStr
-  hoistedImports <- readArray r readStr
-  code <- readStr r
-  pure { name, imports, runtimeHelpers, foreignRefs, hoistedImports, code }
-
 encodeJs :: CachedJs -> Effect BinBytes
 encodeJs js = do
   w <- newWriter
@@ -390,6 +373,7 @@ encodeMeta meta = do
     meta.ctors
   writeStr w meta.ctorsHash
   writeMap w writeStr writeVarInt meta.arities
+  writeIntSafe w meta.intSafe
   writeArray w writeImplHash meta.dictHashes
   writeArray w writeImplHash meta.implHashes
   writeArray w writeReadImpl meta.readImpls
@@ -437,31 +421,16 @@ decodeMeta bytes = runDecode bytes \wr -> do
   foreignSha <- readStr r
   runtimeHelpers <- readArray r readStr
   directives <- readMap r readEvalRef readDirEntries
-  ctors <- readArray r \r' -> do
-    ident <- readStr r'
-    size <- readVarInt r'
-    tag <- readVarInt r'
-    nullarySingleton <- readStr r'
-    pure { ident, size, tag, nullarySingleton }
+  ctors <- readArray r readCtorRec
   ctorsHash <- readStr r
   arities <- readMap r readStr readVarInt
+  intSafe <- readIntSafe r
   dictHashes <- readArray r readImplHash
   implHashes <- readArray r readImplHash
   readImpls <- readArray r readReadImpl
-  readDirectives <- readArray r \r' -> do
-    owner <- readStr r'
-    ident <- readStr r'
-    expected <- readMaybe r' readDirEntries
-    pure { owner, ident, expected }
-  readArities <- readArray r \r' -> do
-    owner <- readStr r'
-    key <- readStr r'
-    expected <- readMaybe r' readVarInt
-    pure { owner, key, expected }
-  readCtors <- readArray r \r' -> do
-    owner <- readStr r'
-    expectedHash <- readStr r'
-    pure { owner, expectedHash }
+  readDirectives <- readArray r readReadDir
+  readArities <- readArray r readReadArity
+  readCtors <- readArray r readReadCtor
   readDicts <- readArray r readReadImpl
   pure
     { moduleName
@@ -477,6 +446,7 @@ decodeMeta bytes = runDecode bytes \wr -> do
     , ctors
     , ctorsHash
     , arities
+    , intSafe
     , dictHashes
     , implHashes
     , readImpls
@@ -485,13 +455,34 @@ decodeMeta bytes = runDecode bytes \wr -> do
     , readCtors
     , readDicts
     }
-  where
-  readImplHash r' = do
-    ident <- readStr r'
-    hash <- readStr r'
-    pure { ident, hash }
-  readReadImpl r' = do
-    owner <- readStr r'
-    ident <- readStr r'
-    expectedHash <- readStr r'
-    pure { owner, ident, expectedHash }
+
+readCtorRec :: BinReader -> Effect CtorRecord
+readCtorRec r = do
+  ident <- readStr r
+  size <- readVarInt r
+  tag <- readVarInt r
+  nullarySingleton <- readStr r
+  pure { ident, size, tag, nullarySingleton }
+
+readReadDir :: BinReader -> Effect ReadDirective
+readReadDir r = do
+  owner <- readStr r
+  ident <- readStr r
+  expected <- readMaybe r readDirEntries
+  pure { owner, ident, expected }
+
+readReadArity :: BinReader -> Effect ReadArity
+readReadArity r = do
+  owner <- readStr r
+  key <- readStr r
+  expected <- readMaybe r readVarInt
+  pure { owner, key, expected }
+
+readImplHash :: BinReader -> Effect ImplHash
+readImplHash r = { ident: _, hash: _ } <$> readStr r <*> readStr r
+
+readReadImpl :: BinReader -> Effect ReadImpl
+readReadImpl r = { owner: _, ident: _, expectedHash: _ } <$> readStr r <*> readStr r <*> readStr r
+
+readReadCtor :: BinReader -> Effect ReadOwnerHash
+readReadCtor r = { owner: _, expectedHash: _ } <$> readStr r <*> readStr r

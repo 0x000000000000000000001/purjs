@@ -43,7 +43,7 @@ import Data.Newtype (unwrap)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.String as String
-import Data.Traversable (for_)
+import Data.Traversable (for_, traverse)
 import Data.Tuple (Tuple(..))
 import Effect (Effect, foreachE)
 import Effect.Console as Console
@@ -54,7 +54,6 @@ import Purjs.Build.CacheWire
   ( CachedImplSection
   , CachedJs
   , CachedMeta
-  , CtorRecord
   , EncodedImplSection
   , ImplHash
   , ReadArity
@@ -73,8 +72,10 @@ import Purjs.Build.CacheWire
   , hashCtorRecords
   , recordsToCtors
   )
+import Purjs.Build.CacheWire.IntSafe (IntSafeWire, decodeIntSafe, hashOwnerSummary)
 import Purjs.Build.Parallel as Parallel
 import Purjs.CodeGen.Convert (CtorMetaMap, FnArityMap)
+import Purjs.JsPass.IntArrayOpt.Analyze (ExtSafeMap)
 import Purjs.Printer (BundleBlock)
 import Purjs.TastPass.StaticSpec.Support (StaticDict, StaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendImplementations, BackendModule)
@@ -161,6 +162,7 @@ type OwnerExports =
   { ctors :: CtorMetaMap
   , ctorsHash :: String
   , arities :: FnArityMap
+  , intSafe :: ExtSafeMap
   , hasDicts :: Boolean
   , loadDicts :: Effect StaticDicts
   }
@@ -182,6 +184,7 @@ type FreshSaveInput =
   , backend :: BackendModule
   , ctors :: CtorMetaMap
   , arities :: FnArityMap
+  , intSafe :: IntSafeWire
   , exportedDicts :: StaticDicts
   , runtimeHelpers :: Array String
   , hasForeign :: Boolean
@@ -268,7 +271,7 @@ hashContext ctx =
       (Array.sort (map unwrap (Set.toUnfoldable ctx.verifiedContracts :: Array ModuleName)))
   in
     Bin.sha256Utf8 $ String.joinWith "\x00"
-      [ "purjs/module-cache-v2"
+      [ "purjs/module-cache-v4"
       , ctx.purjsVersion
       , show ctx.rewriteLimit
       , show ctx.devMode
@@ -282,20 +285,19 @@ hashContext ctx =
 
 hashSelfKey :: String -> ModuleInput -> Array String -> String
 hashSelfKey contextKey m deps =
-  let
-    ffiStr = if m.hasForeign then "foreign:" <> m.foreignSha else "none"
-  in
-    Bin.sha256Utf8 $ String.joinWith "\x00"
-      [ contextKey, m.name, m.coreFnDigest, ffiStr, String.joinWith "," deps ]
+  Bin.sha256Utf8 $ String.joinWith "\x00"
+    [ contextKey
+    , m.name
+    , m.coreFnDigest
+    , if m.hasForeign then "foreign:" <> m.foreignSha else "none"
+    , String.joinWith "," deps
+    ]
 
 metaSupportsEmission :: CacheSession -> CachedMeta -> Boolean
-metaSupportsEmission session meta =
-  (not session.emitModular || (meta.hasModular && meta.modularSha /= ""))
-    &&
-      ( not session.sourceMaps || not session.emitModular ||
-          (meta.hasSourceMap && meta.sourceMapSha /= "")
-      )
-    && (not session.emitBundle || meta.hasBundle)
+metaSupportsEmission s m =
+  (not s.emitModular || (m.hasModular && m.modularSha /= ""))
+    && (not s.sourceMaps || not s.emitModular || (m.hasSourceMap && m.sourceMapSha /= ""))
+    && (not s.emitBundle || m.hasBundle)
 
 preloadBuild :: Int -> CacheSession -> Effect PreloadedBuild
 preloadBuild jobs session = do
@@ -495,6 +497,7 @@ publishOwnerMeta live ownerExports loadDicts meta = do
     { ctors: ctorsMap
     , ctorsHash: meta.ctorsHash
     , arities: aritiesMap
+    , intSafe: decodeIntSafe mn meta.intSafe
     , hasDicts: not (Array.null meta.dictHashes)
     , loadDicts
     }
@@ -514,10 +517,9 @@ publishOwnerCtorsHash live owner hash =
 
 publishOwnerArities :: Bin.LiveState -> String -> Map String Int -> Effect Unit
 publishOwnerArities live owner arities =
-  let
-    pairs = Map.toUnfoldable arities :: Array (Tuple String Int)
-  in
-    Bin.setOwnerArities live owner (map (\(Tuple k _) -> k) pairs) (map (\(Tuple _ v) -> v) pairs)
+  Bin.setOwnerArities live owner (map (\(Tuple k _) -> k) pairs) (map (\(Tuple _ v) -> v) pairs)
+  where
+  pairs = Map.toUnfoldable arities :: Array (Tuple String Int)
 
 markOwnerPublished :: Bin.LiveState -> String -> Effect Unit
 markOwnerPublished live owner = Bin.recordHit live (pubOwnerPrefix <> owner)
@@ -614,16 +616,15 @@ loadSection2Memo session implMemo entry =
         throwException (error cacheCorruptMarker)
 
 loadCachedImpls :: CacheSession -> PreloadedBuild -> String -> Effect BackendImplementations
-loadCachedImpls session preloaded ownerName =
-  case Map.lookup ownerName preloaded.loaded of
-    Nothing -> throwException (error ("Missing module cache entry for " <> ownerName))
-    Just entry -> _.implementations <$> loadSection2Memo session preloaded.implMemo entry
+loadCachedImpls session preloaded ownerName = maybe
+  (throwException (error ("Missing module cache entry for " <> ownerName)))
+  (\entry -> _.implementations <$> loadSection2Memo session preloaded.implMemo entry)
+  (Map.lookup ownerName preloaded.loaded)
 
 loadCachedDicts :: CacheSession -> PreloadedBuild -> String -> Effect StaticDicts
-loadCachedDicts session preloaded ownerName =
-  case Map.lookup ownerName preloaded.loaded of
-    Nothing -> pure Map.empty
-    Just entry -> mkLazyDictsLoader session preloaded.implMemo entry
+loadCachedDicts session preloaded ownerName = maybe (pure Map.empty)
+  (mkLazyDictsLoader session preloaded.implMemo)
+  (Map.lookup ownerName preloaded.loaded)
 
 loadCachedJsOrFail :: CacheSession -> LoadedEntry -> Effect CachedJs
 loadCachedJsOrFail session entry = do
@@ -692,6 +693,11 @@ storeFreshModules jobs session preloaded fresh = do
             jsBytes
             enc.bytes
 
+encodeAritiesInt :: FnArityMap -> Map String Int
+encodeAritiesInt arities = Map.fromFoldable $
+  map (\(Tuple (Qualified _ (Ident k)) conv) -> Tuple k (encodeFnConv conv))
+    (Map.toUnfoldable arities :: Array _)
+
 buildCachedMeta
   :: Bin.LiveState -> FreshSaveInput -> EncodedImplSection -> Effect (Maybe CachedMeta)
 buildCachedMeta live item enc = do
@@ -701,14 +707,12 @@ buildCachedMeta live item enc = do
   readDicts <- resolveDictReads live item.dictReadTargets
   pure $ map (\ri -> mkMeta ri readDicts) mbReadImpls
   where
-  ctorRecs :: Array CtorRecord
   ctorRecs = ctorsToRecords item.ctors
-
-  aritiesInt :: Map String Int
-  aritiesInt = Map.fromFoldable $
-    map (\(Tuple (Qualified _ (Ident k)) conv) -> Tuple k (encodeFnConv conv))
-      (Map.toUnfoldable item.arities :: Array _)
-
+  readDirs = case item.reads of
+    Nothing -> []
+    Just reads -> Array.mapMaybe collectDir (Map.toUnfoldable reads.directives :: Array _)
+  collectDir (Tuple (Qualified mbMod (Ident ident)) expected) =
+    map (\(ModuleName owner) -> { owner, ident, expected }) mbMod
   mkMeta readImpls readDicts =
     { moduleName: item.name
     , hasModular: isJust item.modularJs
@@ -721,32 +725,26 @@ buildCachedMeta live item enc = do
     , runtimeHelpers: item.runtimeHelpers
     , directives: item.backend.directives
     , ctors: ctorRecs
-    , ctorsHash: hashCtorRecords ctorRecs
-    , arities: aritiesInt
+    , ctorsHash: hashOwnerSummary (hashCtorRecords ctorRecs) item.intSafe
+    , arities: encodeAritiesInt item.arities
+    , intSafe: item.intSafe
     , dictHashes: enc.dictHashes
     , implHashes: enc.implHashes
     , readImpls
-    , readDirectives: case item.reads of
-        Nothing -> []
-        Just reads -> Array.mapMaybe collectDir (Map.toUnfoldable reads.directives :: Array _)
+    , readDirectives: readDirs
     , readArities: item.readArities
     , readCtors: item.readCtors
     , readDicts
     }
 
-  collectDir (Tuple (Qualified mbMod (Ident ident)) expected) =
-    map (\(ModuleName owner) -> { owner, ident, expected }) mbMod
-
 resolveDictReads :: Bin.LiveState -> Array (Qualified Ident) -> Effect (Array ReadImpl)
-resolveDictReads live targets = go 0 Nil
+resolveDictReads live targets = Array.catMaybes <$> traverse step targets
   where
-  go i acc = case Array.index targets i of
-    Nothing -> pure (Array.reverse (Array.fromFoldable acc))
-    Just (Qualified mbMod (Ident ident)) -> case mbMod of
-      Nothing -> go (i + 1) acc
-      Just (ModuleName owner) -> do
-        h <- Bin.lookupImplHash live (dictOwnerPrefix <> owner) ident
-        go (i + 1) (Cons { owner, ident, expectedHash: h } acc)
+  step (Qualified mbMod (Ident ident)) = case mbMod of
+    Nothing -> pure Nothing
+    Just (ModuleName owner) -> do
+      h <- Bin.lookupImplHash live (dictOwnerPrefix <> owner) ident
+      pure (Just { owner, ident, expectedHash: h })
 
 collectReadImpls
   :: Bin.LiveState

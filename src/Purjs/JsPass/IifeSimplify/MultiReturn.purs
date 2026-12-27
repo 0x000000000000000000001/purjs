@@ -128,21 +128,13 @@ rewriteEmptyBodyCond stmts = case Array.uncons stmts of
           t' <- rewriteEmptyBodyCond t
           f' <- rewriteEmptyBodyCond f
           Just [ JsIf c t' f' ]
-      | not (hasReturnInStmts [ head ]) && not (hasLoopIn [ head ]) ->
+      | not (hasReturnInStmts [ head ]) ->
           Array.cons head <$> rewriteEmptyBodyCond tail
       | otherwise -> Nothing
     _
-      | not (hasReturnInStmts [ head ]) && not (hasLoopIn [ head ]) && not (Array.null tail) ->
+      | not (hasReturnInStmts [ head ]) && not (Array.null tail) ->
           Array.cons head <$> rewriteEmptyBodyCond tail
       | otherwise -> Nothing
-  where
-  hasLoopIn = Array.any \s -> case s of
-    JsWhile _ _ -> true
-    JsFor _ -> true
-    JsForIn _ -> true
-    JsIf _ t f -> hasLoopIn t || hasLoopIn f
-    JsLabeled _ b -> hasLoopIn b
-    _ -> false
 
 -- | Strip void returns from a statement-position IIFE body, including
 -- | structured early `if (c) { ...; return undefined; }` guards.

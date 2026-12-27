@@ -40,6 +40,7 @@ import Data.Tuple (Tuple(..), fst, snd, uncurry)
 import Partial.Unsafe (unsafeCrashWith)
 import Purjs.CodeGen.ArrayLoops as ArrayLoops
 import Purjs.CodeGen.ArrayST as ArrayST
+import Purjs.CodeGen.ModuleCleanup (isDirectlyEffectful, optimizeModuleDecls)
 import Purjs.CodeGen.Normalize (normalizeGroup)
 import Purjs.CodeGen.TailRec as TailRec
 import Purjs.JsAst
@@ -55,7 +56,7 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsAst.Names (escapeIdent)
-import Purjs.JsPass.Pipeline as JsPass
+import Purjs.JsPass.IntArrayOpt.Analyze (ExtSafeMap)
 import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.Codegen.Tco
   ( LocalRef
@@ -103,6 +104,7 @@ type CodegenOptions =
   , pureAnnotations :: Boolean
   , devMode :: Boolean
   , privateNames :: Set Ident
+  , extIntSafe :: ExtSafeMap
   }
 
 defaultCodegenOptions :: CodegenOptions
@@ -111,6 +113,7 @@ defaultCodegenOptions =
   , pureAnnotations: true
   , devMode: false
   , privateNames: Set.empty
+  , extIntSafe: Map.empty
   }
 
 data CodegenRefType = RefStrict | RefLazy | RefUnboxed
@@ -152,6 +155,7 @@ type LocalWorker =
 type CodegenResult =
   { jsModule :: JsModule
   , arities :: FnArityMap
+  , intSafe :: Map JsIdent (Set Int)
   }
 
 extractModuleCtors :: BackendModule -> CtorMetaMap
@@ -274,29 +278,14 @@ codegenModule options prevCtors prevArities verifiedContracts modOriginal =
         )
         { env: env0, decls: [], workers: [], arities: Map.empty }
         mod.bindings
-    decls = if options.devMode then built.decls else JsPass.optimizeDecls built.decls
+    optRes = optimizeModuleDecls options.devMode options.extIntSafe localExports built.decls
+    decls = optRes.decls
     usage = collectStmtsUsage (ctors <> decls)
-    localExportSet =
-      Set.fromFoldable (map fst (mod.bindings >>= _.bindings))
-    reExportsArr =
-      ( foldl
-          ( \acc (ReExport reMod reIdent) ->
-              if Set.member reIdent acc.seen then
-                acc
-              else
-                { seen: Set.insert reIdent acc.seen
-                , items: Array.snoc acc.items { mod: reMod, ident: reIdent }
-                }
-          )
-          { seen: Set.union localExportSet foreignIdents, items: [] }
-          (Array.fromFoldable mod.reExports)
-      ).items
+    localExportSet = Set.fromFoldable (map fst (mod.bindings >>= _.bindings))
+    reExportsArr = collectReExports (Set.union localExportSet foreignIdents) mod.reExports
     reExportDeps = Set.fromFoldable (map _.mod reExportsArr)
     imports =
-      Array.sort
-        ( Array.fromFoldable
-            (Set.delete mod.name (Set.union usage.deps reExportDeps))
-        )
+      Array.sort (Array.fromFoldable (Set.delete mod.name (Set.union usage.deps reExportDeps)))
     isPublicWorker = case _ of
       JsSuffixedIdent id _ -> not (Set.member id options.privateNames)
       JsUserIdent id -> not (Set.member id options.privateNames)
@@ -325,7 +314,20 @@ codegenModule options prevCtors prevArities verifiedContracts modOriginal =
         , reExports: reExportsArr
         }
     , arities: publicArities
+    , intSafe: optRes.intSafe
     }
+
+collectReExports
+  :: Set Ident -> Set ReExport -> Array { mod :: ModuleName, ident :: Ident }
+collectReExports initSeen = _.items <<< foldl step { seen: initSeen, items: [] } <<<
+  Array.fromFoldable
+  where
+  step acc (ReExport reMod reIdent)
+    | Set.member reIdent acc.seen = acc
+    | otherwise =
+        { seen: Set.insert reIdent acc.seen
+        , items: Array.snoc acc.items { mod: reMod, ident: reIdent }
+        }
 
 toTcoBinding :: Ident -> TcoExpr -> Maybe TcoBinding
 toTcoBinding name = case _ of
@@ -1794,20 +1796,6 @@ isEffectBody env = go
         Just { arity } -> NonEmptyArray.length args == arity
         Nothing -> false
     _ -> false
-
--- | True when evaluating the body up to its Effect/ST action performs no
--- | staged pure `Let` computations, so the curried wrapper can simply emit
--- | `() => worker(args...)` without altering partial-application staging.
-isDirectlyEffectful :: TcoExpr -> Boolean
-isDirectlyEffectful (TcoExpr _ syn) = case syn of
-  EffectBind _ _ _ _ -> true
-  EffectPure _ -> true
-  EffectDefer _ -> true
-  PrimEffect _ -> true
-  UncurriedEffectApp _ _ -> true
-  Branch bs def -> all (\(Pair _ rhs) -> isDirectlyEffectful rhs) bs && isDirectlyEffectful def
-  Fail _ -> true
-  _ -> false
 
 hasEffectSelfTailCall :: TcoRef -> Int -> TcoExpr -> Boolean
 hasEffectSelfTailCall target arity = go

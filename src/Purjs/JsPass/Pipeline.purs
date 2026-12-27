@@ -3,26 +3,39 @@
 -- | preserving exact optimization semantics and import/runtime pruning.
 module Purjs.JsPass.Pipeline
   ( optimizeDecls
+  , optimizeDeclsWithExt
   ) where
 
 import Prelude
 
-import Purjs.JsAst (JsStmt)
+import Data.Map (Map)
+import Data.Map as Map
+import Data.Set (Set)
+import Purjs.JsAst (JsIdent, JsStmt)
 import Purjs.JsPass.CtorRewrap as CtorRewrap
 import Purjs.JsPass.DeadLocal as DeadLocal
 import Purjs.JsPass.EitherUnbox as EitherUnbox
 import Purjs.JsPass.Features (scanFeatures)
 import Purjs.JsPass.IifeSimplify as IifeSimplify
 import Purjs.JsPass.IifeSimplify.InlineLocal as InlineLocal
+import Purjs.JsPass.IntArrayOpt as IntArrayOpt
+import Purjs.JsPass.IntArrayOpt.Analyze (ExtSafeMap)
 import Purjs.JsPass.LoopClean as LoopClean
 import Purjs.JsPass.MaybeDeforest as MaybeDeforest
 import Purjs.JsPass.OrdDeforest as OrdDeforest
+import Purjs.JsPass.Peephole as Peephole
 import Purjs.JsPass.ProductDeforest as ProductDeforest
 import Purjs.JsPass.ScalarInduction as ScalarInduction
+import Purjs.JsPass.StringBuilderOpt as StringBuilderOpt
+import Purjs.JsPass.TcoClean as TcoClean
 import Purjs.JsPass.TcoRecordOpt as TcoRecordOpt
 
 optimizeDecls :: Array JsStmt -> Array JsStmt
-optimizeDecls stmts =
+optimizeDecls = _.stmts <<< optimizeDeclsWithExt Map.empty
+
+optimizeDeclsWithExt
+  :: ExtSafeMap -> Array JsStmt -> { stmts :: Array JsStmt, safeParams :: Map JsIdent (Set Int) }
+optimizeDeclsWithExt extSafe stmts =
   let
     f = scanFeatures stmts
     canLocalConst = f.hasLocalConst || f.hasArrowCall
@@ -42,7 +55,8 @@ optimizeDecls stmts =
     mid2 = runMaybe0 || mid1
     s10 = if mid2 then DeadLocal.run s9 else s9
     s11 = if f.hasWhile then TcoRecordOpt.run s10 else s10
-    s12 = if f.hasWhile then ScalarInduction.run s11 else s11
+    s11b = if f.hasWhile then TcoClean.run s11 else s11
+    s12 = if f.hasWhile then ScalarInduction.run s11b else s11b
     mid3 = mid2 || f.hasWhile
     s13 = if mid3 then LoopClean.run s12 else s12
     runRewrap0 = f.hasField1 && (f.hasBranch || f.hasDataOrd)
@@ -59,5 +73,10 @@ optimizeDecls stmts =
     runFinalIife = late || f.hasArrowCall
     s21 = if runFinalIife then IifeSimplify.runFinal s20 else s20
     s22 = if runFinalIife then LoopClean.run s21 else s21
+    s23 = if f.hasWhile then TcoClean.run s22 else s22
+    s24 = if f.hasReplicate then IntArrayOpt.runWithExt extSafe s23 else s23
+    s25 = if f.hasJoinEmpty then StringBuilderOpt.run s24 else s24
+    s26 = Peephole.run s25
+    safeParams = IntArrayOpt.exportSafeParams extSafe s26
   in
-    s22
+    { stmts: s26, safeParams }

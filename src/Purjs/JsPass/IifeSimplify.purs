@@ -46,6 +46,7 @@ import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
 import Purjs.JsPass.IifeSimplify.CharFuse (fuseAdjacentCharCodeAt)
 import Purjs.JsPass.IifeSimplify.Hoist (tryHoistExprIife)
 import Purjs.JsPass.IifeSimplify.InlineLocal (inlineTailLocalCalls)
+import Purjs.JsPass.IifeSimplify.ShortCircuit (tryHoistShortCircuitIife)
 import Purjs.JsPass.IifeSimplify.MultiReturn
   ( canFlattenConstMultiReturn
   , canInlineConstInExpr
@@ -265,20 +266,26 @@ flattenStep allowMulti mutated suffixRefs ix acc stmt =
 hoistRemaining :: Boolean -> Set JsIdent -> Set JsIdent -> FlattenAcc -> JsStmt -> Int -> FlattenAcc
 hoistRemaining allowMulti mutated baseForb acc stmt fuel
   | fuel <= 0 = emitPlain acc stmt
-  | otherwise = case tryHoistExprIife allowMulti mutated baseForb acc.used stmt of
-      Just { prefix, stmt: stmt' } ->
-        let
-          acc1 =
-            { decls: Set.union acc.decls (declaredInStmts prefix)
-            , used: Set.union acc.used
-                (Set.union (allDeclaredInStmts prefix) (localRefsInStmts prefix))
-            , prefixRefs: Set.union acc.prefixRefs (localRefsInStmts prefix)
-            , out: acc.out <> prefix
-            }
-          forb1 = Set.union baseForb (declaredInStmts prefix)
-        in
-          hoistRemaining allowMulti mutated forb1 acc1 stmt' (fuel - 1)
-      Nothing -> emitPlain acc stmt
+  | otherwise =
+      let
+        hoisted = case tryHoistExprIife allowMulti mutated baseForb acc.used stmt of
+          Just res -> Just res
+          Nothing -> tryHoistShortCircuitIife baseForb acc.used stmt
+      in
+        case hoisted of
+          Just { prefix, stmt: stmt' } ->
+            let
+              acc1 =
+                { decls: Set.union acc.decls (declaredInStmts prefix)
+                , used: Set.union acc.used
+                    (Set.union (allDeclaredInStmts prefix) (localRefsInStmts prefix))
+                , prefixRefs: Set.union acc.prefixRefs (localRefsInStmts prefix)
+                , out: acc.out <> prefix
+                }
+              forb1 = Set.union baseForb (declaredInStmts prefix)
+            in
+              hoistRemaining allowMulti mutated forb1 acc1 stmt' (fuel - 1)
+          Nothing -> emitPlain acc stmt
 
 flattenReturnStep
   :: Boolean

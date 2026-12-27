@@ -9,7 +9,7 @@ module Purjs.Printer
   , printBundleFromBlocks
   , processBundleModule
   , BundleModuleInput
-  , BundleBlock
+  , module BundleShake
   ) where
 
 import Prelude
@@ -18,8 +18,6 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Set (Set)
-import Data.Set as Set
 import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.String.Pattern (Pattern(..))
@@ -31,6 +29,12 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsAst.Names (escapeIdent, escapeModuleIdent)
+import Purjs.Printer.BundleShake
+  ( BundleBlock
+  , assembleShakenBundle
+  , buildBundleStmt
+  ) as BundleShake
+import Purjs.Printer.BundleShake (BundleBlock, assembleShakenBundle, buildBundleStmt)
 import Purjs.Printer.Emit
   ( accessProp
   , buildModVarMap
@@ -40,7 +44,6 @@ import Purjs.Printer.Emit
   , printStmtWith
   )
 import Purjs.Printer.Runtime (printRuntime) as Runtime
-import Purjs.Printer.Runtime (printRuntime)
 import Purjs.RuntimeNames as RN
 import Purjs.SourceMap (BindingSpans, SourceMapping, buildSourceMapJson)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..))
@@ -48,15 +51,6 @@ import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..))
 type BundleModuleInput =
   { jsModule :: JsModule
   , foreignSource :: Maybe String
-  }
-
-type BundleBlock =
-  { name :: ModuleName
-  , imports :: Array ModuleName
-  , runtimeHelpers :: Set String
-  , foreignRefs :: Array String
-  , hoistedImports :: Array String
-  , code :: String
   }
 
 -- | Emit modular ESM file (`output/<Module>/index.js`) alongside a Source Map v3
@@ -223,32 +217,9 @@ printBundle mainMod mods =
   printBundleFromBlocks mainMod (map processBundleModule mods)
 
 -- | Assemble a self-contained ESM bundle from pre-rendered per-module blocks
--- | (used by both fresh builds and modular incremental cache hits).
+-- | with whole-program binding-level tree-shaking from `<Main>.main`.
 printBundleFromBlocks :: ModuleName -> Array BundleBlock -> String
-printBundleFromBlocks (ModuleName mainMod) blocks =
-  let
-    allHelpers = Array.foldl (\acc b -> Set.union acc b.runtimeHelpers) Set.empty blocks
-    runtimeBlock =
-      if Set.isEmpty allHelpers then ""
-      else
-        "const " <> RN.runtimeNamespace <> " = (() => {\n"
-          <> indentBlock 2 (stripExportKeywords (printRuntime allHelpers))
-          <> "\n  return { "
-          <> String.joinWith ", " (Array.fromFoldable allHelpers)
-          <> " };\n})();"
-    ordered = orderBundleBlocks blocks
-    hoistedImports = Array.nub (Array.concatMap _.hoistedImports ordered)
-    modBlocks = map _.code ordered
-    mainCall = escapeModuleIdent mainMod <> ".main();"
-    sections = Array.filter (_ /= "")
-      ( [ String.joinWith "\n" hoistedImports
-        , runtimeBlock
-        ]
-          <> modBlocks
-          <> [ mainCall ]
-      )
-  in
-    String.joinWith "\n\n" sections <> "\n"
+printBundleFromBlocks = assembleShakenBundle
 
 processBundleModule :: BundleModuleInput -> BundleBlock
 processBundleModule { jsModule: mod, foreignSource } =
@@ -261,44 +232,46 @@ processBundleModule { jsModule: mod, foreignSource } =
     foreignRefs = case foreignSource of
       Just src -> Array.mapMaybe parseFromRelativeModule (String.split (Pattern "\n") src)
       Nothing -> []
-    foreignBlock =
-      if foreignParsed.body == "" then []
+    foreignCode =
+      if foreignParsed.body == "" then ""
       else
-        [ "const " <> RN.foreignNamespace <> " = (() => {\n" <> indentBlock 2 foreignParsed.body <>
-            "\n})();"
-        ]
-    bodyStmts = map (printStmtWith (buildModVarMap mod.imports) 0) (mod.ctors <> mod.decls)
-    returnEntries =
-      map (\id -> let s = identToString id in s <> ": " <> s) mod.localExports
-        <> Array.concatMap
-          ( \(Ident raw) ->
-              let
-                esc = escapeIdent raw
-                access = RN.foreignNamespace <> accessProp raw
-                rawEntry = formatObjKey raw <> ": " <> access
-              in
-                if esc == raw then [ rawEntry ]
-                else [ rawEntry, esc <> ": " <> access ]
-          )
-          mod.foreignExports
-        <> map
-          ( \{ mod: ModuleName reMn, ident: Ident raw } ->
-              let
-                esc = escapeIdent raw
-              in
-                esc <> ": " <> escapeModuleIdent reMn <> "." <> esc
-          )
-          mod.reExports
-    retLine = "return { " <> String.joinWith ", " returnEntries <> " };"
-    inner = String.joinWith "\n" (foreignBlock <> bodyStmts <> [ retLine ])
-    code = "const " <> modVar <> " = (() => {\n" <> indentBlock 2 inner <> "\n})();"
+        "const " <> RN.foreignNamespace <> " = (() => {\n" <> indentBlock 2 foreignParsed.body <>
+          "\n})();"
+    stmts = map (buildBundleStmt mod.imports) (mod.ctors <> mod.decls)
+    localExports = map identToString mod.localExports
+    foreignExports = Array.concatMap
+      ( \(Ident raw) ->
+          let
+            esc = escapeIdent raw
+            access = RN.foreignNamespace <> accessProp raw
+            rawEntry = formatObjKey raw <> ": " <> access
+          in
+            if esc == raw then [ { exported: raw, entry: rawEntry } ]
+            else
+              [ { exported: raw, entry: rawEntry }
+              , { exported: esc, entry: esc <> ": " <> access }
+              ]
+      )
+      mod.foreignExports
+    reExports = map
+      ( \{ mod: ModuleName reMn, ident: Ident raw } ->
+          let
+            esc = escapeIdent raw
+          in
+            { exported: esc, targetMod: reMn, targetIdent: esc }
+      )
+      mod.reExports
   in
     { name: mod.name
     , imports: mod.imports
     , runtimeHelpers: mod.runtimeHelpers
     , foreignRefs
     , hoistedImports: foreignParsed.hoistedImports
-    , code
+    , foreignCode
+    , stmts
+    , localExports
+    , foreignExports
+    , reExports
     }
 
 -- | Lightweight ESM -> IIFE rewriter for standard PureScript `foreign.js` files.
@@ -588,40 +561,6 @@ parseRelativeModuleImport line = do
       else Just ("const { " <> String.joinWith ", " bindings <> " } = " <> modVar <> ";")
   else
     Nothing
-
--- | Ensure any module referenced via `../<Mod>/index.js` inside another module's
--- | `foreign.js` is emitted before the referencing module in `main.bundle.mjs`.
-orderBundleBlocks :: Array BundleBlock -> Array BundleBlock
-orderBundleBlocks blocks =
-  let
-    hasExtra = Array.any (not <<< Array.null <<< _.foreignRefs) blocks
-  in
-    if not hasExtra then blocks
-    else
-      let
-        byName = map (\b -> Tuple (case b.name of ModuleName n -> n) b) blocks
-        lookupMod mn = map (\(Tuple _ v) -> v) (Array.find (\(Tuple k _) -> k == mn) byName)
-        visit acc mn =
-          if Set.member mn acc.done then acc
-          else case lookupMod mn of
-            Nothing -> acc
-            Just b ->
-              let
-                deps = map (\(ModuleName n) -> n) b.imports <> b.foreignRefs
-                acc1 = acc { done = Set.insert mn acc.done }
-                acc2 = Array.foldl visit acc1 deps
-              in
-                acc2 { out = Array.snoc acc2.out b }
-      in
-        (Array.foldl (\acc (Tuple mn _) -> visit acc mn) { done: Set.empty, out: [] } byName).out
-
-stripExportKeywords :: String -> String
-stripExportKeywords s =
-  String.joinWith "\n"
-    ( map
-        (\line -> if SCU.take 7 line == "export " then SCU.drop 7 line else line)
-        (String.split (Pattern "\n") s)
-    )
 
 indentBlock :: Int -> String -> String
 indentBlock n s =

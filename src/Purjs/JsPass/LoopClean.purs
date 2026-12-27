@@ -316,10 +316,48 @@ trimDeadAfterTransfer stmts = (foldl step { dead: false, out: [] } stmts).out
 
 cleanLoopStmt :: JsStmt -> JsStmt
 cleanLoopStmt = case _ of
-  JsWhile c b -> JsWhile c (stripTrailingContinue b)
+  JsWhile c b -> JsWhile c (stripTrailingContinue (foldWhileEntryGuard c b))
   JsFor r -> JsFor r { body = stripTrailingContinue r.body }
   JsForIn r -> JsForIn r { body = stripTrailingContinue r.body }
   other -> other
+
+-- | At entry to `while (cond) { body }`, `cond` just evaluated truthy.
+-- | If `cond` is a pure side-effect-free test (including `.length > 0`), fold
+-- | any leading `if (cond)` / `if (!cond)` before the first effectful or
+-- | mutating statement in `body`.
+foldWhileEntryGuard :: JsExpr -> Array JsStmt -> Array JsStmt
+foldWhileEntryGuard cond body
+  | not (isPureWhileEntryCond cond) = body
+  | otherwise = go 0 []
+      where
+      condRefs = localRefsInExpr cond
+      len = Array.length body
+
+      go i acc
+        | i >= len = acc
+        | otherwise = case Array.index body i of
+            Nothing -> acc
+            Just stmt -> case stmt of
+              JsIf c2 t2 f2
+                | c2 == cond -> acc <> t2 <> Array.drop (i + 1) body
+                | c2 == JsUnary JsNot cond -> acc <> f2 <> Array.drop (i + 1) body
+              JsConst bs
+                | Array.all (\(Tuple id e) -> not (Set.member id condRefs) && isPureExpr e)
+                    (NonEmptyArray.toArray bs) ->
+                    go (i + 1) (Array.snoc acc stmt)
+              _ -> acc <> Array.drop i body
+
+isPureWhileEntryCond :: JsExpr -> Boolean
+isPureWhileEntryCond = case _ of
+  JsVar _ -> true
+  JsInt _ -> true
+  JsBool _ -> true
+  JsProp (JsVar _) _ -> true
+  JsUnary JsNot e -> isPureWhileEntryCond e
+  JsBinary op a b
+    | op /= JsInstanceOf -> isPureWhileEntryCond a && isPureWhileEntryCond b
+  JsComment _ e -> isPureWhileEntryCond e
+  _ -> false
 
 stripTrailingContinue :: Array JsStmt -> Array JsStmt
 stripTrailingContinue stmts = case Array.unsnoc stmts of

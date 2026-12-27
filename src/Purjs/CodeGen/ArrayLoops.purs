@@ -28,6 +28,7 @@ import Prelude
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
+import Purjs.CodeGen.ArrayLoops.Chars as ArrayChars
 import Purjs.CodeGen.ArrayLoops.Sort as ArraySort
 import Purjs.CodeGen.ContractIntrinsics as ContractIntrinsics
 import Purjs.CodeGen.ContractIntrinsics.Strings as Strings
@@ -71,6 +72,7 @@ type LoopCtx env =
 data ArraySource
   = SrcArray TcoExpr
   | SrcJsExpr JsExpr
+  | SrcChars TcoExpr
   | SrcCodePoints TcoExpr
   | SrcRange TcoExpr TcoExpr
   | SrcReplicate TcoExpr TcoExpr
@@ -323,16 +325,17 @@ extractSource hasContract expr@(TcoExpr _ syn) = case syn of
     , hasContract "Data.Array" ->
         SrcFilter p (extractSource hasContract inner)
   _
+    | hasContract "Data.String.CodeUnits"
+    , Just sTco <- ArrayChars.matchCharsSource expr -> SrcChars sTco
     | hasContract "Data.String.CodePoints"
-    , Just sTco <- Strings.matchCodePointsSource expr ->
-        SrcCodePoints sTco
-    | otherwise ->
-        SrcArray expr
+    , Just sTco <- Strings.matchCodePointsSource expr -> SrcCodePoints sTco
+    | otherwise -> SrcArray expr
 
 sourceHasFilter :: ArraySource -> Boolean
 sourceHasFilter = case _ of
   SrcArray _ -> false
   SrcJsExpr _ -> false
+  SrcChars _ -> false
   SrcCodePoints _ -> true
   SrcRange _ _ -> false
   SrcReplicate _ _ -> false
@@ -377,12 +380,9 @@ buildForwardPipeline ctx env0 src = case src of
     in
       Tuple { setup, lenExpr: Just lenVar, buildLoop } env3
 
-  SrcArray arrTco ->
-    buildForwardPipeline ctx env0 (SrcJsExpr (ctx.codegenExpr env0 arrTco))
-
-  SrcCodePoints sTco ->
-    Strings.buildCodePointsPipe ctx.genFresh ctx.codegenExpr env0 sTco
-
+  SrcArray arrTco -> buildForwardPipeline ctx env0 (SrcJsExpr (ctx.codegenExpr env0 arrTco))
+  SrcChars sTco -> ArrayChars.buildCharsPipe ctx.genFresh ctx.codegenExpr env0 sTco
+  SrcCodePoints sTco -> Strings.buildCodePointsPipe ctx.genFresh ctx.codegenExpr env0 sTco
   SrcRange startTco endTco ->
     case startTco, endTco of
       TcoExpr _ (Lit (LitInt s)), TcoExpr _ (Lit (LitInt e)) | s <= e ->

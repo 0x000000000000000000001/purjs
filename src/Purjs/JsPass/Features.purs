@@ -19,12 +19,14 @@ import Purjs.JsAst
   , JsStmt(..)
   )
 import Purjs.JsAst.Names (isCtorHelperName)
-import PureScript.Backend.Optimizer.CoreFn (ModuleName(..), Qualified(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 type AstFeatures =
   { hasWhile :: Boolean
   , hasDataOrd :: Boolean
   , hasEitherCtor :: Boolean
+  , hasReplicate :: Boolean
+  , hasJoinEmpty :: Boolean
   , hasBranch :: Boolean
   , hasField1 :: Boolean
   , hasLocalConst :: Boolean
@@ -42,6 +44,8 @@ emptyFeatures =
   { hasWhile: false
   , hasDataOrd: false
   , hasEitherCtor: false
+  , hasReplicate: false
+  , hasJoinEmpty: false
   , hasBranch: false
   , hasField1: false
   , hasLocalConst: false
@@ -115,19 +119,7 @@ scanStmt isTop acc = case _ of
 
 scanExpr :: AstFeatures -> JsExpr -> AstFeatures
 scanExpr acc = case _ of
-  JsVar (Qualified (Just (ModuleName "Data.Ord")) _) -> acc { hasDataOrd = true }
-  JsVar (Qualified (Just (ModuleName "Data.Ordering")) _) -> acc { hasDataOrd = true }
-  JsVar (Qualified (Just (ModuleName "Data.Either")) _) -> acc { hasEitherCtor = true }
-  JsVar _ -> acc
-  JsForeignVar _ -> acc
-  JsRuntimeRef _ -> acc
-  JsGlobal _ -> acc
-  JsInt _ -> acc
-  JsNumber _ -> acc
-  JsString _ -> acc
-  JsBool _ -> acc
-  JsUndefined -> acc
-  JsNull -> acc
+  JsVar q -> scanVar acc q
   JsArray es -> foldl scanArrElem acc es
   JsObject es -> foldl scanObjElem (acc { hasObject = true }) es
   JsArrow _ body -> scanBlock acc body
@@ -136,6 +128,7 @@ scanExpr acc = case _ of
       acc1 = case fn of
         JsArrow _ _ -> acc { hasArrowCall = true }
         JsVar (Qualified _ (JsGenIdent n)) | isCtorHelperName n -> acc { hasCtorCall = true }
+        JsProp _ "join" | [ JsArrayVal (JsString "") ] <- args -> acc { hasJoinEmpty = true }
         _ -> acc
     in
       foldl scanArrElem (scanExpr acc1 fn) args
@@ -143,10 +136,7 @@ scanExpr acc = case _ of
   JsRuntimeCall _ args -> foldl scanExpr acc args
   JsIntrinsic _ args -> foldl scanExpr acc args
   JsProp obj field ->
-    let
-      acc1 = if field == "_1" then acc { hasField1 = true } else acc
-    in
-      scanExpr acc1 obj
+    scanExpr (if field == "_1" then acc { hasField1 = true } else acc) obj
   JsIndex obj idx -> scanExpr (scanExpr acc obj) idx
   JsUnary _ e -> scanExpr acc e
   JsBinary _ a b -> scanExpr (scanExpr (acc { hasBinary = true }) a) b
@@ -155,21 +145,21 @@ scanExpr acc = case _ of
   JsSeq es -> foldl scanExpr acc es
   JsPure e -> scanExpr acc e
   JsComment label e ->
-    let
-      acc1 =
-        if label == "Left" || label == "Right" then acc { hasEitherCtor = true }
-        else acc
-    in
-      scanExpr acc1 e
+    scanExpr (if label == "Left" || label == "Right" then acc { hasEitherCtor = true } else acc) e
+  _ -> acc
   where
+  scanVar a = case _ of
+    Qualified (Just (ModuleName "Data.Ord")) _ -> a { hasDataOrd = true }
+    Qualified (Just (ModuleName "Data.Ordering")) _ -> a { hasDataOrd = true }
+    Qualified (Just (ModuleName "Data.Either")) _ -> a { hasEitherCtor = true }
+    Qualified (Just (ModuleName "Data.Array")) (JsUserIdent (Ident "replicateImpl")) ->
+      a { hasReplicate = true }
+    _ -> a
+
   scanArrElem a = case _ of
     JsArrayVal e -> scanExpr a e
     JsArraySpread e -> scanExpr a e
 
   scanObjElem a = case _ of
     JsObjSpread e -> scanExpr (a { hasObjSpread = true }) e
-    JsObjProp k e ->
-      let
-        a1 = if k == "_1" then a { hasField1 = true } else a
-      in
-        scanExpr a1 e
+    JsObjProp k e -> scanExpr (if k == "_1" then a { hasField1 = true } else a) e

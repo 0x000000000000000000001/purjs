@@ -5,18 +5,21 @@ module Main.Generate.Emit
   , ModuleOutcome
   , TranslatedModule
   , printAndWrite
+  , emitSharedOutputs
   ) where
 
 import Prelude
 
-import Data.Foldable (for_)
+import Data.Foldable (foldl, for_)
 import Data.Maybe (Maybe(..), isJust, maybe)
+import Data.Array as Array
 import Data.Set (Set)
 import Data.Set as Set
 import Effect (Effect)
 import Main.Options (Options)
 import Purjs.Build.CacheBin as Bin
 import Purjs.Build.CacheWire (EncodedImplSection, ReadArity, ReadOwnerHash)
+import Purjs.Build.CacheWire.IntSafe (IntSafeWire)
 import Purjs.Build.FileEmission (mkdirAndWriteIfChanged)
 import Purjs.Build.ModuleCache as ModuleCache
 import Purjs.Build.Profile as Profile
@@ -25,14 +28,18 @@ import Purjs.Frontend.Path (joinPath)
 import Purjs.JsAst (JsModule)
 import Purjs.Printer
   ( BundleBlock
+  , printBundleFromBlocks
+  , printEntrypoint
   , printModule
   , printModuleWithSourceMap
+  , printRuntime
   , processBundleModule
   )
+import Purjs.RuntimeNames as RN
 import Purjs.SourceMap as SourceMap
 import Purjs.TastPass.StaticSpec.Support (StaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn (Ann, Ident, Module(..), Qualified)
+import PureScript.Backend.Optimizer.CoreFn (Ann, Ident, Module(..), ModuleName(..), Qualified)
 
 type ModuleOutcome =
   { name :: String
@@ -46,6 +53,7 @@ type TranslatedModule =
   , jsMod :: JsModule
   , modCtors :: CtorMetaMap
   , arities :: FnArityMap
+  , intSafe :: IntSafeWire
   , exportedDicts :: StaticDicts
   , mbForeign :: Maybe String
   , foreignSha :: String
@@ -81,6 +89,7 @@ printAndWrite env tr = do
         , backend: env.backendMod
         , ctors: tr.modCtors
         , arities: tr.arities
+        , intSafe: tr.intSafe
         , exportedDicts: tr.exportedDicts
         , runtimeHelpers: Set.toUnfoldable tr.jsMod.runtimeHelpers
         , hasForeign: isJust tr.mbForeign
@@ -153,3 +162,29 @@ recordStat :: EmitEnv -> String -> String -> Effect Unit
 recordStat env relPath sha = case env.session, env.preloaded of
   Just session, Just preloaded -> ModuleCache.recordDiskStat session preloaded relPath sha
   _, _ -> pure unit
+
+emitSharedOutputs
+  :: Profile.Profile
+  -> Options
+  -> Array String
+  -> Boolean
+  -> Boolean
+  -> Array ModuleOutcome
+  -> Effect Unit
+emitSharedOutputs profile options targetMains emitModular emitBundle outcomes = do
+  let
+    outDir = options.outputDir
+    allHelpers = foldl (\acc o -> Set.union acc o.runtimeHelpers) Set.empty outcomes
+  when emitModular do
+    let w f c = mkdirAndWriteIfChanged outDir (joinPath outDir f) c
+    w "package.json" "{\"type\":\"module\"}\n"
+    unless options.devMode $ w ".purjs-dev-stamp" "release\n"
+    unless (Set.isEmpty allHelpers) $ w RN.runtimeModuleFile (printRuntime allHelpers)
+    for_ targetMains \mn ->
+      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.mjs")
+        (printEntrypoint mn)
+  when emitBundle do
+    let blocks = Array.mapMaybe _.bundleBlock outcomes
+    Profile.measureEffect profile "bundle" "" $ for_ targetMains \mn ->
+      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.bundle.mjs")
+        (printBundleFromBlocks (ModuleName mn) blocks)

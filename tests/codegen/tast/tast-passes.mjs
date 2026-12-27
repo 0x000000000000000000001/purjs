@@ -158,9 +158,10 @@ main = do
     const emitted = fs.readFileSync(path.join(dir, 'output/Main/index.js'), 'utf8');
     // ThunkFusion emitted a private fused worker
     assert.match(emitted, /__purjs_fuse_/);
-    // CountedEndoFusion emitted a private worker + guard
+    // CountedEndoFusion emitted a private worker + inlined guard (dead guard decl pruned)
     assert.match(emitted, /__purjs_endo_w_/);
-    assert.match(emitted, /__purjs_endo_g_/);
+    assert.match(emitted, /46340/);
+    assert.doesNotMatch(emitted, /const __purjs_endo_g_/);
     // StaticSpec specialized runOps on cross-module defaultOps
     assert.match(emitted, /__purjs_spec_/);
     // Private helper names must NEVER leak into `export { ... }`!

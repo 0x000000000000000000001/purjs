@@ -9,7 +9,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Foldable (foldM, foldl, for_)
+import Data.Foldable (foldM, for_)
 import Data.List (List(..))
 import Data.Map (Map)
 import Data.Map as Map
@@ -25,7 +25,13 @@ import Effect.Aff (Aff, attempt, runAff_, throwError)
 import Effect.Class (liftEffect)
 import Effect.Exception (error, message, throwException)
 import Effect.Ref as Ref
-import Main.Generate.Emit (EmitEnv, ModuleOutcome, TranslatedModule, printAndWrite)
+import Main.Generate.Emit
+  ( EmitEnv
+  , ModuleOutcome
+  , TranslatedModule
+  , emitSharedOutputs
+  , printAndWrite
+  )
 import Main.Options (EmissionMode(..), Options)
 import Purjs.Build.CacheBin as Bin
 import Purjs.Build.CacheWire
@@ -37,6 +43,8 @@ import Purjs.Build.CacheWire
   , encodeFnConv
   , hashCtorRecords
   )
+import Purjs.Build.CacheWire.IntSafe (IntSafeWire, decodeIntSafe, encodeIntSafe, hashOwnerSummary)
+import Purjs.JsPass.IntArrayOpt.Analyze (ExtSafeMap)
 import Purjs.Build.FileEmission (mkdirAndWriteIfChanged)
 import Purjs.Build.Metrics as Metrics
 import Purjs.Build.ModuleCache as ModuleCache
@@ -53,8 +61,6 @@ import Purjs.CodeGen.Convert
 import Purjs.CodeGen.Foreign (jsForeignSemantics)
 import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.Frontend.Path (joinPath)
-import Purjs.Printer (printBundleFromBlocks, printEntrypoint, printRuntime)
-import Purjs.RuntimeNames as RN
 import Purjs.TastPass.Pipeline as TastPass
 import Purjs.TastPass.StaticSpec.Support (StaticDicts)
 import PureScript.Backend.Optimizer.Builder
@@ -247,7 +253,7 @@ finalizeCachedBuild cfg session preloaded emitModular emitBundle jobs pendingRef
   outcomes <- Parallel.parMapEffect jobs
     (finalizeCachedItem cfg session preloaded emitModular emitBundle readsMap)
     pending
-  emitSharedOutputs cfg emitModular emitBundle outcomes
+  emitSharedOutputs cfg.profile cfg.options cfg.targetMains emitModular emitBundle outcomes
   let
     freshInputs = Array.mapMaybe _.freshSave outcomes
     misses = Array.length freshInputs
@@ -492,7 +498,7 @@ generateUncached cfg emitModular emitBundle = do
   liftEffect do
     futs <- Array.reverse <<< Array.fromFoldable <$> Ref.read pendingRef
     outcomes <- Parallel.parMapEffect jobs Parallel.awaitFuture futs
-    emitSharedOutputs cfg emitModular emitBundle outcomes
+    emitSharedOutputs cfg.profile cfg.options cfg.targetMains emitModular emitBundle outcomes
 
 -- ===========================================================================
 -- Shared per-module DAG-aware TAST + codegen + print + write worker
@@ -582,12 +588,17 @@ translateAndPublish args = do
       ( map unwrap (Set.toUnfoldable (Set.union preRefs.mods postRefs.mods)) <>
           [ "Control.Monad.Rec.Class" ]
       )
-  { localCtors, localArities, readCtors } <- collectCtorsAndArities args neededOwnerNames
-  let cgOpts = defaultCodegenOptions { devMode = opts.devMode, privateNames = tastRes.privateNames }
+  { localCtors, localArities, localIntSafe, readCtors } <-
+    collectCtorsAndArities args neededOwnerNames
+  let
+    cgOpts = defaultCodegenOptions
+      { devMode = opts.devMode, privateNames = tastRes.privateNames, extIntSafe = localIntSafe }
   cgRes <- Profile.measurePure args.cfg.profile "translate" modNameStr \_ ->
     codegenModule cgOpts localCtors localArities args.cfg.verifiedContracts optMod
-  let modCtors = extractModuleCtors optMod
-  publishOwnerMeta args modNameStr modCtors cgRes.arities tastRes.exportedDicts
+  let
+    modCtors = extractModuleCtors optMod
+    intSafeWire = encodeIntSafe cgRes.intSafe
+  publishOwnerMeta args modNameStr modCtors cgRes.arities intSafeWire tastRes.exportedDicts
   encodedImpl <- publishEarlyCutoffImpl args modNameStr tastRes.exportedDicts
   let
     mbForeign = Map.lookup modName args.cfg.foreignMap
@@ -598,6 +609,7 @@ translateAndPublish args = do
     , jsMod: cgRes.jsModule
     , modCtors
     , arities: cgRes.arities
+    , intSafe: intSafeWire
     , exportedDicts: tastRes.exportedDicts
     , mbForeign
     , foreignSha: maybe "" Bin.sha256Utf8 mbForeign
@@ -627,20 +639,28 @@ runTastIfRelease args modName preRefs
       pure { tastRes, dictReadTargets: dictTargets }
 
 publishOwnerMeta
-  :: TranslateArgs -> String -> CtorMetaMap -> FnArityMap -> StaticDicts -> Effect Unit
-publishOwnerMeta args modNameStr modCtors arities exportedDicts = do
+  :: TranslateArgs
+  -> String
+  -> CtorMetaMap
+  -> FnArityMap
+  -> IntSafeWire
+  -> StaticDicts
+  -> Effect Unit
+publishOwnerMeta args modNameStr modCtors arities intSafeWire exportedDicts = do
   let
-    ctorsHash = hashCtorRecords (ctorsToRecords modCtors)
+    ctorsHash = hashOwnerSummary (hashCtorRecords (ctorsToRecords modCtors)) intSafeWire
     aritiesInt = Map.fromFoldable $
       map (\(Tuple (Qualified _ (Ident k)) conv) -> Tuple k (encodeFnConv conv))
         (Map.toUnfoldable arities :: Array _)
-  Bin.putOwner args.ownerExports modNameStr
-    { ctors: modCtors
-    , ctorsHash
-    , arities
-    , hasDicts: not (Map.isEmpty exportedDicts)
-    , loadDicts: pure exportedDicts
-    }
+    exp =
+      { ctors: modCtors
+      , ctorsHash
+      , arities
+      , intSafe: decodeIntSafe (ModuleName modNameStr) intSafeWire
+      , hasDicts: not (Map.isEmpty exportedDicts)
+      , loadDicts: pure exportedDicts
+      }
+  Bin.putOwner args.ownerExports modNameStr exp
   for_ args.preloaded \pre -> do
     ModuleCache.publishOwnerCtorsHash pre.live modNameStr ctorsHash
     ModuleCache.publishOwnerArities pre.live modNameStr aritiesInt
@@ -723,22 +743,14 @@ collectCrossDicts args ownMod preRefs = do
     Just { head: _, tail } -> go visitedVars loadedOwners tail reachable
 
 collectPureArities :: TranslateArgs -> Array String -> Effect (Map (Qualified Ident) Int)
-collectPureArities args owners =
-  foldM step Map.empty owners
+collectPureArities args owners = foldM step Map.empty owners
   where
+  toInt = case _ of
+    FnPureUncurried n -> n
+    FnEffectDirect n -> n + 1
   step acc ownerName =
-    awaitOwnerExports args ownerName >>= case _ of
-      Nothing -> pure acc
-      Just exp ->
-        pure $ Map.union
-          ( map
-              ( case _ of
-                  FnPureUncurried n -> n
-                  FnEffectDirect n -> n + 1
-              )
-              exp.arities
-          )
-          acc
+    awaitOwnerExports args ownerName >>= pure <<< maybe acc
+      (\exp -> Map.union (map toInt exp.arities) acc)
 
 collectCtorsAndArities
   :: TranslateArgs
@@ -746,10 +758,13 @@ collectCtorsAndArities
   -> Effect
        { localCtors :: CtorMetaMap
        , localArities :: FnArityMap
+       , localIntSafe :: ExtSafeMap
        , readCtors :: Array ReadOwnerHash
        }
 collectCtorsAndArities args owners =
-  foldM step { localCtors: Map.empty, localArities: Map.empty, readCtors: [] } owners
+  foldM step
+    { localCtors: Map.empty, localArities: Map.empty, localIntSafe: Map.empty, readCtors: [] }
+    owners
   where
   step acc ownerName =
     awaitOwnerExports args ownerName >>= case _ of
@@ -758,32 +773,13 @@ collectCtorsAndArities args owners =
         pure
           { localCtors: Map.union exp.ctors acc.localCtors
           , localArities: Map.union exp.arities acc.localArities
+          , localIntSafe: Map.union exp.intSafe acc.localIntSafe
           , readCtors: Array.snoc acc.readCtors { owner: ownerName, expectedHash: exp.ctorsHash }
           }
 
 earlierNames :: Map String Int -> Int -> Array String -> Array String
 earlierNames indexByName curIdx names =
   Array.nub $ Array.filter (\n -> maybe false (_ < curIdx) (Map.lookup n indexByName)) names
-
-emitSharedOutputs
-  :: GenerateConfig -> Boolean -> Boolean -> Array ModuleOutcome -> Effect Unit
-emitSharedOutputs cfg emitModular emitBundle outcomes = do
-  let
-    outDir = cfg.options.outputDir
-    allHelpers = foldl (\acc o -> Set.union acc o.runtimeHelpers) Set.empty outcomes
-  when emitModular do
-    let w f c = mkdirAndWriteIfChanged outDir (joinPath outDir f) c
-    w "package.json" "{\"type\":\"module\"}\n"
-    unless cfg.options.devMode $ w ".purjs-dev-stamp" "release\n"
-    unless (Set.isEmpty allHelpers) $ w RN.runtimeModuleFile (printRuntime allHelpers)
-    for_ cfg.targetMains \mn ->
-      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.mjs")
-        (printEntrypoint mn)
-  when emitBundle do
-    let blocks = Array.mapMaybe _.bundleBlock outcomes
-    Profile.measureEffect cfg.profile "bundle" "" $ for_ cfg.targetMains \mn ->
-      mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.bundle.mjs")
-        (printBundleFromBlocks (ModuleName mn) blocks)
 
 makeBuildOptions
   :: GenerateConfig
