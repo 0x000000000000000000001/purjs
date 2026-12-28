@@ -2,6 +2,8 @@
 -- | `Data.Array.ST.Partial` (`peekImpl` / `pokeImpl` direct indexing).
 module Purjs.CodeGen.ArrayST
   ( ArraySTCtx
+  , codegenIntDiv
+  , codegenIntMod
   , tryInlineArrayST
   , tryCodegenDiscardedPoke
   ) where
@@ -10,15 +12,17 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
+import Data.Int.Bits as Bits
 import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
   , JsExpr(..)
-  , JsIdent
+  , JsIdent(..)
   , JsStmt(..)
   )
+import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Qualified(..))
 import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..))
@@ -220,3 +224,56 @@ isSimpleTco (TcoExpr _ syn) = case syn of
   Local _ _ -> true
   Lit (LitInt _) -> true
   _ -> false
+
+-- | Fast exact Euclidean integer division when divisor is a known positive constant.
+codegenIntDiv :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
+codegenIntDiv e1 rhsTco e2 = case rhsTco of
+  TcoExpr _ (Lit (LitInt c))
+    | c == 0 -> JsInt 0
+    | c == 1 -> e1
+    | Just shift <- powerOfTwoShift c -> JsBinary JsShr e1 (JsInt shift)
+    | c > 0 ->
+        JsBinary JsBitOr
+          (JsCall (JsProp (JsGlobal "Math") "floor") [ JsArrayVal (JsBinary JsDiv e1 (JsInt c)) ])
+          (JsInt 0)
+  _ -> JsRuntimeCall RN.intDivHelper [ e1, e2 ]
+
+-- | Exact branchless Euclidean modulo for known positive constants (`1 < c <= 2^31 - 1`).
+codegenIntMod :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
+codegenIntMod e1 rhsTco e2 = case rhsTco of
+  TcoExpr _ (Lit (LitInt c))
+    | c == 0 || c == 1 -> JsInt 0
+    | Just _ <- powerOfTwoShift c -> JsBinary JsBitAnd e1 (JsInt (c - 1))
+    | c > 0 ->
+        let
+          r = JsGenIdent "$mr"
+          rv = JsVar (Qualified Nothing r)
+        in
+          JsCall
+            ( JsArrow []
+                [ JsConst
+                    ( NonEmptyArray.singleton
+                        (Tuple r (JsBinary JsBitOr (JsBinary JsRem e1 (JsInt c)) (JsInt 0)))
+                    )
+                , JsReturn
+                    ( Just
+                        ( JsBinary JsBitOr
+                            ( JsBinary JsAdd rv
+                                (JsBinary JsBitAnd (JsBinary JsShr rv (JsInt 31)) (JsInt c))
+                            )
+                            (JsInt 0)
+                        )
+                    )
+                ]
+            )
+            []
+  _ -> JsRuntimeCall RN.intModHelper [ e1, e2 ]
+
+powerOfTwoShift :: Int -> Maybe Int
+powerOfTwoShift c =
+  if c > 1 && Bits.and c (c - 1) == 0 then Just (go 0 c)
+  else Nothing
+  where
+  go acc n
+    | n <= 1 = acc
+    | otherwise = go (acc + 1) (Bits.zshr n 1)

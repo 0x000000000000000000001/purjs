@@ -22,7 +22,6 @@ import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (all, any, fold, foldMap, foldl, foldr)
 import Data.FunctorWithIndex (mapWithIndex)
-import Data.Int.Bits as Bits
 import Data.List (List)
 import Data.List as List
 import Data.Map (Map)
@@ -1319,8 +1318,8 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
         OpIntBitZeroFillShiftRight -> JsBinary JsZshr e1 e2
         OpIntBitXor -> JsBinary JsBitXor e1 e2
         OpIntNum num -> case num of
-          OpDivide -> codegenIntDiv e1 b e2
-          OpMod -> codegenIntMod e1 b e2
+          OpDivide -> ArrayST.codegenIntDiv e1 b e2
+          OpMod -> ArrayST.codegenIntMod e1 b e2
           OpMultiply -> codegenIntMul a e1 b e2
           _ -> JsBinary JsBitOr (JsBinary (numOp num) e1 e2) (JsInt 0)
         OpIntOrd ord -> JsBinary (ordOp ord) e1 e2
@@ -1646,43 +1645,6 @@ canUnboxRef :: TcoRef -> TcoAnalysis -> Boolean
 canUnboxRef ref (TcoAnalysis { usages }) = case Map.lookup ref usages of
   Just (TcoUsage { total, readWrite }) -> total == readWrite
   Nothing -> false
-
--- | Fast exact Euclidean integer division when divisor is a known positive constant.
--- | Power-of-two divisors lower directly to arithmetic shift (`x >> k`), which matches
--- | Euclidean floor division across the entire signed 32-bit Int range including MIN_INT.
-codegenIntDiv :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
-codegenIntDiv e1 rhsTco e2 = case rhsTco of
-  TcoExpr _ (Lit (LitInt c))
-    | c == 0 -> JsInt 0
-    | c == 1 -> e1
-    | Just shift <- powerOfTwoShift c -> JsBinary JsShr e1 (JsInt shift)
-    | c > 0 ->
-        JsBinary JsBitOr
-          (JsCall (JsProp (JsGlobal "Math") "floor") [ JsArrayVal (JsBinary JsDiv e1 (JsInt c)) ])
-          (JsInt 0)
-  _ -> JsRuntimeCall RN.intDivHelper [ e1, e2 ]
-
--- | Fast exact Euclidean integer modulo when divisor is a known positive constant.
--- | Power-of-two divisors lower directly to bitmask (`x & (c - 1)`), exact for all 32-bit Ints.
-codegenIntMod :: JsExpr -> TcoExpr -> JsExpr -> JsExpr
-codegenIntMod e1 rhsTco e2 = case rhsTco of
-  TcoExpr _ (Lit (LitInt c))
-    | c == 0 || c == 1 -> JsInt 0
-    | Just _ <- powerOfTwoShift c -> JsBinary JsBitAnd e1 (JsInt (c - 1))
-    | c > 0 ->
-        JsBinary JsBitOr
-          (JsBinary JsRem (JsBinary JsAdd (JsBinary JsRem e1 (JsInt c)) (JsInt c)) (JsInt c))
-          (JsInt 0)
-  _ -> JsRuntimeCall RN.intModHelper [ e1, e2 ]
-
-powerOfTwoShift :: Int -> Maybe Int
-powerOfTwoShift c =
-  if c > 1 && Bits.and c (c - 1) == 0 then Just (go 0 c)
-  else Nothing
-  where
-  go acc n
-    | n <= 1 = acc
-    | otherwise = go (acc + 1) (Bits.zshr n 1)
 
 mkArraySTCtx :: CodegenEnv -> ArrayST.ArraySTCtx CodegenEnv
 mkArraySTCtx (CodegenEnv { verifiedContracts }) =

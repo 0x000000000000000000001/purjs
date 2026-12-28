@@ -25,9 +25,11 @@ module Purjs.CodeGen.ArrayLoops
 
 import Prelude
 
+import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
+import Purjs.CodeGen.ArrayLoops.Bind as ArrayBind
 import Purjs.CodeGen.ArrayLoops.Chars as ArrayChars
 import Purjs.CodeGen.ArrayLoops.Sort as ArraySort
 import Purjs.CodeGen.ContractIntrinsics as ContractIntrinsics
@@ -48,7 +50,6 @@ import PureScript.Backend.Optimizer.Syntax
   , BackendOperator(..)
   , BackendOperator2(..)
   , BackendOperatorNum(..)
-  , BackendOperatorOrd(..)
   , BackendSyntax(..)
   , Level
   )
@@ -86,6 +87,14 @@ codegenArrayLength isRelease ctx argTco fallbackExpr
   , ctx.hasContract "Data.String.CodePoints"
   , Just sTco <- Strings.matchCodePointsSource argTco =
       Strings.emitCodePointsLength ctx.genFresh ctx.codegenExpr ctx.env sTco
+  | isRelease
+  , ctx.hasContract "Data.Array"
+  , src@(SrcFilter _ _) <- extractSource ctx.hasContract argTco =
+      let
+        Tuple pipe env1 = buildForwardPipeline ctx ctx.env src
+      in
+        ArrayBind.emitFilterLength ctx.genFresh env1
+          { setup: pipe.setup, buildLoop: pipe.buildLoop }
   | otherwise =
       JsProp fallbackExpr "length"
 
@@ -97,9 +106,9 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
     "Data.Array", "foldl", [ f, z, xs ] | ctx.hasContract "Data.Foldable" ->
       Just (emitFoldl ctx f z (extractSource ctx.hasContract xs))
     "Data.Foldable", "foldrArray", [ f, z, xs ] | ctx.hasContract "Data.Foldable" ->
-      emitFoldr ctx f z (extractSource ctx.hasContract xs)
+      Just (emitFoldr ctx f z xs (extractSource ctx.hasContract xs))
     "Data.Array", "foldr", [ f, z, xs ] | ctx.hasContract "Data.Foldable" ->
-      emitFoldr ctx f z (extractSource ctx.hasContract xs)
+      Just (emitFoldr ctx f z xs (extractSource ctx.hasContract xs))
     "Data.Functor", "arrayMap", [ f, xs ] | ctx.hasContract "Data.Functor" ->
       Just (emitMap ctx f (extractSource ctx.hasContract xs))
     "Data.FunctorWithIndex", "mapWithIndexArray", [ f, xs ]
@@ -135,21 +144,21 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
     "Data.String.CodeUnits", "length", [ s ] | ctx.hasContract "Data.String.CodeUnits" ->
       Just (JsProp (ctx.codegenExpr ctx.env s) "length")
     "Data.String.CodeUnits", "fromCharArray", [ a ] | ctx.hasContract "Data.String.CodeUnits" ->
-      Just (JsCall (JsProp (ctx.codegenExpr ctx.env a) "join") [ JsArrayVal (JsString "") ])
+      Just (ArrayChars.emitFromCharArray ctx.codegenExpr ctx.env a)
     "Data.String.CodeUnits", "toCharArray", [ s ] | ctx.hasContract "Data.String.CodeUnits" ->
       Just (JsCall (JsProp (ctx.codegenExpr ctx.env s) "split") [ JsArrayVal (JsString "") ])
     "Data.String.CodeUnits", "singleton", [ c ] | ctx.hasContract "Data.String.CodeUnits" ->
       Just (ctx.codegenExpr ctx.env c)
     "Data.String.CodeUnits", "charAt", [ i, s ] | ctx.hasContract "Data.String.CodeUnits" ->
-      Just (emitStringCharAt ctx i s)
+      Just (ArrayChars.emitStringCharAt (mkCharCtx ctx) i s)
     "Data.String.CodeUnits", "_charAt", [ justFn, nothingVal, i, s ]
       | ctx.hasContract "Data.String.CodeUnits"
-      , isMaybeJustFn justFn && isMaybeNothingVal nothingVal ->
-          Just (emitStringCharAt ctx i s)
+      , ArrayChars.isMaybeJustFn justFn && ArrayChars.isMaybeNothingVal nothingVal ->
+          Just (ArrayChars.emitStringCharAt (mkCharCtx ctx) i s)
     "Data.String.CodeUnits", "_indexOf", [ justFn, nothingVal, x, s ]
       | ctx.hasContract "Data.String.CodeUnits"
-      , isMaybeJustFn justFn && isMaybeNothingVal nothingVal ->
-          Just (emitStringIndexOf ctx x s)
+      , ArrayChars.isMaybeJustFn justFn && ArrayChars.isMaybeNothingVal nothingVal ->
+          Just (ArrayChars.emitStringIndexOf (mkCharCtx ctx) x s)
     "Data.String.CodeUnits", "take", [ n, s ] | ctx.hasContract "Data.String.CodeUnits" ->
       Just
         ( JsCall (JsProp (ctx.codegenExpr ctx.env s) "substr")
@@ -173,7 +182,12 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
             [ JsArrayVal (ctx.codegenExpr ctx.env n) ]
         )
     "Foreign.Object", "union", [ l, r ] | ctx.hasContract "Foreign.Object" ->
-      Just (emitObjUnion ctx l r)
+      Just
+        ( ArrayChars.emitObjUnion
+            { env: ctx.env, genFresh: ctx.genFresh, codegenExpr: ctx.codegenExpr }
+            l
+            r
+        )
     "Foreign.Object", "size", [ m ] | ctx.hasContract "Foreign.Object" ->
       Just
         ( JsProp
@@ -206,10 +220,7 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
     "Data.String.Common", "trim", [ s ] | ctx.hasContract "Data.String.Common" ->
       Just (JsCall (JsProp (ctx.codegenExpr ctx.env s) "trim") [])
     "Data.String.Common", "joinWith", [ sep, xs ] | ctx.hasContract "Data.String.Common" ->
-      Just
-        ( JsCall (JsProp (ctx.codegenExpr ctx.env xs) "join")
-            [ JsArrayVal (ctx.codegenExpr ctx.env sep) ]
-        )
+      Just (ArrayChars.emitJoinWith ctx.codegenExpr ctx.env sep xs)
     "Data.String.Common", "replace", [ a, b, s ] | ctx.hasContract "Data.String.Common" ->
       Just
         ( JsCall (JsProp (ctx.codegenExpr ctx.env s) "replace")
@@ -226,10 +237,35 @@ tryInlineContractApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args =
       Just (JsProp (ctx.codegenExpr ctx.env err) "message")
     "Effect.Exception", "name", [ err ] | ctx.hasContract "Effect.Exception" ->
       Just (JsBinary JsOr (JsProp (ctx.codegenExpr ctx.env err) "name") (JsString "Error"))
-    _, _, _ -> ContractIntrinsics.tryInlineExtraApp (mkExtraCtx ctx)
-      (Qualified (Just (ModuleName mn)) (Ident fn))
-      args
+    _, _, _ -> tryBindOrExtraApp ctx (Qualified (Just (ModuleName mn)) (Ident fn)) args
 tryInlineContractApp _ _ _ = Nothing
+
+tryBindOrExtraApp :: forall env. LoopCtx env -> Qualified Ident -> Array TcoExpr -> Maybe JsExpr
+tryBindOrExtraApp ctx qual@(Qualified (Just (ModuleName mn)) (Ident fn)) args = case mn, fn, args of
+  "Control.Bind", "arrayBind", [ xs, f ] | ctx.hasContract "Control.Bind" ->
+    Just (emitArrayBindLoop ctx f (extractSource ctx.hasContract xs))
+  _, _, _ -> ContractIntrinsics.tryInlineExtraApp (mkExtraCtx ctx) qual args
+tryBindOrExtraApp ctx qual args = ContractIntrinsics.tryInlineExtraApp (mkExtraCtx ctx) qual args
+
+emitArrayBindLoop :: forall env. LoopCtx env -> TcoExpr -> ArraySource -> JsExpr
+emitArrayBindLoop ctx fTco src =
+  let
+    Tuple cbHoist env1 = case fTco of
+      TcoExpr _ (Abs _ _) -> Tuple { setup: [], cb: CbExpr fTco } ctx.env
+      _ -> hoistCbN ctx ctx.env 1 "ab" fTco
+    Tuple pipe env2 = buildForwardPipeline ctx env1 src
+  in
+    ArrayBind.emitArrayBind
+      { env: env2
+      , genFresh: ctx.genFresh
+      , freshName: ctx.freshName
+      , codegenExpr: ctx.codegenExpr
+      , codegenBlockPure: ctx.codegenBlockPure
+      , applyFallback: \e el -> applyCb1 ctx e cbHoist.cb el
+      , cbSetup: cbHoist.setup
+      }
+      { setup: pipe.setup, buildLoop: pipe.buildLoop }
+      fTco
 
 tryInlineContractUncurriedApp
   :: forall env. LoopCtx env -> Qualified Ident -> Array TcoExpr -> Maybe JsExpr
@@ -485,7 +521,7 @@ buildForwardPipeline ctx env0 src = case src of
 
   SrcMap fnTco inner ->
     let
-      Tuple cbHoist env1 = hoistCb ctx env0 "mf" fnTco
+      Tuple cbHoist env1 = hoistCbN ctx env0 1 "mf" fnTco
       Tuple innerPipe env2 = buildForwardPipeline ctx env1 inner
       buildLoop mkBody =
         innerPipe.buildLoop \envIn el mbIdx ->
@@ -546,7 +582,7 @@ buildForwardPipeline ctx env0 src = case src of
 
   SrcFilter predTco inner ->
     let
-      Tuple cbHoist env1 = hoistCb ctx env0 "fp" predTco
+      Tuple cbHoist env1 = hoistCbN ctx env0 1 "fp" predTco
       Tuple innerPipe env2 = buildForwardPipeline ctx env1 inner
       Tuple elId env3 = ctx.genFresh "fe" env2
       elVar = JsVar (Qualified Nothing elId)
@@ -589,43 +625,69 @@ emitFoldl ctx fnTco initTco src =
       )
       []
 
--- | Consumer: `Data.Foldable.foldrArray(f)(z)(src)` (for non-filtered sources)
-emitFoldr :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> ArraySource -> Maybe JsExpr
-emitFoldr ctx fnTco initTco src = case src of
-  SrcArray arrTco ->
+-- | Consumer: `Data.Foldable.foldrArray(f)(z)(src)` fusing backward pipelines
+-- | over arrays, maps, filters, and char streams (falling back to a direct
+-- | backward loop over `rawXs` for other sources so FFI closures are avoided).
+emitFoldr :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> TcoExpr -> ArraySource -> JsExpr
+emitFoldr ctx fnTco initTco rawXs src =
+  let
+    Tuple cbHoist env1 = hoistCb ctx ctx.env "fr" fnTco
+    Tuple accId env2 = ctx.genFresh "acc" env1
+    accVar = JsVar (Qualified Nothing accId)
+    Tuple pipe _ = buildBackwardPipeline ctx env2 rawXs src
+    loopStmts = pipe.buildLoop \envIn el ->
+      let
+        applied = applyCb2 ctx envIn cbHoist.cb el accVar
+      in
+        applied.prefix <> [ JsExprStmt (JsAssign accVar applied.expr) ]
+    accInit = JsLet (NonEmptyArray.singleton (Tuple accId (Just (ctx.codegenExpr ctx.env initTco))))
+  in
+    JsCall
+      ( JsArrow []
+          (cbHoist.setup <> pipe.setup <> [ accInit ] <> loopStmts <> [ JsReturn (Just accVar) ])
+      )
+      []
+
+buildBackwardPipeline
+  :: forall env
+   . LoopCtx env
+  -> env
+  -> TcoExpr
+  -> ArraySource
+  -> Tuple { setup :: Array JsStmt, buildLoop :: (env -> JsExpr -> Array JsStmt) -> Array JsStmt }
+       env
+buildBackwardPipeline ctx env0 rawXs = case _ of
+  SrcArray arrTco -> ArrayChars.buildBackwardArrPipe ctx.genFresh ctx.codegenExpr ctx.env env0
+    arrTco
+  SrcMap f inner ->
     let
-      Tuple cbHoist env1 = hoistCb ctx ctx.env "fr" fnTco
-      Tuple arrId env2 = ctx.genFresh "arr" env1
-      Tuple accId env3 = ctx.genFresh "acc" env2
-      Tuple idxId env4 = ctx.genFresh "i" env3
-      arrVar = JsVar (Qualified Nothing arrId)
-      accVar = JsVar (Qualified Nothing accId)
-      idxVar = JsVar (Qualified Nothing idxId)
-      applied = applyCb2 ctx env4 cbHoist.cb (JsIndex arrVar idxVar) accVar
-      stmts =
-        cbHoist.setup
-          <>
-            [ mkConst arrId (ctx.codegenExpr ctx.env arrTco)
-            , JsLet (NonEmptyArray.singleton (Tuple accId (Just (ctx.codegenExpr ctx.env initTco))))
-            , JsFor
-                { initIdent: idxId
-                , initExpr: JsBinary JsSub (JsProp arrVar "length") (JsInt 1)
-                , endIdent: Nothing
-                , cond: JsBinary JsGte idxVar (JsInt 0)
-                , step: JsAssign idxVar (JsBinary JsSub idxVar (JsInt 1))
-                , body: applied.prefix <> [ JsExprStmt (JsAssign accVar applied.expr) ]
-                }
-            , JsReturn (Just accVar)
-            ]
+      Tuple fh env1 = hoistCbN ctx env0 1 "bmf" f
+      Tuple p env2 = buildBackwardPipeline ctx env1 rawXs inner
     in
-      Just (JsCall (JsArrow [] stmts) [])
-  _ -> Nothing
+      Tuple
+        { setup: fh.setup <> p.setup
+        , buildLoop: \mk -> p.buildLoop \e el ->
+            let ap = applyCb1 ctx e fh.cb el in ap.prefix <> mk ap.env ap.expr
+        }
+        env2
+  SrcFilter pFn inner ->
+    let
+      Tuple ph env1 = hoistCbN ctx env0 1 "bpf" pFn
+      Tuple p env2 = buildBackwardPipeline ctx env1 rawXs inner
+    in
+      Tuple
+        { setup: ph.setup <> p.setup
+        , buildLoop: \mk -> p.buildLoop \e el ->
+            let ap = applyCb1 ctx e ph.cb el in ap.prefix <> [ JsIf ap.expr (mk ap.env el) [] ]
+        }
+        env2
+  _ -> ArrayChars.buildBackwardArrPipe ctx.genFresh ctx.codegenExpr ctx.env env0 rawXs
 
 -- | Consumer: `Data.Functor.arrayMap(f)(src)`
 emitMap :: forall env. LoopCtx env -> TcoExpr -> ArraySource -> JsExpr
 emitMap ctx fnTco src =
   let
-    Tuple cbHoist env1 = hoistCb ctx ctx.env "mf" fnTco
+    Tuple cbHoist env1 = hoistCbN ctx ctx.env 1 "mf" fnTco
     Tuple resId env2 = ctx.genFresh "res" env1
     resVar = JsVar (Qualified Nothing resId)
     Tuple pipe _ = buildForwardPipeline ctx env2 src
@@ -689,7 +751,7 @@ emitMapWithIndex ctx fnTco src =
 emitFilter :: forall env. LoopCtx env -> TcoExpr -> ArraySource -> JsExpr
 emitFilter ctx predTco src =
   let
-    Tuple cbHoist env1 = hoistCb ctx ctx.env "fp" predTco
+    Tuple cbHoist env1 = hoistCbN ctx ctx.env 1 "fp" predTco
     Tuple resId env2 = ctx.genFresh "res" env1
     Tuple elId env3 = ctx.genFresh "fe" env2
     resVar = JsVar (Qualified Nothing resId)
@@ -762,7 +824,7 @@ emitZipWith ctx fnTco xsTco ysTco =
 emitAnyAll :: forall env. LoopCtx env -> Boolean -> TcoExpr -> ArraySource -> JsExpr
 emitAnyAll ctx isAny predTco src =
   let
-    Tuple cbHoist env1 = hoistCb ctx ctx.env "ap" predTco
+    Tuple cbHoist env1 = hoistCbN ctx ctx.env 1 "ap" predTco
     Tuple pipe _ = buildForwardPipeline ctx env1 src
     loopStmts = pipe.buildLoop \envIn el _ ->
       let
@@ -781,75 +843,15 @@ emitAnyAll ctx isAny predTco src =
 emitEqArray :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> TcoExpr -> JsExpr
 emitEqArray ctx eqFnTco xsTco ysTco =
   let
-    primEq = isPrimEqFn eqFnTco
+    primEq = ArrayChars.isPrimEqFn eqFnTco
     Tuple cbHoist env1 =
       if primEq then Tuple { setup: [], cb: CbExpr eqFnTco } ctx.env
       else hoistCb ctx ctx.env "eq" eqFnTco
-    Tuple xsId env2 = ctx.genFresh "xs" env1
-    Tuple ysId env3 = ctx.genFresh "ys" env2
-    Tuple lenId env4 = ctx.genFresh "len" env3
-    Tuple idxId env5 = ctx.genFresh "i" env4
-    xsVar = JsVar (Qualified Nothing xsId)
-    ysVar = JsVar (Qualified Nothing ysId)
-    lenVar = JsVar (Qualified Nothing lenId)
-    idxVar = JsVar (Qualified Nothing idxId)
-    aEl = JsIndex xsVar idxVar
-    bEl = JsIndex ysVar idxVar
-    cmpBody =
-      if primEq then
-        [ JsIf (JsBinary JsNotEq aEl bEl) [ JsReturn (Just (JsBool false)) ] [] ]
-      else
-        let
-          applied = applyCb2 ctx env5 cbHoist.cb aEl bEl
-        in
-          applied.prefix
-            <> [ JsIf (JsUnary JsNot applied.expr) [ JsReturn (Just (JsBool false)) ] [] ]
-    stmts =
-      cbHoist.setup
-        <>
-          [ mkConst xsId (ctx.codegenExpr ctx.env xsTco)
-          , mkConst ysId (ctx.codegenExpr ctx.env ysTco)
-          , mkConst lenId (JsProp xsVar "length")
-          , JsIf (JsBinary JsNotEq lenVar (JsProp ysVar "length"))
-              [ JsReturn (Just (JsBool false)) ]
-              []
-          , JsFor
-              { initIdent: idxId
-              , initExpr: JsInt 0
-              , endIdent: Nothing
-              , cond: JsBinary JsLt idxVar lenVar
-              , step: JsAssign idxVar (JsBinary JsAdd idxVar (JsInt 1))
-              , body: cmpBody
-              }
-          , JsReturn (Just (JsBool true))
-          ]
   in
-    JsCall (JsArrow [] stmts) []
-
-isPrimEqFn :: TcoExpr -> Boolean
-isPrimEqFn (TcoExpr _ syn) = case syn of
-  Var (Qualified (Just (ModuleName "Data.Eq")) (Ident name)) ->
-    name == "eqIntImpl" || name == "eqNumberImpl" || name == "eqStringImpl"
-      || name == "eqCharImpl"
-      || name == "eqBooleanImpl"
-  Accessor (TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Eq")) (Ident name)))) (GetProp "eq") ->
-    name == "eqInt" || name == "eqNumber" || name == "eqString"
-      || name == "eqChar"
-      || name == "eqBoolean"
-  Abs args (TcoExpr _ (PrimOp (Op2 op (TcoExpr _ (Local _ l1)) (TcoExpr _ (Local _ l2))))) ->
-    case NonEmptyArray.toArray args of
-      [ Tuple _ p1, Tuple _ p2 ] ->
-        ((l1 == p1 && l2 == p2) || (l1 == p2 && l2 == p1)) && isOrdEqOp op
-      _ -> false
-  _ -> false
-  where
-  isOrdEqOp = case _ of
-    OpIntOrd OpEq -> true
-    OpNumberOrd OpEq -> true
-    OpStringOrd OpEq -> true
-    OpCharOrd OpEq -> true
-    OpBooleanOrd OpEq -> true
-    _ -> false
+    ArrayBind.emitEqArrayLoop ctx.genFresh env1 primEq cbHoist.setup
+      (\e a b -> applyCb2 ctx e cbHoist.cb a b)
+      (ctx.codegenExpr ctx.env xsTco)
+      (ctx.codegenExpr ctx.env ysTco)
 
 emitSortBy :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
 emitSortBy ctx = ArraySort.emitSortBy
@@ -1104,6 +1106,8 @@ emitTraverseConst ctx zeroTco op fTco src =
 data HoistedCb
   = CbExpr TcoExpr
   | CbVar JsIdent
+  | CbPartial JsExpr (Array JsExpr)
+  | CbArrayMap HoistedCb
 
 hoistCb
   :: forall env
@@ -1112,10 +1116,37 @@ hoistCb
   -> String
   -> TcoExpr
   -> Tuple { setup :: Array JsStmt, cb :: HoistedCb } env
-hoistCb ctx env prefix fnTco = case fnTco of
+hoistCb ctx env prefix fnTco = hoistCbN ctx env 0 prefix fnTco
+
+hoistCbN
+  :: forall env
+   . LoopCtx env
+  -> env
+  -> Int
+  -> String
+  -> TcoExpr
+  -> Tuple { setup :: Array JsStmt, cb :: HoistedCb } env
+hoistCbN ctx env extraArity prefix fnTco = case fnTco of
   TcoExpr _ (Abs _ _) -> Tuple { setup: [], cb: CbExpr fnTco } env
   TcoExpr _ (Var _) -> Tuple { setup: [], cb: CbExpr fnTco } env
   TcoExpr _ (Local _ _) -> Tuple { setup: [], cb: CbExpr fnTco } env
+  TcoExpr _
+    (App (TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Functor")) (Ident "arrayMap")))) bs)
+    | extraArity == 1
+    , ctx.hasContract "Data.Functor"
+    , [ innerF ] <- NonEmptyArray.toArray bs ->
+        let
+          Tuple inner env1 = hoistCbN ctx env 1 prefix innerF
+        in
+          Tuple { setup: inner.setup, cb: CbArrayMap inner.cb } env1
+  _
+    | extraArity > 0
+    , Just p <-
+        ArrayBind.matchPartialPureWorker ctx.genFresh ctx.codegenExpr ctx.lookupPureWorker
+          env
+          extraArity
+          fnTco ->
+        Tuple { setup: p.setup, cb: CbPartial p.worker p.args } p.env
   _ ->
     let
       Tuple id env' = ctx.genFresh prefix env
@@ -1132,6 +1163,10 @@ applyCb1
 applyCb1 ctx env cb arg = case cb of
   CbVar id ->
     { env, prefix: [], expr: JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg ] }
+  CbPartial worker pArgs ->
+    { env, prefix: [], expr: JsCall worker (map JsArrayVal (Array.snoc pArgs arg)) }
+  CbArrayMap innerCb ->
+    emitMapCbInline ctx env innerCb arg
   CbExpr fnTco -> case fnTco of
     TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Either")) (Ident "Right"))) ->
       { env, prefix: [], expr: ctx.ctorRight env arg }
@@ -1156,6 +1191,13 @@ applyEffectCb1
 applyEffectCb1 ctx env cb arg = case cb of
   CbVar id ->
     { env, prefix: [], expr: JsCall (JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg ]) [] }
+  CbPartial worker pArgs ->
+    { env, prefix: [], expr: JsCall (JsCall worker (map JsArrayVal (Array.snoc pArgs arg))) [] }
+  CbArrayMap innerCb ->
+    let
+      r = emitMapCbInline ctx env innerCb arg
+    in
+      r { expr = JsCall r.expr [] }
   CbExpr fnTco -> case fnTco of
     TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Either")) (Ident "Right"))) ->
       { env, prefix: [], expr: ctx.ctorRight env arg }
@@ -1187,6 +1229,13 @@ applyCb2 ctx env cb arg1 arg2 = case cb of
     , prefix: []
     , expr: JsCall (JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg1 ]) [ JsArrayVal arg2 ]
     }
+  CbPartial worker pArgs ->
+    { env, prefix: [], expr: JsCall worker (map JsArrayVal (pArgs <> [ arg1, arg2 ])) }
+  CbArrayMap innerCb ->
+    let
+      r = emitMapCbInline ctx env innerCb arg1
+    in
+      r { expr = JsCall r.expr [ JsArrayVal arg2 ] }
   CbExpr fnTco -> case fnTco of
     TcoExpr _ (Var (Qualified (Just (ModuleName "Data.Tuple")) (Ident "Tuple"))) ->
       { env, prefix: [], expr: ctx.ctorTuple env arg1 arg2 }
@@ -1227,108 +1276,60 @@ isAtomJs = case _ of
 mkConst :: JsIdent -> JsExpr -> JsStmt
 mkConst id e = JsConst (NonEmptyArray.singleton (Tuple id e))
 
--- String & Foreign.Object contractual intrinsics
+mkCharCtx
+  :: forall env
+   . LoopCtx env
+  -> { env :: env
+     , genFresh :: String -> env -> Tuple JsIdent env
+     , codegenExpr :: env -> TcoExpr -> JsExpr
+     , ctorJust :: env -> JsExpr -> JsExpr
+     , ctorNothing :: JsExpr
+     }
+mkCharCtx ctx =
+  { env: ctx.env
+  , genFresh: ctx.genFresh
+  , codegenExpr: ctx.codegenExpr
+  , ctorJust: ctx.ctorJust
+  , ctorNothing: ctx.ctorNothing
+  }
 
-isMaybeJustFn :: TcoExpr -> Boolean
-isMaybeJustFn (TcoExpr _ syn) = case syn of
-  Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Just")) -> true
-  _ -> false
-
-isMaybeNothingVal :: TcoExpr -> Boolean
-isMaybeNothingVal (TcoExpr _ syn) = case syn of
-  Var (Qualified (Just (ModuleName "Data.Maybe")) (Ident "Nothing")) -> true
-  _ -> false
-
-emitStringCharAt :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
-emitStringCharAt ctx iTco sTco =
+emitMapCbInline
+  :: forall env
+   . LoopCtx env
+  -> env
+  -> HoistedCb
+  -> JsExpr
+  -> { env :: env, prefix :: Array JsStmt, expr :: JsExpr }
+emitMapCbInline ctx env0 innerCb arrExpr =
   let
-    iExpr = ctx.codegenExpr ctx.env iTco
-    sExpr = ctx.codegenExpr ctx.env sTco
-    mkTern i s = JsTernary
-      (JsBinary JsAnd (JsBinary JsGte i (JsInt 0)) (JsBinary JsLt i (JsProp s "length")))
-      (ctx.ctorJust ctx.env (JsIntrinsic JsStrCharAt [ s, i ]))
-      ctx.ctorNothing
+    Tuple arrId env1 = ctx.genFresh "arr" env0
+    Tuple lenId env2 = ctx.genFresh "len" env1
+    Tuple resId env3 = ctx.genFresh "res" env2
+    Tuple idxId env4 = ctx.genFresh "i" env3
+    arrVar = JsVar (Qualified Nothing arrId)
+    lenVar = JsVar (Qualified Nothing lenId)
+    resVar = JsVar (Qualified Nothing resId)
+    idxVar = JsVar (Qualified Nothing idxId)
+    ap = applyCb1 ctx env4 innerCb (JsIndex arrVar idxVar)
+    stmts =
+      [ mkConst arrId arrExpr
+      , mkConst lenId (JsProp arrVar "length")
+      , mkConst resId (JsNew (JsGlobal "Array") [ JsArrayVal lenVar ])
+      , JsFor
+          { initIdent: idxId
+          , initExpr: JsInt 0
+          , endIdent: Nothing
+          , cond: JsBinary JsLt idxVar lenVar
+          , step: JsAssign idxVar (JsBinary JsAdd idxVar (JsInt 1))
+          , body: ap.prefix <> [ JsExprStmt (JsAssign (JsIndex resVar idxVar) ap.expr) ]
+          }
+      ]
   in
-    if isAtomJs iExpr && isAtomJs sExpr then mkTern iExpr sExpr
-    else
-      let
-        Tuple iId env1 = ctx.genFresh "ci" ctx.env
-        Tuple sId _ = ctx.genFresh "cs" env1
-      in
-        JsCall
-          ( JsArrow []
-              [ mkConst iId iExpr
-              , mkConst sId sExpr
-              , JsReturn
-                  (Just (mkTern (JsVar (Qualified Nothing iId)) (JsVar (Qualified Nothing sId))))
-              ]
-          )
-          []
+    { env: ap.env, prefix: stmts, expr: resVar }
 
 hasOwnCall :: JsExpr -> JsExpr -> JsExpr
 hasOwnCall objVar keyVar =
   JsCall (JsProp (JsGlobal "Object") "hasOwn") [ JsArrayVal objVar, JsArrayVal keyVar ]
-
-emitStringIndexOf :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
-emitStringIndexOf ctx xTco sTco =
-  let
-    Tuple ixId _ = ctx.genFresh "ix" ctx.env
-    ixVar = JsVar (Qualified Nothing ixId)
-    idxCall = JsCall (JsProp (ctx.codegenExpr ctx.env sTco) "indexOf")
-      [ JsArrayVal (ctx.codegenExpr ctx.env xTco) ]
-  in
-    JsCall
-      ( JsArrow []
-          [ mkConst ixId idxCall
-          , JsReturn
-              ( Just
-                  ( JsTernary (JsBinary JsEq ixVar (JsInt (-1))) ctx.ctorNothing
-                      (ctx.ctorJust ctx.env ixVar)
-                  )
-              )
-          ]
-      )
-      []
-
-emitObjUnion :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
-emitObjUnion ctx lTco rTco =
-  let
-    Tuple lId env1 = ctx.genFresh "ol" ctx.env
-    Tuple rId env2 = ctx.genFresh "or" env1
-    Tuple resId env3 = ctx.genFresh "res" env2
-    Tuple k1Id env4 = ctx.genFresh "k" env3
-    Tuple k2Id _ = ctx.genFresh "k" env4
-    lVar = JsVar (Qualified Nothing lId)
-    rVar = JsVar (Qualified Nothing rId)
-    resVar = JsVar (Qualified Nothing resId)
-    k1Var = JsVar (Qualified Nothing k1Id)
-    k2Var = JsVar (Qualified Nothing k2Id)
-    stmts =
-      [ mkConst lId (ctx.codegenExpr ctx.env lTco)
-      , mkConst rId (ctx.codegenExpr ctx.env rTco)
-      , mkConst resId (JsObject [])
-      , JsForIn
-          { keyIdent: k1Id
-          , objExpr: rVar
-          , body:
-              [ JsIf (hasOwnCall rVar k1Var)
-                  [ JsExprStmt (JsAssign (JsIndex resVar k1Var) (JsIndex rVar k1Var)) ]
-                  []
-              ]
-          }
-      , JsForIn
-          { keyIdent: k2Id
-          , objExpr: lVar
-          , body:
-              [ JsIf (hasOwnCall lVar k2Var)
-                  [ JsExprStmt (JsAssign (JsIndex resVar k2Var) (JsIndex lVar k2Var)) ]
-                  []
-              ]
-          }
-      , JsReturn (Just resVar)
-      ]
-  in
-    JsCall (JsArrow [] stmts) []
 
 emitObjFmap :: forall env. LoopCtx env -> TcoExpr -> TcoExpr -> JsExpr
 emitObjFmap ctx mTco fTco =
@@ -1613,6 +1614,10 @@ isEffectOrSTBind (TcoExpr _ syn) = case syn of
     (GetProp "bind") -> true
   _ -> false
 
+callCurried3 :: JsExpr -> JsExpr -> JsExpr -> JsExpr -> JsExpr
+callCurried3 fn a1 a2 a3 =
+  JsCall (JsCall (JsCall fn [ JsArrayVal a1 ]) [ JsArrayVal a2 ]) [ JsArrayVal a3 ]
+
 applyCb3
   :: forall env
    . LoopCtx env
@@ -1622,14 +1627,14 @@ applyCb3
   -> JsExpr
   -> JsExpr
   -> { env :: env, prefix :: Array JsStmt, expr :: JsExpr }
-applyCb3 ctx env cb arg1 arg2 arg3 = case cb of
-  CbVar id ->
-    { env
-    , prefix: []
-    , expr: JsCall
-        (JsCall (JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg1 ]) [ JsArrayVal arg2 ])
-        [ JsArrayVal arg3 ]
-    }
+applyCb3 ctx env cb a1 a2 a3 = case cb of
+  CbVar id -> { env, prefix: [], expr: callCurried3 (JsVar (Qualified Nothing id)) a1 a2 a3 }
+  CbPartial w ps -> { env, prefix: [], expr: JsCall w (map JsArrayVal (ps <> [ a1, a2, a3 ])) }
+  CbArrayMap innerCb ->
+    let
+      r = emitMapCbInline ctx env innerCb a1
+    in
+      r { expr = JsCall (JsCall r.expr [ JsArrayVal a2 ]) [ JsArrayVal a3 ] }
   CbExpr fnTco -> case fnTco of
     TcoExpr _ (Abs args body)
       | [ Tuple p1 l1, Tuple p2 l2, Tuple p3 l3 ] <- NonEmptyArray.toArray args ->
@@ -1637,26 +1642,17 @@ applyCb3 ctx env cb arg1 arg2 arg3 = case cb of
             Tuple id1 env1 = ctx.freshName p1 l1 env
             Tuple id2 env2 = ctx.freshName p2 l2 env1
             Tuple id3 env3 = ctx.freshName p3 l3 env2
-            bindStmts =
-              [ mkConst (JsUserIdent id1) arg1
-              , mkConst (JsUserIdent id2) arg2
-              , mkConst (JsUserIdent id3) arg3
+            bs =
+              [ mkConst (JsUserIdent id1) a1
+              , mkConst (JsUserIdent id2) a2
+              , mkConst (JsUserIdent id3) a3
               ]
           in
-            { env: env3, prefix: bindStmts, expr: evalPureBody ctx env3 body }
+            { env: env3, prefix: bs, expr: evalPureBody ctx env3 body }
     _ -> case ctx.lookupPureWorker env fnTco of
-      Just { expr: workerExpr, arity: 3 } ->
-        { env
-        , prefix: []
-        , expr: JsCall workerExpr [ JsArrayVal arg1, JsArrayVal arg2, JsArrayVal arg3 ]
-        }
-      _ ->
-        { env
-        , prefix: []
-        , expr: JsCall
-            (JsCall (JsCall (ctx.codegenExpr env fnTco) [ JsArrayVal arg1 ]) [ JsArrayVal arg2 ])
-            [ JsArrayVal arg3 ]
-        }
+      Just { expr: w, arity: 3 } ->
+        { env, prefix: [], expr: JsCall w (map JsArrayVal [ a1, a2, a3 ]) }
+      _ -> { env, prefix: [], expr: callCurried3 (ctx.codegenExpr env fnTco) a1 a2 a3 }
 
 applyEffectCb3
   :: forall env
@@ -1667,17 +1663,16 @@ applyEffectCb3
   -> JsExpr
   -> JsExpr
   -> { env :: env, prefix :: Array JsStmt, expr :: JsExpr }
-applyEffectCb3 ctx env cb arg1 arg2 arg3 = case cb of
+applyEffectCb3 ctx env cb a1 a2 a3 = case cb of
   CbVar id ->
-    { env
-    , prefix: []
-    , expr: JsCall
-        ( JsCall
-            (JsCall (JsCall (JsVar (Qualified Nothing id)) [ JsArrayVal arg1 ]) [ JsArrayVal arg2 ])
-            [ JsArrayVal arg3 ]
-        )
-        []
-    }
+    { env, prefix: [], expr: JsCall (callCurried3 (JsVar (Qualified Nothing id)) a1 a2 a3) [] }
+  CbPartial w ps ->
+    { env, prefix: [], expr: JsCall (JsCall w (map JsArrayVal (ps <> [ a1, a2, a3 ]))) [] }
+  CbArrayMap innerCb ->
+    let
+      r = emitMapCbInline ctx env innerCb a1
+    in
+      r { expr = JsCall (JsCall (JsCall r.expr [ JsArrayVal a2 ]) [ JsArrayVal a3 ]) [] }
   CbExpr fnTco -> case fnTco of
     TcoExpr _ (Abs args body)
       | [ Tuple p1 l1, Tuple p2 l2, Tuple p3 l3 ] <- NonEmptyArray.toArray args ->
@@ -1685,28 +1680,14 @@ applyEffectCb3 ctx env cb arg1 arg2 arg3 = case cb of
             Tuple id1 env1 = ctx.freshName p1 l1 env
             Tuple id2 env2 = ctx.freshName p2 l2 env1
             Tuple id3 env3 = ctx.freshName p3 l3 env2
-            bindStmts =
-              [ mkConst (JsUserIdent id1) arg1
-              , mkConst (JsUserIdent id2) arg2
-              , mkConst (JsUserIdent id3) arg3
+            bs =
+              [ mkConst (JsUserIdent id1) a1
+              , mkConst (JsUserIdent id2) a2
+              , mkConst (JsUserIdent id3) a3
               ]
           in
-            { env: env3, prefix: bindStmts, expr: ctx.codegenBindEffect env3 body }
+            { env: env3, prefix: bs, expr: ctx.codegenBindEffect env3 body }
     _ -> case ctx.lookupEffectWorker env fnTco of
-      Just { expr: workerExpr, arity: 3 } ->
-        { env
-        , prefix: []
-        , expr: JsCall workerExpr [ JsArrayVal arg1, JsArrayVal arg2, JsArrayVal arg3 ]
-        }
-      _ ->
-        { env
-        , prefix: []
-        , expr: JsCall
-            ( JsCall
-                ( JsCall (JsCall (ctx.codegenExpr env fnTco) [ JsArrayVal arg1 ])
-                    [ JsArrayVal arg2 ]
-                )
-                [ JsArrayVal arg3 ]
-            )
-            []
-        }
+      Just { expr: w, arity: 3 } ->
+        { env, prefix: [], expr: JsCall w (map JsArrayVal [ a1, a2, a3 ]) }
+      _ -> { env, prefix: [], expr: JsCall (callCurried3 (ctx.codegenExpr env fnTco) a1 a2 a3) [] }

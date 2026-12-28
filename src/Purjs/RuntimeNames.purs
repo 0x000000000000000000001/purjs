@@ -8,6 +8,7 @@ module Purjs.RuntimeNames
   , failHelper
   , leftClassHelper
   , fromCodePointArrayHelper
+  , fromCodePointArraySliceHelper
   , toCodePointArrayHelper
   , i32SliceToArrayHelper
   , foreignNamespace
@@ -36,6 +37,9 @@ leftClassHelper = "$Left"
 
 fromCodePointArrayHelper :: String
 fromCodePointArrayHelper = "fromCodePointArray"
+
+fromCodePointArraySliceHelper :: String
+fromCodePointArraySliceHelper = "fromCodePointArraySlice"
 
 toCodePointArrayHelper :: String
 toCodePointArrayHelper = "toCodePointArray"
