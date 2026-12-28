@@ -631,3 +631,170 @@ test(
     }
   },
 );
+
+test(
+  'purjs daemon invalidates nested new dirs, newly imported pruned modules, and wiped output',
+  { skip: !existsSync(PURJS_BIN) },
+  () => {
+    const work = mkdtempSync(join(tmpdir(), 'purjs-daemon-inval-'));
+    const sock = join(work, 'inval.sock');
+    try {
+      const preludeDir = readdirSync(join(SPAGO_CACHE, 'p')).find((d) => d.startsWith('prelude-'));
+      const effectDir = readdirSync(join(SPAGO_CACHE, 'p')).find((d) => d.startsWith('effect-'));
+      const consoleDir = readdirSync(join(SPAGO_CACHE, 'p')).find((d) => d.startsWith('console-'));
+      assert.ok(preludeDir && effectDir && consoleDir, 'expected spago cache packages');
+      const srcFlags = [
+        join(SPAGO_CACHE, 'p', preludeDir, 'src/**/*.purs'),
+        join(SPAGO_CACHE, 'p', effectDir, 'src/**/*.purs'),
+        join(SPAGO_CACHE, 'p', consoleDir, 'src/**/*.purs'),
+        'src/**/*.purs',
+      ].flatMap((g) => ['--sources', g]);
+
+      // Nested layout: no .purs directly in src/, plus an unreferenced Dormant module.
+      mkdirSync(join(work, 'src', 'App'), { recursive: true });
+      writeSource(
+        join(work, 'src', 'App', 'Main.purs'),
+        [
+          'module App.Main (main) where',
+          'import Prelude',
+          'import Effect (Effect)',
+          'import Effect.Console (log)',
+          'main :: Effect Unit',
+          'main = log "base"',
+          '',
+        ].join('\n'),
+      );
+      writeSource(
+        join(work, 'src', 'App', 'Dormant.purs'),
+        ['module App.Dormant (label) where', 'label :: String', 'label = "dormant-v1"', ''].join(
+          '\n',
+        ),
+      );
+
+      const dOut = join(work, 'out-daemon');
+      const cOut = join(work, 'out-cold');
+      const baseFlags = [
+        '--daemon',
+        '--socket',
+        sock,
+        '--dev',
+        '--main',
+        'App.Main',
+        '--output',
+        dOut,
+        '-q',
+        ...srcFlags,
+      ];
+      const coldFlags = [
+        '--dev',
+        '--no-cache',
+        '--main',
+        'App.Main',
+        '--output',
+        cOut,
+        '-q',
+        ...srcFlags,
+      ];
+
+      assert.equal(runBin(baseFlags, work).status, 0);
+      assert.equal(
+        execFileSync(process.execPath, [join(dOut, 'App.Main', 'main.mjs')], { encoding: 'utf8' }),
+        'base\n',
+      );
+
+      // 1. Import an existing previously pruned module, then edit that newly reachable module.
+      writeSource(
+        join(work, 'src', 'App', 'Main.purs'),
+        [
+          'module App.Main (main) where',
+          'import Prelude',
+          'import Effect (Effect)',
+          'import Effect.Console (log)',
+          'import App.Dormant (label)',
+          'main :: Effect Unit',
+          'main = log label',
+          '',
+        ].join('\n'),
+        2,
+      );
+      const bImportDormant = runBin(baseFlags, work);
+      assert.equal(bImportDormant.status, 0, bImportDormant.stderr);
+      assert.equal(
+        execFileSync(process.execPath, [join(dOut, 'App.Main', 'main.mjs')], { encoding: 'utf8' }),
+        'dormant-v1\n',
+      );
+
+      writeSource(
+        join(work, 'src', 'App', 'Dormant.purs'),
+        ['module App.Dormant (label) where', 'label :: String', 'label = "dormant-v2"', ''].join(
+          '\n',
+        ),
+        4,
+      );
+      const bEditDormant = runBin(baseFlags, work);
+      assert.equal(bEditDormant.status, 0, bEditDormant.stderr);
+      assert.equal(
+        execFileSync(process.execPath, [join(dOut, 'App.Main', 'main.mjs')], { encoding: 'utf8' }),
+        'dormant-v2\n',
+      );
+
+      // 2. Create a brand-new sibling subdirectory under src/ (which had no direct .purs files).
+      mkdirSync(join(work, 'src', 'Feature', 'Deep'), { recursive: true });
+      writeSource(
+        join(work, 'src', 'Feature', 'Deep', 'Helper.purs'),
+        ['module Feature.Deep.Helper (msg) where', 'msg :: String', 'msg = "nested-v1"', ''].join(
+          '\n',
+        ),
+        6,
+      );
+      writeSource(
+        join(work, 'src', 'App', 'Main.purs'),
+        [
+          'module App.Main (main) where',
+          'import Prelude',
+          'import Effect (Effect)',
+          'import Effect.Console (log)',
+          'import App.Dormant (label)',
+          'import Feature.Deep.Helper (msg)',
+          'main :: Effect Unit',
+          'main = log (label <> ":" <> msg)',
+          '',
+        ].join('\n'),
+        8,
+      );
+      const bNested = runBin(baseFlags, work);
+      assert.equal(bNested.status, 0, bNested.stderr);
+      assert.equal(
+        execFileSync(process.execPath, [join(dOut, 'App.Main', 'main.mjs')], { encoding: 'utf8' }),
+        'dormant-v2:nested-v1\n',
+      );
+
+      // Edit the nested module and verify invalidation.
+      writeSource(
+        join(work, 'src', 'Feature', 'Deep', 'Helper.purs'),
+        ['module Feature.Deep.Helper (msg) where', 'msg :: String', 'msg = "nested-v2"', ''].join(
+          '\n',
+        ),
+        10,
+      );
+      const bNestedEdit = runBin(baseFlags, work);
+      assert.equal(bNestedEdit.status, 0, bNestedEdit.stderr);
+      assert.equal(
+        execFileSync(process.execPath, [join(dOut, 'App.Main', 'main.mjs')], { encoding: 'utf8' }),
+        'dormant-v2:nested-v2\n',
+      );
+
+      // 3. Wipe output/ while daemon stays warm and rebuild cleanly with byte-exact parity.
+      rmSync(dOut, { recursive: true, force: true });
+      const bWiped = runBin(baseFlags, work);
+      assert.equal(bWiped.status, 0, bWiped.stderr);
+      rmSync(cOut, { recursive: true, force: true });
+      const cWiped = runBin(coldFlags, work);
+      assert.equal(cWiped.status, 0, cWiped.stderr);
+      assertOutputParity(dOut, cOut, 'wiped output rebuild');
+    } finally {
+      runBin(['daemon', 'stop', '--socket', sock], work);
+      rmSync(work, { recursive: true, force: true });
+    }
+  },
+);

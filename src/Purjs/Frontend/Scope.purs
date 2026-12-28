@@ -144,8 +144,10 @@ compileWithFastScopeEffect
 compileWithFastScopeEffect config paths muOpts =
   case config.cachedProject of
     Just proj | not config.forceBuild && not config.noCache && not (Array.null proj.files) -> do
-      muRes <- Mu.compileFilesWithHost Host.muHost muOpts proj.files
-      pure (Right { proj, muRes, usedFast: true })
+      resWarm <- Mu.compileFilesWithHost Host.muHost muOpts proj.files
+      case resWarm of
+        Right res -> pure (Right { proj, muRes: Right res, usedFast: true })
+        Left _ -> compileFull
     _ -> do
       fastHit <-
         if
