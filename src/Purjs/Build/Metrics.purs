@@ -1,6 +1,7 @@
 -- | Measure named build phases and return the measured result.
 module Purjs.Build.Metrics
-  ( measureWith
+  ( now
+  , measureWith
   , measureDetailed
   , measureWithEffect
   , measureDetailedEffect

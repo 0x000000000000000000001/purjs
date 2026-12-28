@@ -9,6 +9,7 @@
 -- |    Number, String, Char, and Boolean).
 module Purjs.JsPass.OrdDeforest
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -16,7 +17,7 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -34,8 +35,9 @@ import Purjs.JsPass.AstUtil
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   , mutatedVarsInStmts
   )
 import Purjs.JsPass.OrdDeforest.Iife
@@ -50,22 +52,23 @@ import Purjs.JsPass.Scope (allBoundInExpr, allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts =
-  let
-    topMut = topLevelLets stmts
-  in
-    map (runTopStmt topMut) stmts
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapArrayOpt (runTopStmtOpt (topLevelLets stmts)) stmts
   where
-  runTopStmt topMut stmt =
+  runTopStmtOpt topMut stmt =
     let
       mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
+      m1 = mapBlocksBottomUpOpt false (rewriteBlockOpt mutated) [ stmt ]
+      s1 = fromMaybe [ stmt ] m1
+      m2 = mapExprsBottomUpOpt hoistStandaloneOrdOpt s1
     in
-      case
-        mapExprsBottomUp hoistStandaloneOrd
-          (mapBlocksBottomUp false (rewriteBlock mutated) [ stmt ])
-        of
-        [ s' ] -> s'
-        _ -> stmt
+      case m1, m2 of
+        Nothing, Nothing -> Nothing
+        _, Just [ s' ] -> Just s'
+        Just [ s' ], Nothing -> Just s'
+        _, _ -> Nothing
 
 topLevelLets :: Array JsStmt -> Set JsIdent
 topLevelLets = foldl step Set.empty
@@ -109,58 +112,61 @@ matchOrdDictCompare = case _ of
       _ -> Nothing
   _ -> Nothing
 
--- | Match `Data_Ord.ord<Prim>Impl(LT)(EQ)(GT)`.
 matchOrdImpl3 :: JsExpr -> Maybe PrimOrdKind
 matchOrdImpl3 = case _ of
-  JsCall
-    ( JsCall
-        (JsCall fn [ JsArrayVal lt ])
-        [ JsArrayVal eq_ ]
-    )
-    [ JsArrayVal gt ]
-    | isOrdCtor "LT" lt
-    , isOrdCtor "EQ" eq_
-    , isOrdCtor "GT" gt ->
-        matchOrdImplFn fn
+  JsCall (JsCall (JsCall fn [ JsArrayVal lt ]) [ JsArrayVal eq_ ]) [ JsArrayVal gt ]
+    | isOrdCtor "LT" lt && isOrdCtor "EQ" eq_ && isOrdCtor "GT" gt -> matchOrdImplFn fn
   _ -> Nothing
 
--- | Match `ord<Prim>Impl(LT)(EQ)(GT)(a)(b)`, `ord<Prim>.compare(a)(b)`, or
--- | inlined `a < b ? LT : a === b ? EQ : GT`.
 matchPrimCompare2 :: JsExpr -> Maybe { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr }
 matchPrimCompare2 = case _ of
-  JsCall (JsCall base [ JsArrayVal lhs ]) [ JsArrayVal rhs ] ->
-    case matchOrdImpl3 base of
-      Just kind -> Just { kind, lhs, rhs }
-      Nothing -> (\kind -> { kind, lhs, rhs }) <$> matchOrdDictCompare base
+  JsCall (JsCall base [ JsArrayVal lhs ]) [ JsArrayVal rhs ] -> case matchOrdImpl3 base of
+    Just kind -> Just { kind, lhs, rhs }
+    Nothing -> (\kind -> { kind, lhs, rhs }) <$> matchOrdDictCompare base
   expr -> (\{ lhs, rhs } -> { kind: PrimNumber, lhs, rhs }) <$> matchInlineOrdTernary expr
 
--- | Replace any remaining standalone `ord<Prim>Impl(LT)(EQ)(GT)` with `ord<Prim>.compare`
--- | and direct `ord<Prim>Impl(LT)(EQ)(GT)(a)(b) === 0/1/2` comparisons.
-hoistStandaloneOrd :: JsExpr -> JsExpr
-hoistStandaloneOrd expr = case expr of
-  JsBinary JsEq lhs rhs
-    | Just cmp <- matchPrimCompare2 lhs
-    , Just tag <- extractOrdTag rhs ->
-        case tag of
-          0 -> JsBinary JsLt cmp.lhs cmp.rhs
-          2 -> JsBinary JsEq cmp.lhs cmp.rhs
-          1 | cmp.kind /= PrimNumber -> JsBinary JsGt cmp.lhs cmp.rhs
-          _ -> expr
+hoistStandaloneOrdOpt :: JsExpr -> Maybe JsExpr
+hoistStandaloneOrdOpt expr = case expr of
+  JsBinary JsEq lhs rhs | Just cmp <- matchPrimCompare2 lhs, Just tag <- extractOrdTag rhs ->
+    case tag of
+      0 -> Just (JsBinary JsLt cmp.lhs cmp.rhs)
+      2 -> Just (JsBinary JsEq cmp.lhs cmp.rhs)
+      1 | cmp.kind /= PrimNumber -> Just (JsBinary JsGt cmp.lhs cmp.rhs)
+      _ -> Nothing
   _ -> case matchOrdImpl3 expr of
-    Just kind ->
-      JsProp
-        (JsVar (Qualified (Just (ModuleName "Data.Ord")) (JsUserIdent (Ident (ordDictName kind)))))
-        "compare"
-    Nothing -> collapseOrdTernary expr
+    Just kind -> Just
+      ( JsProp
+          ( JsVar
+              (Qualified (Just (ModuleName "Data.Ord")) (JsUserIdent (Ident (ordDictName kind))))
+          )
+          "compare"
+      )
+    Nothing ->
+      let
+        collapsed = collapseOrdTernary expr
+      in
+        if collapsed == expr then Nothing else Just collapsed
 
 rewriteBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
-rewriteBlock mutated stmts = go 0 []
+rewriteBlock mutated stmts = fromMaybe stmts (rewriteBlockOpt mutated stmts)
+
+rewriteBlockOpt :: Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt mutated stmts = scan 0
   where
   len = Array.length stmts
 
+  scan ix
+    | ix >= len = Nothing
+    | otherwise = case tryDeforestAt stmts len ix of
+        Just { nextIx, emitted } -> Just (go nextIx (Array.slice 0 ix stmts <> emitted))
+        Nothing -> case tryDeforestIifeAt mutated stmts ix of
+          Just { prefix, rest } ->
+            Just (Array.slice 0 ix stmts <> prefix <> rewriteBlock mutated rest)
+          Nothing -> scan (ix + 1)
+
   go ix acc
     | ix >= len = acc
-    | otherwise = case tryDeforestAt ix of
+    | otherwise = case tryDeforestAt stmts len ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
         Nothing -> case tryDeforestIifeAt mutated stmts ix of
           Just { prefix, rest } -> acc <> prefix <> rewriteBlock mutated rest
@@ -168,45 +174,42 @@ rewriteBlock mutated stmts = go 0 []
             Just s -> go (ix + 1) (Array.snoc acc s)
             Nothing -> acc
 
-  tryDeforestAt ix = do
-    stmt0 <- Array.index stmts ix
-    Tuple cmpId cmp <- matchCmpBind stmt0
-    stmt1 <- Array.index stmts (ix + 1)
-    Tuple tag1 body1 <- matchOrdTagIf cmpId stmt1
-    stmt2 <- Array.index stmts (ix + 2)
-    Tuple tag2 body2 <- matchOrdTagIf cmpId stmt2
-    let used = Set.union (allBoundInStmts stmts) (localRefsInStmts stmts)
-    if tag1 == tag2 then Nothing
-    else
-      case Array.index stmts (ix + 3) >>= matchOrdTagIf cmpId of
-        Just (Tuple tag3 body3)
-          | tag3 /= tag1 && tag3 /= tag2 -> do
-              let
-                after3 = ix + 4
-                hasFail = case Array.index stmts after3 of
-                  Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
-                  _ -> false
-                dropFail =
-                  hasFail && cannotFallThrough body1 && cannotFallThrough body2
-                    && cannotFallThrough body3
-                nextIx = if dropFail then after3 + 1 else after3
-                restStmts = Array.drop nextIx stmts
-              if countLocalRefsStmts cmpId restStmts > 0 then Nothing
-              else do
-                bodies <- assign3 tag1 body1 tag2 body2 tag3 body3
-                Just { nextIx, emitted: emitOrdIfElse used cmpId cmp bodies }
-        _ -> do
-          -- 2 explicit `if`s and the rest of the block is the 3rd tag's branch.
-          let
-            restStmts = Array.drop (ix + 3) stmts
-            missingTag = 3 - tag1 - tag2
-          if
-            Array.null restStmts
-              || not (cannotFallThrough body1 && cannotFallThrough body2)
-              || countLocalRefsStmts cmpId restStmts > 0 then Nothing
-          else do
-            bodies <- assign3 tag1 body1 tag2 body2 missingTag restStmts
-            Just { nextIx: len, emitted: emitOrdIfElse used cmpId cmp bodies }
+tryDeforestAt :: Array JsStmt -> Int -> Int -> Maybe { nextIx :: Int, emitted :: Array JsStmt }
+tryDeforestAt stmts len ix = do
+  stmt0 <- Array.index stmts ix
+  Tuple cmpId cmp <- matchCmpBind stmt0
+  stmt1 <- Array.index stmts (ix + 1)
+  Tuple tag1 body1 <- matchOrdTagIf cmpId stmt1
+  stmt2 <- Array.index stmts (ix + 2)
+  Tuple tag2 body2 <- matchOrdTagIf cmpId stmt2
+  let used = Set.union (allBoundInStmts stmts) (localRefsInStmts stmts)
+  if tag1 == tag2 then Nothing
+  else
+    case Array.index stmts (ix + 3) >>= matchOrdTagIf cmpId of
+      Just (Tuple tag3 body3)
+        | tag3 /= tag1 && tag3 /= tag2 -> do
+            let
+              after3 = ix + 4
+              hasFail = case Array.index stmts after3 of
+                Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
+                _ -> false
+              dropFail =
+                hasFail && cannotFallThrough body1 && cannotFallThrough body2
+                  && cannotFallThrough body3
+              nextIx = if dropFail then after3 + 1 else after3
+            if countLocalRefsStmts cmpId (Array.drop nextIx stmts) > 0 then Nothing
+            else do
+              bodies <- assign3 tag1 body1 tag2 body2 tag3 body3
+              Just { nextIx, emitted: emitOrdIfElse used cmpId cmp bodies }
+      _ -> do
+        let restStmts = Array.drop (ix + 3) stmts
+        if
+          Array.null restStmts
+            || not (cannotFallThrough body1 && cannotFallThrough body2)
+            || countLocalRefsStmts cmpId restStmts > 0 then Nothing
+        else do
+          bodies <- assign3 tag1 body1 tag2 body2 (3 - tag1 - tag2) restStmts
+          Just { nextIx: len, emitted: emitOrdIfElse used cmpId cmp bodies }
 
 matchCmpBind
   :: JsStmt -> Maybe (Tuple JsIdent { kind :: PrimOrdKind, lhs :: JsExpr, rhs :: JsExpr })

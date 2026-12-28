@@ -9,6 +9,7 @@
 -- | still eliminating unreachable pure cycles.
 module Purjs.JsPass.DeadLocal
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -18,7 +19,7 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -27,25 +28,36 @@ import Purjs.JsPass.AstUtil
   ( isPureExpr
   , localRefsInExpr
   , localRefsInStmt
-  , mapBlocksBottomUp
+  , mapBlocksBottomUpOpt
   )
 
 run :: Array JsStmt -> Array JsStmt
-run = mapBlocksBottomUp false elimBlock
+run stmts = fromMaybe stmts (runOpt stmts)
 
-elimBlock :: Array JsStmt -> Array JsStmt
-elimBlock stmts =
-  if not (Array.any isDropCandidate stmts) then stmts
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapBlocksBottomUpOpt false elimBlockOpt stmts
+
+elimBlockOpt :: Array JsStmt -> Maybe (Array JsStmt)
+elimBlockOpt stmts =
+  if not (Array.any isDropCandidate stmts) then Nothing
   else
     let
       collected = foldl collectStmt { roots: Set.empty, pureDefs: Map.empty } stmts
       live = closeLiveness collected.pureDefs collected.roots
+      hasDrop = Array.any (stmtWouldDrop live) stmts
     in
-      Array.mapMaybe (filterStmt live) stmts
+      if not hasDrop then Nothing
+      else Just (Array.mapMaybe (filterStmt live) stmts)
   where
   isDropCandidate = case _ of
     JsConst _ -> true
     JsExprStmt _ -> true
+    _ -> false
+
+  stmtWouldDrop live = case _ of
+    JsConst bs -> Array.any (\(Tuple id e) -> not (Set.member id live) && isPureExpr e)
+      (NonEmptyArray.toArray bs)
+    JsExprStmt e -> isPureExpr e
     _ -> false
 
 collectStmt

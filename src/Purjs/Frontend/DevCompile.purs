@@ -24,6 +24,7 @@ import Mu.Module.Interface (ModuleInterface)
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.Scope
   ( FrontendConfig
+  , SpagoProject
   , baseCompileOptions
   , buildScopePaths
   , compileWithFastScopeEffect
@@ -38,6 +39,8 @@ type DevFrontendResult =
   , compiled :: Array Mu.CompiledModuleMem
   , interfaces :: Map MuCore.ModuleName ModuleInterface
   , materializeMuKeys :: Array String -> Effect (Either String (Array Mu.CompiledModuleMem))
+  , warmCache :: Maybe Mu.WarmMuCache
+  , spagoProject :: SpagoProject
   }
 
 runMuFrontendDevDirect :: FrontendConfig -> Effect (Either String DevFrontendResult)
@@ -83,6 +86,8 @@ runMuFrontendDevDirect config = do
             , compiled: targetCompiled
             , interfaces: res.interfaces
             , materializeMuKeys
+            , warmCache: res.warmCache
+            , spagoProject: runCtx.proj
             }
 
 makeMuMaterializer

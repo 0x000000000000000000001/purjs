@@ -7,7 +7,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
-import Data.Foldable (foldl)
+import Data.Foldable (foldl, for_)
 import Data.List (List)
 import Data.List as List
 import Data.Map as Map
@@ -23,6 +23,8 @@ import Effect.Aff (Aff, runAff_, throwError)
 import Effect.Class (liftEffect)
 import Effect.Console as Console
 import Effect.Exception (error, message)
+import Effect.Ref (Ref)
+import Effect.Ref as Ref
 import Main.Generate as Generate
 import Main.Generate.DevDirect as DevDirect
 import Main.Init as Init
@@ -35,6 +37,7 @@ import Purjs.Build.Metrics as Metrics
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
 import Purjs.Build.StubCache as StubCache
+import Purjs.Daemon as Daemon
 import Purjs.CodeGen.Directives (loadPurjsDirectives, purjsDirectivesHash)
 import Purjs.Foreign.Contracts (verifyContracts)
 import Purjs.Foreign.JsFiles
@@ -51,6 +54,7 @@ import Purjs.Frontend.Compile
   )
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.MuHost.Dag as MuDag
+import Purjs.Frontend.Scope (DaemonWarmState)
 import PureScript.Backend.Optimizer.CoreFn (Ann, Module(..), ModuleName(..))
 import PureScript.Backend.Optimizer.CoreFn.Sort (sortModules)
 
@@ -87,46 +91,102 @@ run = do
   else case Array.uncons argsRaw of
     Just { head: "init", tail } ->
       Init.runInit exitFailure tail
+    Just { head: "daemon", tail } ->
+      Daemon.runDaemonCommand exitFailure runBuildForDaemon tail
     _ -> case Options.parseOptions expandedArgs of
       Left err -> do
         Console.error ("[purjs] error: " <> err)
         exitFailure
       Right options -> do
-        MuDag.enableBatchMode
-        useDevFast <-
-          if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
-            useMuFrontend options
-          else pure false
-        if useDevFast && not options.watch then
-          DevDirect.runDevBuild options >>= case _ of
-            Right _ -> exitSuccess
-            Left err -> do
-              Console.error ("[purjs] error: " <> err)
-              exitFailure
-        else do
-          let
-            runOnce =
-              if useDevFast then DevDirect.runDevBuildAff options
-              else
-                Metrics.measureWith options.quiet "backend total" \_ ->
-                  Profile.withProfile options.profileBuild \profile ->
-                    compile profile options
-            action =
-              if options.watch then Watch.runWatch options runOnce
-              else runOnce
-          runAff_ onComplete action
+        envDaemon <- Daemon.daemonEnvEnabled
+        let
+          useDaemon =
+            not options.watch
+              && not options.noDaemon
+              && (options.daemon || (envDaemon && not options.noCache && not options.fromCoreFn))
+        if useDaemon then do
+          dRes <- Daemon.runViaDaemonClient options.daemonSocket argsRaw
+          if not dRes.fallback then
+            Daemon.exitWithCode dRes.exitCode
+          else
+            runLocal false options
+        else
+          runLocal true options
   where
+  runLocal allowDaemonTip options = do
+    MuDag.enableBatchMode
+    useDevFast <-
+      if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
+        useMuFrontend options
+      else pure false
+    if useDevFast && not options.watch then do
+      t0 <- Metrics.now
+      DevDirect.runDevBuild options >>= case _ of
+        Right _ -> do
+          when
+            ( allowDaemonTip && Daemon.isDaemonSupported && not options.quiet
+                && not options.jsonErrors
+                && not options.profileBuild
+                && not options.noDaemon
+            )
+            do
+              t1 <- Metrics.now
+              when (t1 - t0 >= 250.0) do
+                tty <- Daemon.isInteractiveStderr
+                when tty $
+                  Console.error
+                    "[purjs] tip: pass --daemon (or set PURJS_DAEMON=1) for ~5ms no-op / ~30ms incremental rebuilds"
+          exitSuccess
+        Left err -> do
+          Console.error ("[purjs] error: " <> err)
+          exitFailure
+    else do
+      let
+        runOnce =
+          if useDevFast then DevDirect.runDevBuildAff options
+          else
+            Metrics.measureWith options.quiet "backend total" \_ ->
+              Profile.withProfile options.profileBuild \profile ->
+                compile Nothing profile options
+        action =
+          if options.watch then Watch.runWatch options runOnce
+          else runOnce
+      runAff_ onComplete action
+
+  runBuildForDaemon mbWarmRef options = do
+    useDevFast <-
+      if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
+        useMuFrontend options
+      else pure false
+    if useDevFast then
+      DevDirect.runDevBuildWithWarm mbWarmRef options >>= case _ of
+        Right _ -> pure 0
+        Left err -> do
+          Console.error ("[purjs] error: " <> err)
+          pure 1
+    else do
+      let
+        runOnce =
+          Metrics.measureWith options.quiet "backend total" \_ ->
+            Profile.withProfile options.profileBuild \profile ->
+              compile mbWarmRef profile options
+      Daemon.runAffSync runOnce >>= case _ of
+        Right _ -> pure 0
+        Left err -> do
+          Console.error ("[purjs] error: " <> err)
+          pure 1
+
   onComplete = case _ of
     Right _ -> exitSuccess
     Left err -> do
       Console.error ("[purjs] error: " <> message err)
       exitFailure
 
-compile :: Profile.Profile -> Options -> Aff Unit
-compile profile options = do
+compile :: Maybe (Ref DaemonWarmState) -> Profile.Profile -> Options -> Aff Unit
+compile mbWarmRef profile options = do
   defaultJ <- liftEffect Parallel.defaultJobs
   let jobs = max 1 (fromMaybe defaultJ options.jobs)
-  loaded <- loadInputs profile jobs options
+  loaded <- loadInputs mbWarmRef profile jobs options
   let allModulesArr = Array.fromFoldable loaded.modules
   targetMains <- case Selection.selectTargetMains options.mainModule allModulesArr of
     Left err -> throwError (error err)
@@ -186,10 +246,11 @@ useMuFrontend options =
     if not hasYaml then pure false
     else not <$> Host.hasCorefnOutput options.outputDir
 
-loadInputs :: Profile.Profile -> Int -> Options -> Aff LoadedInputs
-loadInputs profile jobs options = do
+loadInputs
+  :: Maybe (Ref DaemonWarmState) -> Profile.Profile -> Int -> Options -> Aff LoadedInputs
+loadInputs mbWarmRef profile jobs options = do
   useMu <- liftEffect $ useMuFrontend options
-  if useMu then loadMuInputs options
+  if useMu then loadMuInputs mbWarmRef options
   else do
     when (not options.fromCoreFn && not options.explicitOutputDir) do
       hasOut <- liftEffect $ Host.fileExists options.outputDir
@@ -205,9 +266,12 @@ loadInputs profile jobs options = do
       \_ ->
         loadCoreFnInputs profile jobs options.outputDir
 
-loadMuInputs :: Options -> Aff LoadedInputs
-loadMuInputs options = do
+loadMuInputs :: Maybe (Ref DaemonWarmState) -> Options -> Aff LoadedInputs
+loadMuInputs mbWarmRef options = do
   foreignCache <- liftEffect newForeignScanCache
+  warmState <- liftEffect case mbWarmRef of
+    Nothing -> pure { muCache: Nothing, project: Nothing }
+    Just r -> Ref.read r
   let
     detailed = options.verbose || options.profileBuild
     lazyEligible = not options.noCache && not options.emitTcorefn
@@ -230,10 +294,14 @@ loadMuInputs options = do
       , verbose: detailed
       , foreignCache: Just foreignCache
       , onModuleCompiled: Nothing
+      , warmCache: warmState.muCache
+      , cachedProject: warmState.project
       }
   Metrics.measureDetailed options.quiet detailed "mu frontend" \_ ->
     if not lazyEligible then do
       res <- runMuFrontend frontendCfg
+      liftEffect $ for_ mbWarmRef \r ->
+        Ref.write { muCache: res.warmCache, project: Just res.spagoProject } r
       let
         digests = Map.fromFoldable $
           map (\e -> Tuple e.name e.digest) res.moduleEntries
@@ -244,11 +312,14 @@ loadMuInputs options = do
         , prepareFresh: pure
         , materializeAll: pure
         }
-    else loadMuInputsLazy options frontendCfg
+    else loadMuInputsLazy mbWarmRef options frontendCfg
 
-loadMuInputsLazy :: Options -> FrontendConfig -> Aff LoadedInputs
-loadMuInputsLazy options cfg = do
+loadMuInputsLazy
+  :: Maybe (Ref DaemonWarmState) -> Options -> FrontendConfig -> Aff LoadedInputs
+loadMuInputsLazy mbWarmRef options cfg = do
   lazy <- runMuFrontendLazy cfg
+  liftEffect $ for_ mbWarmRef \r ->
+    Ref.write { muCache: lazy.warmCache, project: Just lazy.spagoProject } r
   let
     stubsPath = options.outputDir <> "/.mu-cache/purjs-stubs-v1.bin"
     entryByName = Map.fromFoldable (map (\e -> Tuple e.name e) lazy.moduleEntries)

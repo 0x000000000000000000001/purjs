@@ -78,8 +78,9 @@ Or in an existing [Spago](https://github.com/purescript/spago) project (zero cha
 
 ```bash
 spago fetch                                                          # Once, to populate .spago/ and spago.lock
-purjs --main Main && node output/Main/main.mjs                       # Release build (default, modular ESM)
-purjs --dev --watch --source-maps --main Main                        # Fast incremental dev loop with Source Maps v3
+purjs --main Main && node output/Main/main.mjs                       # Optimized release build (default, modular ESM)
+purjs --dev --daemon --main Main                                     # Fast dev build + opt-in background daemon (warm caches across runs)
+purjs --dev --watch --source-maps --main Main                        # Fast dev build + foreground watcher with Source Maps v3 (rebuilds on save)
 purjs --main Main --bundle-only && node output/Main/main.bundle.mjs  # Single-file self-contained bundle
 ```
 
@@ -148,17 +149,17 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ### Compilation
 
-**Faster** than [Iris](https://github.com/purefunctor/purescript-iris) and **far faster** than `purs → JS` in both `--dev` and release (cold + incremental rebuilds on [`b8x`](https://github.com/0x000000000000000000001/b8x.pub)).
+**Faster** than [Iris](https://github.com/purefunctor/purescript-iris) and **far faster** than `purs → JS` in release, one-shot `--dev`, and resident `--dev --daemon` (cold + incremental rebuilds on [`b8x`](https://github.com/0x000000000000000000001/b8x.pub)).
 
-![End-to-end b8x compilation: PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x.svg?v=fdcea9b5)
+![End-to-end b8x compilation: PS to IR (mu) and JS (purjs --dev --daemon, purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x.svg?v=cab242f4)
 
-![End-to-end b8x compilation ratio vs purs JS: PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-ratio-js.svg?v=920caed5)
+![End-to-end b8x compilation ratio vs purs JS: PS to IR (mu) and JS (purjs --dev --daemon, purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-ratio-js.svg?v=cbd28986)
 
-**Incremental rebuilds (combined total of 3 single-file edit scenarios: entry literal, entry structural export, and shared utility):** **far faster** than both [Iris](https://github.com/purefunctor/purescript-iris) and `purs → JS` in `--dev` and release.
+**Incremental rebuilds (combined total of 3 single-file edit scenarios: entry literal, entry structural export, and shared utility):** **far faster** than both [Iris](https://github.com/purefunctor/purescript-iris) and `purs → JS` across release, one-shot `--dev`, and `--dev --daemon`.
 
-![Incremental b8x compilation (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc.svg?v=5c33e08a)
+![Incremental b8x compilation (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev --daemon, purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc.svg?v=66684128)
 
-![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=a15f9d83)
+![Incremental b8x compilation ratio vs purs JS (combined total of 3 single-file edits across 2,711 modules): PS to IR (mu) and JS (purjs --dev --daemon, purjs --dev, purjs, iris, purs) (lower is better)](docs/assets/bench-b8x-inc-ratio-js.svg?v=81a5a2b0)
 
 <sub>Source table: [`b8x` JS vs Go vs PHP vs Rust](https://github.com/0x000000000000000000001/polypurs#focus-on-b8x-js-vs-go-vs-php-vs-rust-end-to-end-compilation-2711-modules-testmain)<br>Related table: [8 projects cold (vs JS host)](https://github.com/0x000000000000000000001/polypurs#-to-js)</sub>
 
@@ -244,7 +245,7 @@ See [Hello FFI](examples/hello-ffi/README.md), [npm FFI](examples/npm-ffi/README
 | Migrate an existing `purs` or `purs-backend-es` project | [Migration guide](docs/migration.md) |
 | Understand FFI contracts, Runtime ABI, and npm/bundler integration | [FFI & Runtime ABI](docs/ffi-contract.md) · [Deployment (Node, Bun, Deno, browsers)](docs/deployment.md) |
 | Browse runnable examples | [Hello World](examples/hello-world/README.md) · [Hello FFI](examples/hello-ffi/README.md) · [npm FFI](examples/npm-ffi/README.md) · [Task list API](examples/task-list-api/README.md) · [Browser demo](examples/browser-demo/README.md) ([all](examples/README.md)) |
-| Look up CLI flags (`--bundle-only`, `--source-maps`, `--dev`, `--watch`, `--jobs`) | [CLI reference](docs/cli.md) · [Nix guide](docs/nix.md) |
+| Look up CLI flags (`--bundle-only`, `--source-maps`, `--dev`, `--daemon`, `--watch`, `--jobs`) | [CLI reference](docs/cli.md) · [Nix guide](docs/nix.md) |
 | Check limitations or diagnose an error | [Limitations](docs/limitations.md) · [Troubleshooting & FAQ](docs/troubleshooting.md) |
 | Understand quality, releases, or compiler internals | [Quality record](docs/quality.md) · [Architecture](docs/architecture.md) · [All docs](docs/index.md) |
 
@@ -253,11 +254,11 @@ See [Hello FFI](examples/hello-ffi/README.md), [npm FFI](examples/npm-ffi/README
 `purjs` does **not** replace your editor's LSP or duplicate [`purescript-language-server`](https://github.com/nwolverson/purescript-language-server) (`purs ide`) or [Iris](https://github.com/purefunctor/purescript-iris) (`purescript-analyzer`). Keep using `purs ide` or `iris` in VS Code, Cursor, Neovim, Emacs, Helix, or Zed.
 
 - **Clean coexistence in `output/`:** `purjs` ignores upstream non-TAST `corefn.json` files automatically so your LSP and `purjs` coexist cleanly in `output/` (or pass `--output <dir>` to isolate generated JS and caches in a separate build directory).
-- **Build loop while editing:** run `purjs --dev --watch --source-maps --main Main` in a terminal, or wire `purjs` directly as your LSP build command (`purjs` emits `purs`-compatible `--json-errors` diagnostics):
+- **Build loop while editing:** run `purjs --dev --watch --source-maps --main Main` in a terminal, use the opt-in persistent daemon (`--daemon` or `PURJS_DAEMON=1`, auto-stops after 30 min idle, ignored in CI; manage with `purjs daemon status|stop`, see [CLI reference](docs/cli.md)), or wire `purjs` directly as your LSP build command (`purjs` emits `purs`-compatible `--json-errors` diagnostics):
 
 ```json
 {
-  "purescript.buildCommand": "purjs --dev --json-errors --main Main"
+  "purescript.buildCommand": "purjs --dev --daemon --json-errors --main Main"
 }
 ```
 

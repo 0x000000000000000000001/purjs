@@ -6,6 +6,8 @@ module Purjs.TastPass.StaticSpec
   , optimize
   , optimizePrepared
   , optimizePreparedWithCache
+  , optimizePreparedTracked
+  , optimizePreparedTrackedWithCache
   , prepareCross
   ) where
 
@@ -15,16 +17,17 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Set (Set)
 import Data.Set as Set
+import Data.Tuple (Tuple(..))
 import Purjs.TastPass.Protocol (smallModule)
 import Purjs.TastPass.StaticSpec.NonRecInline
   ( InlineCandidate
   , collectCrossCandidates
-  , inlineModulePrepared
+  , inlineModulePreparedTracked
   )
 import Purjs.TastPass.StaticSpec.RecAnalysis (RecCandidate)
 import Purjs.TastPass.StaticSpec.RecSpec
   ( collectCrossRecCandidates
-  , specializeModulePreparedWithCache
+  , specializeModulePreparedTrackedWithCache
   )
 import Purjs.TastPass.StaticSpec.Support (StaticDicts, collectStaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
@@ -58,20 +61,33 @@ optimizePrepared prep mod = optimizePreparedWithCache prep Map.empty mod
 
 optimizePreparedWithCache
   :: PreparedCross -> Map String Ident -> BackendModule -> StaticSpecResult
-optimizePreparedWithCache prep specCache mod
+optimizePreparedWithCache prep specCache mod =
+  let
+    Tuple _ res = optimizePreparedTrackedWithCache prep specCache mod
+  in
+    res
+
+optimizePreparedTracked :: PreparedCross -> BackendModule -> Tuple (Set Ident) StaticSpecResult
+optimizePreparedTracked prep mod = optimizePreparedTrackedWithCache prep Map.empty mod
+
+optimizePreparedTrackedWithCache
+  :: PreparedCross -> Map String Ident -> BackendModule -> Tuple (Set Ident) StaticSpecResult
+optimizePreparedTrackedWithCache prep specCache mod
   | not (smallModule mod) =
-      { module_: mod, privateNames: Set.empty, specCache, changed: false }
+      Tuple Set.empty { module_: mod, privateNames: Set.empty, specCache, changed: false }
   | otherwise =
       let
         dicts0 = Map.union (collectStaticDicts mod) prep.crossDicts
-        recRes = specializeModulePreparedWithCache dicts0 prep.crossRecCands specCache mod
+        Tuple recDirty recRes =
+          specializeModulePreparedTrackedWithCache dicts0 prep.crossRecCands specCache mod
         mod1 = recRes.result.module_
         dicts1 =
           if recRes.changed then Map.union (collectStaticDicts mod1) prep.crossDicts else dicts0
-        inlRes = inlineModulePrepared dicts1 prep.crossInlCands mod1
+        Tuple inlDirty inlRes = inlineModulePreparedTracked dicts1 prep.crossInlCands mod1
       in
-        { module_: inlRes.module_
-        , privateNames: recRes.result.privateNames
-        , specCache: recRes.cache
-        , changed: recRes.changed || inlRes.changed
-        }
+        Tuple (Set.union recDirty inlDirty)
+          { module_: inlRes.module_
+          , privateNames: recRes.result.privateNames
+          , specCache: recRes.cache
+          , changed: recRes.changed || inlRes.changed
+          }

@@ -10,12 +10,12 @@ module Purjs.TastPass.Simplify.EtaLift
 import Prelude
 
 import Data.Array.NonEmpty as NEA
-import Data.Foldable (any)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.TastPass.Common.NeutralExpr (bounded, peel)
 import Purjs.TastPass.Common.Scope (maxLevel, replaceLevelWithExpr)
+import Purjs.TastPass.Common.ScopeWalk (syntaxAny)
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
@@ -43,26 +43,29 @@ etaLiftGroups
   :: forall a
    . Array (BackendBindingGroup a NeutralExpr)
   -> Array (BackendBindingGroup a NeutralExpr)
-etaLiftGroups = map \g -> g
-  { bindings = map
-      ( \(Tuple ident expr) ->
-          if not (bounded Budget.scanNodes expr) then Tuple ident expr
-          else Tuple ident (etaLiftBranchAbs expr)
-      )
-      g.bindings
-  }
+etaLiftGroups groups = map
+  ( \g -> g
+      { bindings = map
+          ( \(Tuple ident expr) -> Tuple ident (fromMaybe expr (etaLiftBranchAbsOpt expr))
+          )
+          g.bindings
+      }
+  )
+  groups
 
-etaLiftBranchAbs :: NeutralExpr -> NeutralExpr
-etaLiftBranchAbs root = case peelNestedAbs root of
-  Just { params, body } | isLiftableBody body ->
-    let
-      nextLvl = maxLevel root + 1
-      sLvl = Level nextLvl
-      liftedBody = stripLeadingParam sLvl body
-      lifted1 = NeutralExpr (Abs (NEA.snoc params (Tuple (Just (Ident "$st")) sLvl)) liftedBody)
-    in
-      go 1 (nextLvl + 1) lifted1
-  _ -> root
+etaLiftBranchAbsOpt :: NeutralExpr -> Maybe NeutralExpr
+etaLiftBranchAbsOpt root = case peelNestedAbs root of
+  Just { params, body }
+    | isLiftableBody body
+    , bounded Budget.scanNodes root ->
+        let
+          nextLvl = maxLevel root + 1
+          sLvl = Level nextLvl
+          liftedBody = stripLeadingParam sLvl body
+          lifted1 = NeutralExpr (Abs (NEA.snoc params (Tuple (Just (Ident "$st")) sLvl)) liftedBody)
+        in
+          Just (go 1 (nextLvl + 1) lifted1)
+  _ -> Nothing
   where
   go remaining nextLvl expr
     | remaining <= 0 = expr
@@ -118,7 +121,7 @@ hasPartialCrash :: NeutralExpr -> Boolean
 hasPartialCrash (NeutralExpr syn) = case syn of
   Var (Qualified (Just (ModuleName mn)) _) ->
     mn == "Partial" || mn == "Partial.Unsafe" || mn == "Effect.Exception"
-  other -> any hasPartialCrash other
+  other -> syntaxAny hasPartialCrash other
 
 stripLeadingParam :: Level -> NeutralExpr -> NeutralExpr
 stripLeadingParam sLvl expr = case peel expr of

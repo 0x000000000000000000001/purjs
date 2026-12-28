@@ -85,3 +85,43 @@ pub fn Purjs_Build_FileEmission_writeFileDirect(
         Value::Unit
     })))
 }
+
+pub fn Purjs_Build_FileEmission_writeModuleFilesDirect(
+    dir: purust_core::PursString,
+    index_code: purust_core::PursString,
+    has_foreign: bool,
+    foreign_code: purust_core::PursString,
+    has_map: bool,
+    map_code: purust_core::PursString,
+) -> Value {
+    Value::Func1(purust_core::Func1::Shared(Arc::new(move |_| {
+        let dir_s = purust_core::purust_string_to_utf8_cow(dir.as_str());
+        if let Err(e) = std::fs::create_dir(dir_s.as_ref()) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                std::fs::create_dir_all(dir_s.as_ref()).expect("mkdirAll failed");
+            }
+        }
+        if has_foreign {
+            let body = purust_core::purust_string_to_utf8_cow(foreign_code.as_str());
+            let mut p = String::with_capacity(dir_s.len() + 11);
+            p.push_str(dir_s.as_ref());
+            p.push_str("/foreign.js");
+            std::fs::write(&p, body.as_bytes()).expect("writeFile failed");
+        }
+        {
+            let body = purust_core::purust_string_to_utf8_cow(index_code.as_str());
+            let mut p = String::with_capacity(dir_s.len() + 9);
+            p.push_str(dir_s.as_ref());
+            p.push_str("/index.js");
+            std::fs::write(&p, body.as_bytes()).expect("writeFile failed");
+        }
+        if has_map {
+            let body = purust_core::purust_string_to_utf8_cow(map_code.as_str());
+            let mut p = String::with_capacity(dir_s.len() + 13);
+            p.push_str(dir_s.as_ref());
+            p.push_str("/index.js.map");
+            std::fs::write(&p, body.as_bytes()).expect("writeFile failed");
+        }
+        Value::Unit
+    })))
+}

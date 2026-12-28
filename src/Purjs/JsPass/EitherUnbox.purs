@@ -6,6 +6,7 @@
 -- | and FFI boundaries.
 module Purjs.JsPass.EitherUnbox
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -15,7 +16,7 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
@@ -48,29 +49,32 @@ import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts0
-  | not (moduleHasEitherCtor stmts0) = stmts0
+run stmts0 = fromMaybe stmts0 (runOpt stmts0)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts0
+  | not (moduleHasEitherCtor stmts0) = Nothing
   | otherwise =
       let
         curried = collectCurriedWrappers stmts0
         stmts = inlineCurriedPartialAliases curried stmts0
         topFns = collectTopFns stmts
       in
-        if Array.null topFns then stmts0
+        if Array.null topFns then Nothing
         else
           let
             eligible0 = findEligibleFixedPoint curried topFns
             usedSet = collectInternalEitherCallTargets eligible0 curried stmts
             eligibleRaw = Map.filterKeys (\k -> Set.member k usedSet) eligible0
           in
-            if Map.isEmpty eligibleRaw then stmts0
+            if Map.isEmpty eligibleRaw then Nothing
             else
               let
                 allNames = Set.unions
                   [ declaredInStmts stmts, allBoundInStmts stmts, localRefsInStmts stmts ]
                 eligible = assignUnboxedNames allNames eligibleRaw
               in
-                emitWithUnboxed eligible curried topFns stmts
+                Just (emitWithUnboxed eligible curried topFns stmts)
 
 emitWithUnboxed
   :: Map JsIdent FnInfo

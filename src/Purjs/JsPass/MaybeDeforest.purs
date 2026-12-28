@@ -5,6 +5,8 @@
 -- | chained ternary checks.
 module Purjs.JsPass.MaybeDeforest
   ( run
+  , runOpt
+  , runWithTagsOpt
   ) where
 
 import Prelude
@@ -13,7 +15,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -33,7 +35,8 @@ import Purjs.JsPass.AstUtil
   , isSimpleAtom
   , localRefsInExpr
   , localRefsInStmts
-  , mapBlocksBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
   , mutatedVarsInStmts
   )
 import Purjs.JsPass.MaybeDeforest.Fields
@@ -64,9 +67,14 @@ import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run stmts =
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = runWithTagsOpt (collectConstTagFns stmts) stmts
+
+runWithTagsOpt :: ConstTagMap -> Array JsStmt -> Maybe (Array JsStmt)
+runWithTagsOpt constTags stmts =
   let
-    constTags = collectConstTagFns stmts
     topDecls = declaredInStmts stmts
     topMut = foldl
       ( \acc s -> case s of
@@ -75,18 +83,16 @@ run stmts =
       )
       Set.empty
       stmts
+    runTop stmt =
+      let
+        mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
+        fnUsed = Set.unions [ topDecls, allBoundInStmts [ stmt ], localRefsInStmts [ stmt ] ]
+      in
+        case mapBlocksBottomUpOpt false (rewriteBlockOpt constTags mutated fnUsed) [ stmt ] of
+          Just [ s' ] -> Just s'
+          _ -> Nothing
   in
-    map
-      ( \stmt ->
-          let
-            mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
-            fnUsed = Set.unions [ topDecls, allBoundInStmts [ stmt ], localRefsInStmts [ stmt ] ]
-          in
-            case mapBlocksBottomUp false (rewriteBlock constTags mutated fnUsed) [ stmt ] of
-              [ s' ] -> s'
-              _ -> stmt
-      )
-      stmts
+    mapArrayOpt runTop stmts
 
 type RewriteStep =
   { nextIx :: Int
@@ -94,10 +100,21 @@ type RewriteStep =
   }
 
 rewriteBlock :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
-rewriteBlock constTags mutated enclosingUsed stmts = go 0 []
+rewriteBlock constTags mutated enclosingUsed stmts =
+  fromMaybe stmts (rewriteBlockOpt constTags mutated enclosingUsed stmts)
+
+rewriteBlockOpt
+  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt constTags mutated enclosingUsed stmts = scan 0
   where
   len = Array.length stmts
   blkUsed = Set.unions [ enclosingUsed, allBoundInStmts stmts, localRefsInStmts stmts ]
+
+  scan ix
+    | ix >= len = Nothing
+    | otherwise = case tryRewriteAt constTags mutated blkUsed stmts ix of
+        Just { nextIx, emitted } -> Just (go nextIx (Array.slice 0 ix stmts <> emitted))
+        Nothing -> scan (ix + 1)
 
   go ix acc
     | ix >= len = acc

@@ -7,6 +7,7 @@
 -- | position to preserve exact evaluation order and snapshot semantics.
 module Purjs.JsPass.ProductDeforest
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -18,7 +19,7 @@ import Data.Foldable (all, foldl)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), maybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -39,56 +40,65 @@ import Purjs.JsPass.AstUtil
   , localRefsInExpr
   , localRefsInStmt
   , localRefsInStmts
-  , mapBlocksBottomUp
-  , mapExprsBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
+  , mapExprsBottomUpOpt
   , mutatedVarsInStmts
   )
-import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreads)
+import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreadsOpt)
 import Purjs.JsPass.ProductDeforest.Ternary (matchTernaryRecordScalarize)
 import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = step <<< step
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = case stepOpt stmts of
+  Nothing -> Nothing
+  Just s1 -> Just (fromMaybe s1 (stepOpt s1))
   where
-  step stmts =
+  stepOpt s =
     let
       topMut = foldl
-        ( \acc s -> case s of
+        ( \acc stmt -> case stmt of
             JsLet bs -> foldl (\a (Tuple id _) -> Set.insert id a) acc bs
             _ -> acc
         )
         Set.empty
-        stmts
-      runTop stmt =
+        s
+      runTopOpt stmt =
         let
           mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
+          m1 = mapBlocksBottomUpOpt false (rewriteBlockOpt mutated) [ stmt ]
+          s1 = fromMaybe [ stmt ] m1
+          m2 = mapExprsBottomUpOpt simplifyObjSpreadsOpt s1
         in
-          case
-            mapExprsBottomUp simplifyObjSpreads
-              (mapBlocksBottomUp false (rewriteBlock mutated) [ stmt ])
-            of
-            [ s' ] -> s'
-            _ -> stmt
+          case m1, m2 of
+            Nothing, Nothing -> Nothing
+            _, Just [ s' ] -> Just s'
+            Just [ s' ], Nothing -> Just s'
+            _, _ -> Nothing
     in
-      map runTop stmts
+      mapArrayOpt runTopOpt s
 
-rewriteBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
-rewriteBlock mutated stmts =
-  if not (Array.any isCandidateConst stmts) then stmts
-  else go 0 [] Set.empty
+rewriteBlockOpt :: Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+rewriteBlockOpt mutated stmts =
+  if not (Array.any isCandidateConst stmts) then Nothing
+  else go 0 false [] Set.empty
   where
   len = Array.length stmts
 
-  go ix acc accRefs
-    | ix >= len = acc
+  go ix changed acc accRefs
+    | ix >= len = if changed then Just acc else Nothing
     | otherwise = case Array.index stmts ix of
-        Nothing -> acc
+        Nothing -> if changed then Just acc else Nothing
         Just stmt -> case candidateConstId stmt of
-          Nothing -> go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+          Nothing -> go (ix + 1) changed (Array.snoc acc stmt)
+            (Set.union accRefs (localRefsInStmt stmt))
           Just id
             | Set.member id accRefs ->
-                go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+                go (ix + 1) changed (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
             | otherwise ->
                 let
                   rest = Array.drop (ix + 1) stmts
@@ -103,9 +113,11 @@ rewriteBlock mutated stmts =
                       <|> tryDeforestProduct mutated stmt rest
                 in
                   case mbRewritten of
-                    Just rewritten -> acc <> rewriteBlock mutated rewritten
+                    Just rewritten ->
+                      Just (acc <> fromMaybe rewritten (rewriteBlockOpt mutated rewritten))
                     Nothing ->
-                      go (ix + 1) (Array.snoc acc stmt) (Set.union accRefs (localRefsInStmt stmt))
+                      go (ix + 1) changed (Array.snoc acc stmt)
+                        (Set.union accRefs (localRefsInStmt stmt))
 
 isCandidateConst :: JsStmt -> Boolean
 isCandidateConst stmt = case candidateConstId stmt of
@@ -197,8 +209,8 @@ traverseVals elems =
   let
     vals = Array.mapMaybe
       ( case _ of
-          JsArrayVal e -> Just e
-          JsArraySpread _ -> Nothing
+          JsArrayVal v -> Just v
+          _ -> Nothing
       )
       elems
   in
@@ -209,8 +221,8 @@ traverseProps elems =
   let
     pairs = Array.mapMaybe
       ( case _ of
-          JsObjProp k e -> Just (Tuple k e)
-          JsObjSpread _ -> Nothing
+          JsObjProp k v -> Just (Tuple k v)
+          _ -> Nothing
       )
       elems
   in

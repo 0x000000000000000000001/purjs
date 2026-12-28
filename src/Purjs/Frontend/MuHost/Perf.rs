@@ -132,18 +132,21 @@ pub fn nativePtrMemoApply(m: &NativePtrMemo, f: Func1<Value, Value>, v: Value) -
 }
 
 pub struct NativeStrInterner {
-    by_str: SpinLock<FxHashMap<String, String>>,
+    by_str: SpinLock<Option<FxHashMap<String, String>>>,
+    cap_hint: usize,
 }
 
 pub fn newNativeStrInterner(cap_hint: i64) -> NativeStrInterner {
     let cap = (cap_hint.max(16)) as usize;
     NativeStrInterner {
-        by_str: SpinLock::new(FxHashMap::with_capacity_and_hasher(cap, Default::default())),
+        by_str: SpinLock::new(None),
+        cap_hint: cap,
     }
 }
 
 pub fn nativeStrIntern(m: &NativeStrInterner, s: &str) -> String {
-    let mut map = m.by_str.lock();
+    let mut slot = m.by_str.lock();
+    let map = slot.get_or_insert_with(|| FxHashMap::with_capacity_and_hasher(m.cap_hint, Default::default()));
     if let Some(id) = map.get(s) {
         return id.clone();
     }

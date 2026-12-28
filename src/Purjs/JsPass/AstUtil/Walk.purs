@@ -2,6 +2,10 @@
 -- | re-exported by `Purjs.JsPass.AstUtil`.
 module Purjs.JsPass.AstUtil.Walk
   ( declaredInStmts
+  , hasReturnInStmts
+  , hasUnlabeledBreak
+  , endsWithControlTransfer
+  , cannotFallThrough
   , substExpr
   , substStmts
   , mapBlocksBottomUp
@@ -11,10 +15,11 @@ module Purjs.JsPass.AstUtil.Walk
 import Prelude
 
 import Data.Array as Array
-import Data.Foldable (foldl)
+import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (all, any, foldl)
+import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Maybe (Maybe(..))
 import Data.Tuple (Tuple(..), fst)
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -33,6 +38,54 @@ declaredInStmts = foldl step Set.empty
     JsConst bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
     JsLet bs -> foldl (\s (Tuple id _) -> Set.insert id s) acc bs
     _ -> acc
+
+-- | True if any `JsReturn` occurs directly in the statements (not inside nested `JsArrow`).
+hasReturnInStmts :: Array JsStmt -> Boolean
+hasReturnInStmts = any hasRet
+  where
+  hasRet = case _ of
+    JsReturn _ -> true
+    JsIf _ t f -> hasReturnInStmts t || hasReturnInStmts f
+    JsWhile _ b -> hasReturnInStmts b
+    JsFor r -> hasReturnInStmts r.body
+    JsForIn r -> hasReturnInStmts r.body
+    JsLabeled _ b -> hasReturnInStmts b
+    JsSwitch _ cs d -> any (\(Tuple _ b) -> hasReturnInStmts b) cs || hasReturnInStmts d
+    _ -> false
+
+-- | True if execution cannot fall through past the end of this statement list.
+endsWithControlTransfer :: Array JsStmt -> Boolean
+endsWithControlTransfer stmts = case Array.last stmts of
+  Just (JsReturn _) -> true
+  Just JsContinue -> true
+  Just JsBreak -> true
+  Just (JsBreakLabel _) -> true
+  Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
+  Just (JsConst bs) | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs -> true
+  Just (JsIf _ t f) ->
+    not (Array.null f) && endsWithControlTransfer t && endsWithControlTransfer f
+  Just (JsSwitch _ cs d) ->
+    not (Array.null d) && all (\(Tuple _ b) -> endsWithControlTransfer b) cs
+      && endsWithControlTransfer d
+  _ -> false
+
+-- | True if execution cannot fall through past the end of `stmts`, including
+-- | non-breaking `while (true)` TCO loops and exhaustive `if`/`else` chains.
+cannotFallThrough :: Array JsStmt -> Boolean
+cannotFallThrough stmts =
+  endsWithControlTransfer stmts || case Array.last stmts of
+    Just (JsWhile (JsBool true) b) -> not (hasUnlabeledBreak b)
+    Just (JsIf _ t f) -> not (Array.null f) && cannotFallThrough t && cannotFallThrough f
+    Just (JsSwitch _ cs d) ->
+      not (Array.null d) && all (\(Tuple _ b) -> cannotFallThrough b) cs && cannotFallThrough d
+    _ -> false
+
+hasUnlabeledBreak :: Array JsStmt -> Boolean
+hasUnlabeledBreak = any case _ of
+  JsBreak -> true
+  JsIf _ t f -> hasUnlabeledBreak t || hasUnlabeledBreak f
+  JsLabeled _ b -> hasUnlabeledBreak b
+  _ -> false
 
 substStmts :: JsIdent -> JsExpr -> Array JsStmt -> Array JsStmt
 substStmts target replacement stmts =

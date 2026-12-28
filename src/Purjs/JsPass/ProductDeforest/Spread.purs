@@ -4,6 +4,7 @@
 module Purjs.JsPass.ProductDeforest.Spread
   ( matchPureObjSpreadAlias
   , simplifyObjSpreads
+  , simplifyObjSpreadsOpt
   ) where
 
 import Prelude
@@ -27,10 +28,15 @@ import Purjs.JsPass.Scope (allBoundInStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 simplifyObjSpreads :: JsExpr -> JsExpr
-simplifyObjSpreads = case _ of
+simplifyObjSpreads expr = case simplifyObjSpreadsOpt expr of
+  Just e' -> e'
+  Nothing -> expr
+
+simplifyObjSpreadsOpt :: JsExpr -> Maybe JsExpr
+simplifyObjSpreadsOpt = case _ of
   JsObject elems | Array.any isInlineableSpread elems ->
-    JsObject (dedupOverwrittenProps (Array.concatMap expandElem elems))
-  other -> other
+    Just (JsObject (dedupOverwrittenProps (Array.concatMap expandElem elems)))
+  _ -> Nothing
   where
   isInlineableSpread = case _ of
     JsObjSpread (JsObject inner) -> Array.all isPureProp inner

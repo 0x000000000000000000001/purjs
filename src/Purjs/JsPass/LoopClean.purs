@@ -8,6 +8,7 @@
 -- | 3. Strips redundant trailing `continue;` at the end of `while` / `for` bodies.
 module Purjs.JsPass.LoopClean
   ( run
+  , runOpt
   ) where
 
 import Prelude
@@ -16,7 +17,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), maybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -34,23 +35,27 @@ import Purjs.JsPass.AstUtil
   , isImmutablePureExpr
   , isPureExpr
   , localRefsInExpr
-  , mapBlocksBottomUp
+  , mapArrayOpt
+  , mapBlocksBottomUpOpt
   , mutatedVarsInStmts
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
-run = map cleanTopStmt
+run stmts = fromMaybe stmts (runOpt stmts)
+
+runOpt :: Array JsStmt -> Maybe (Array JsStmt)
+runOpt stmts = mapArrayOpt cleanTopStmtOpt stmts
   where
-  cleanTopStmt stmt
-    | not (stmtNeedsClean stmt) = stmt
+  cleanTopStmtOpt stmt
+    | not (stmtNeedsClean stmt) = Nothing
     | otherwise =
         let
           mutated = mutatedVarsInStmts [ stmt ]
         in
-          case mapBlocksBottomUp false (cleanBlock mutated) [ stmt ] of
-            [ s' ] -> s'
-            _ -> stmt
+          case mapBlocksBottomUpOpt false (cleanBlockOpt mutated) [ stmt ] of
+            Just [ s' ] -> Just s'
+            _ -> Nothing
 
 stmtNeedsClean :: JsStmt -> Boolean
 stmtNeedsClean = case _ of
@@ -58,12 +63,9 @@ stmtNeedsClean = case _ of
   JsWhile _ _ -> true
   JsFor _ -> true
   JsForIn _ -> true
+  JsSwitch _ _ _ -> true
   JsConst bs -> Array.any (\(Tuple _ e) -> exprHasControlOrFail e) (NonEmptyArray.toArray bs)
-  JsLet bs -> Array.any
-    ( \(Tuple _ mb) -> case mb of
-        Just e -> exprHasControlOrFail e
-        Nothing -> false
-    )
+  JsLet bs -> Array.any (\(Tuple _ mb) -> maybe false exprHasControlOrFail mb)
     (NonEmptyArray.toArray bs)
   JsExprStmt e -> exprHasControlOrFail e
   JsReturn (Just e) -> exprHasControlOrFail e
@@ -97,18 +99,26 @@ stmtNeedsClean = case _ of
     JsObjProp _ e -> e
     JsObjSpread e -> e
 
-cleanBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
-cleanBlock mutated stmts =
+cleanBlockOpt :: Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+cleanBlockOpt mutated stmts =
   let
-    folded =
-      if Array.any needsGuardFold stmts then foldKnownGuards mutated emptyGuardState stmts
-      else stmts
-    pruned =
-      if Array.length folded <= 1 then folded
-      else trimDeadAfterTransfer folded
+    mFolded =
+      if Array.any needsGuardFold stmts then foldKnownGuardsOpt mutated emptyGuardState stmts
+      else Nothing
+    s1 = fromMaybe stmts mFolded
+    mPruned =
+      if Array.length s1 <= 1 then Nothing
+      else trimDeadAfterTransferOpt s1
+    s2 = fromMaybe s1 mPruned
+    mLooped =
+      if Array.any isLoopStmt s2 then mapArrayOpt cleanLoopStmtOpt s2
+      else Nothing
   in
-    if Array.any isLoopStmt pruned then map cleanLoopStmt pruned
-    else pruned
+    case mFolded, mPruned, mLooped of
+      Nothing, Nothing, Nothing -> Nothing
+      _, _, Just s3 -> Just s3
+      _, Just s2', Nothing -> Just s2'
+      Just s1', Nothing, Nothing -> Just s1'
   where
   needsGuardFold = case _ of
     JsIf _ _ _ -> true
@@ -207,61 +217,86 @@ assumeCond mutated truthy cond st = case cond of
     else st { knownFalsy = Array.snoc st.knownFalsy e }
   _ -> st
 
-foldKnownGuards :: Set JsIdent -> GuardState -> Array JsStmt -> Array JsStmt
-foldKnownGuards mutated initState stmts =
-  (foldl step (initState { out = [] }) stmts).out
-  where
-  step acc stmt = case stmt of
-    JsConst bs
-      | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs ->
-          acc { out = Array.snoc acc.out (JsExprStmt (JsRuntimeCall "fail" [])) }
-      | otherwise ->
-          let
-            arr = NonEmptyArray.toArray bs
-            ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
-            acc0 = dropBoundFacts ids acc
-            acc1 =
-              if Array.any (\(Tuple _ e) -> not (isPureExpr e)) arr then dropPropFacts acc0
-              else acc0
-            nextInts = foldl
-              ( \m (Tuple id e) -> case extractInt e of
-                  Just n -> Map.insert id n m
-                  Nothing -> m
-              )
-              acc1.constInts
-              arr
-          in
-            acc1 { constInts = nextInts, out = Array.snoc acc1.out stmt }
-    JsLet bs ->
-      let
-        arr = NonEmptyArray.toArray bs
-        ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
-        acc0 = dropBoundFacts ids acc
-        acc1 =
-          if Array.any (\(Tuple _ mb) -> maybe false (not <<< isPureExpr) mb) arr then
-            dropPropFacts acc0
-          else acc0
-      in
-        acc1 { out = Array.snoc acc1.out stmt }
-    JsIf cond thenBody elseBody -> case evalKnownCond acc cond of
-      Just true -> (dropPropFacts acc) { out = acc.out <> foldKnownGuards mutated acc thenBody }
-      Just false -> (dropPropFacts acc) { out = acc.out <> foldKnownGuards mutated acc elseBody }
-      Nothing ->
+foldKnownGuardsOpt :: Set JsIdent -> GuardState -> Array JsStmt -> Maybe (Array JsStmt)
+foldKnownGuardsOpt mutated initState stmts =
+  let
+    Tuple changed finalSt = foldl (stepGuard mutated) (Tuple false (initState { out = [] })) stmts
+  in
+    if changed then Just finalSt.out else Nothing
+
+stepGuard :: Set JsIdent -> Tuple Boolean GuardState -> JsStmt -> Tuple Boolean GuardState
+stepGuard mutated (Tuple ch acc) stmt = case stmt of
+  JsConst bs
+    | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs ->
+        Tuple true (acc { out = Array.snoc acc.out (JsExprStmt (JsRuntimeCall "fail" [])) })
+    | otherwise ->
         let
-          baseSt = if isPureExpr cond then acc else dropPropFacts acc
-          thenState = assumeCond mutated true cond
-            (baseSt { knownTags = refineTagsFromCond mutated baseSt.knownTags cond })
-          elseState = assumeCond mutated false cond baseSt
-          thenBody' = foldKnownGuards mutated thenState thenBody
-          elseBody' =
-            if Array.null elseBody then []
-            else foldKnownGuards mutated elseState elseBody
-          acc' = baseSt { out = Array.snoc acc.out (JsIf cond thenBody' elseBody') }
+          arr = NonEmptyArray.toArray bs
+          ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
+          acc0 = dropBoundFacts ids acc
+          acc1 =
+            if Array.any (\(Tuple _ e) -> not (isPureExpr e)) arr then dropPropFacts acc0
+            else acc0
+          nextInts = foldl
+            ( \m (Tuple id e) -> case extractInt e of
+                Just n -> Map.insert id n m
+                Nothing -> m
+            )
+            acc1.constInts
+            arr
         in
-          if Array.null elseBody' && endsWithControlTransfer thenBody' then
-            assumeCond mutated false cond acc'
-          else dropPropFacts acc'
-    _ -> (dropPropFacts acc) { out = Array.snoc acc.out stmt }
+          Tuple ch (acc1 { constInts = nextInts, out = Array.snoc acc1.out stmt })
+  JsLet bs ->
+    let
+      arr = NonEmptyArray.toArray bs
+      ids = foldl (\s (Tuple id _) -> Set.insert id s) Set.empty arr
+      acc0 = dropBoundFacts ids acc
+      acc1 =
+        if Array.any (\(Tuple _ mb) -> maybe false (not <<< isPureExpr) mb) arr then
+          dropPropFacts acc0
+        else acc0
+    in
+      Tuple ch (acc1 { out = Array.snoc acc1.out stmt })
+  JsIf cond thenBody elseBody -> stepGuardIf mutated ch acc cond thenBody elseBody
+  _ -> Tuple ch ((dropPropFacts acc) { out = Array.snoc acc.out stmt })
+
+stepGuardIf
+  :: Set JsIdent
+  -> Boolean
+  -> GuardState
+  -> JsExpr
+  -> Array JsStmt
+  -> Array JsStmt
+  -> Tuple Boolean GuardState
+stepGuardIf mutated ch acc cond thenBody elseBody = case evalKnownCond acc cond of
+  Just true ->
+    let
+      folded = fromMaybe thenBody (foldKnownGuardsOpt mutated acc thenBody)
+    in
+      Tuple true ((dropPropFacts acc) { out = acc.out <> folded })
+  Just false ->
+    let
+      folded = fromMaybe elseBody (foldKnownGuardsOpt mutated acc elseBody)
+    in
+      Tuple true ((dropPropFacts acc) { out = acc.out <> folded })
+  Nothing ->
+    let
+      baseSt = if isPureExpr cond then acc else dropPropFacts acc
+      thenState = assumeCond mutated true cond
+        (baseSt { knownTags = refineTagsFromCond mutated baseSt.knownTags cond })
+      elseState = assumeCond mutated false cond baseSt
+      mThen = foldKnownGuardsOpt mutated thenState thenBody
+      mElse =
+        if Array.null elseBody then Nothing
+        else foldKnownGuardsOpt mutated elseState elseBody
+      ch' = ch || maybe false (const true) mThen || maybe false (const true) mElse
+      thenBody' = fromMaybe thenBody mThen
+      elseBody' = fromMaybe elseBody mElse
+      acc' = baseSt { out = Array.snoc acc.out (JsIf cond thenBody' elseBody') }
+    in
+      if Array.null elseBody' && endsWithControlTransfer thenBody' then
+        Tuple ch' (assumeCond mutated false cond acc')
+      else Tuple ch' (dropPropFacts acc')
 
 evalKnownCond :: GuardState -> JsExpr -> Maybe Boolean
 evalKnownCond acc expr = case expr of
@@ -302,50 +337,53 @@ extractInt = case _ of
   JsComment _ (JsInt n) -> Just n
   _ -> Nothing
 
-trimDeadAfterTransfer :: Array JsStmt -> Array JsStmt
-trimDeadAfterTransfer stmts = (foldl step { dead: false, out: [] } stmts).out
-  where
-  step acc stmt
-    | acc.dead = acc
-    | otherwise =
-        let
-          out' = Array.snoc acc.out stmt
-          isTerminal = endsWithControlTransfer [ stmt ]
-        in
-          { dead: isTerminal, out: out' }
+trimDeadAfterTransferOpt :: Array JsStmt -> Maybe (Array JsStmt)
+trimDeadAfterTransferOpt stmts =
+  let
+    n = Array.length stmts
+    scan i
+      | i + 1 >= n = Nothing
+      | otherwise = case Array.index stmts i of
+          Just s | endsWithControlTransfer [ s ] -> Just (Array.take (i + 1) stmts)
+          _ -> scan (i + 1)
+  in
+    scan 0
 
-cleanLoopStmt :: JsStmt -> JsStmt
-cleanLoopStmt = case _ of
-  JsWhile c b -> JsWhile c (stripTrailingContinue (foldWhileEntryGuard c b))
-  JsFor r -> JsFor r { body = stripTrailingContinue r.body }
-  JsForIn r -> JsForIn r { body = stripTrailingContinue r.body }
-  other -> other
+cleanLoopStmtOpt :: JsStmt -> Maybe JsStmt
+cleanLoopStmtOpt = case _ of
+  JsWhile c b ->
+    let
+      mFold = foldWhileEntryGuardOpt c b
+      b1 = fromMaybe b mFold
+      mStrip = stripTrailingContinueOpt b1
+    in
+      case mFold, mStrip of
+        Nothing, Nothing -> Nothing
+        _, Just b2 -> Just (JsWhile c b2)
+        Just b1', Nothing -> Just (JsWhile c b1')
+  JsFor r -> map (\b' -> JsFor r { body = b' }) (stripTrailingContinueOpt r.body)
+  JsForIn r -> map (\b' -> JsForIn r { body = b' }) (stripTrailingContinueOpt r.body)
+  _ -> Nothing
 
--- | At entry to `while (cond) { body }`, `cond` just evaluated truthy.
--- | If `cond` is a pure side-effect-free test (including `.length > 0`), fold
--- | any leading `if (cond)` / `if (!cond)` before the first effectful or
--- | mutating statement in `body`.
-foldWhileEntryGuard :: JsExpr -> Array JsStmt -> Array JsStmt
-foldWhileEntryGuard cond body
-  | not (isPureWhileEntryCond cond) = body
+-- | At entry to `while (cond) { body }`, fold leading `if (cond)` / `if (!cond)`.
+foldWhileEntryGuardOpt :: JsExpr -> Array JsStmt -> Maybe (Array JsStmt)
+foldWhileEntryGuardOpt cond body
+  | not (isPureWhileEntryCond cond) = Nothing
   | otherwise = go 0 []
       where
       condRefs = localRefsInExpr cond
       len = Array.length body
-
       go i acc
-        | i >= len = acc
+        | i >= len = Nothing
         | otherwise = case Array.index body i of
-            Nothing -> acc
-            Just stmt -> case stmt of
-              JsIf c2 t2 f2
-                | c2 == cond -> acc <> t2 <> Array.drop (i + 1) body
-                | c2 == JsUnary JsNot cond -> acc <> f2 <> Array.drop (i + 1) body
-              JsConst bs
-                | Array.all (\(Tuple id e) -> not (Set.member id condRefs) && isPureExpr e)
-                    (NonEmptyArray.toArray bs) ->
-                    go (i + 1) (Array.snoc acc stmt)
-              _ -> acc <> Array.drop i body
+            Just (JsIf c2 t2 f2)
+              | c2 == cond -> Just (acc <> t2 <> Array.drop (i + 1) body)
+              | c2 == JsUnary JsNot cond -> Just (acc <> f2 <> Array.drop (i + 1) body)
+            Just stmt@(JsConst bs)
+              | Array.all (\(Tuple id e) -> not (Set.member id condRefs) && isPureExpr e)
+                  (NonEmptyArray.toArray bs) ->
+                  go (i + 1) (Array.snoc acc stmt)
+            _ -> Nothing
 
 isPureWhileEntryCond :: JsExpr -> Boolean
 isPureWhileEntryCond = case _ of
@@ -354,18 +392,19 @@ isPureWhileEntryCond = case _ of
   JsBool _ -> true
   JsProp (JsVar _) _ -> true
   JsUnary JsNot e -> isPureWhileEntryCond e
-  JsBinary op a b
-    | op /= JsInstanceOf -> isPureWhileEntryCond a && isPureWhileEntryCond b
+  JsBinary op a b | op /= JsInstanceOf -> isPureWhileEntryCond a && isPureWhileEntryCond b
   JsComment _ e -> isPureWhileEntryCond e
   _ -> false
 
-stripTrailingContinue :: Array JsStmt -> Array JsStmt
-stripTrailingContinue stmts = case Array.unsnoc stmts of
-  Just { init, last: JsContinue } -> init
+stripTrailingContinueOpt :: Array JsStmt -> Maybe (Array JsStmt)
+stripTrailingContinueOpt stmts = case Array.unsnoc stmts of
+  Just { init, last: JsContinue } -> Just init
   Just { init, last: JsIf c t f } ->
     let
-      t' = stripTrailingContinue t
-      f' = if Array.null f then [] else stripTrailingContinue f
+      mt = stripTrailingContinueOpt t
+      mf = if Array.null f then Nothing else stripTrailingContinueOpt f
     in
-      Array.snoc init (JsIf c t' f')
-  _ -> stmts
+      case mt, mf of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Array.snoc init (JsIf c (fromMaybe t mt) (fromMaybe f mf)))
+  _ -> Nothing

@@ -13,11 +13,13 @@ module Purjs.TastPass.Common.Scope
   , freeLevels
   , hasFreeLevel
   , mapNonShadowed
+  , mapNonShadowedOpt
   , maxBinderLevel
   , maxLevel
   , renameLevel
   , renameLevelWithIdent
   , replaceLevelWithExpr
+  , stateNonShadowedOpt
   , traverseNonShadowed
   ) where
 
@@ -25,7 +27,7 @@ import Prelude
 
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (foldl)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Newtype (unwrap)
 import Data.Set (Set)
 import Data.Set as Set
@@ -43,6 +45,12 @@ import Purjs.TastPass.Common.ScopeWalk
   , anyInLevelSet
   , anyInLevelSetNea
   , countLevelCap
+  , foldSyntax
+  , freeLevelsDirect
+  , mapSyntaxOpt
+  , maxLevelDirect
+  , stateNeaOpt
+  , stateSyntaxOpt
   , syntaxAll
   , syntaxAny
   )
@@ -51,20 +59,10 @@ import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax (BackendSyntax(..), Level)
 
 maxBinderLevel :: Array Binder -> Int
-maxBinderLevel = foldl (\m (Tuple _ l) -> max m (unwrap l)) 0
+maxBinderLevel bs = foldl (\m (Tuple _ l) -> max m (unwrap l)) 0 bs
 
 maxLevel :: NeutralExpr -> Int
-maxLevel (NeutralExpr syntax) = case syntax of
-  Local _ l -> unwrap l
-  Let _ l val body -> max (unwrap l) (max (maxLevel val) (maxLevel body))
-  EffectBind _ l val body -> max (unwrap l) (max (maxLevel val) (maxLevel body))
-  Abs params body -> max (maxBinderLevel (NEA.toArray params)) (maxLevel body)
-  UncurriedAbs params body -> max (maxBinderLevel params) (maxLevel body)
-  UncurriedEffectAbs params body -> max (maxBinderLevel params) (maxLevel body)
-  LetRec l binds body ->
-    max (unwrap l)
-      (max (foldl (\m (Tuple _ v) -> max m (maxLevel v)) 0 (NEA.toArray binds)) (maxLevel body))
-  other -> foldl (\m child -> max m (maxLevel child)) 0 other
+maxLevel expr = maxLevelDirect expr
 
 foldNonShadowed
   :: forall a
@@ -93,7 +91,7 @@ foldNonShadowed target step init = case _ of
   LetRec l binds body ->
     if l == target then init
     else step (foldl (\acc (Tuple _ v) -> step acc v) init binds) body
-  other -> foldl step init other
+  other -> foldSyntax step init other
 
 allNonShadowed :: Level -> (NeutralExpr -> Boolean) -> BackendSyntax NeutralExpr -> Boolean
 allNonShadowed target check = case _ of
@@ -191,24 +189,109 @@ bindsLevel target (NeutralExpr syntax) = case syntax of
   other -> syntaxAny (bindsLevel target) other
 
 freeLevels :: NeutralExpr -> Set Level
-freeLevels = go Set.empty
-  where
-  addParams bound = foldl (\s (Tuple _ l) -> Set.insert l s) bound
-  go bound (NeutralExpr syntax) = case syntax of
-    Local _ l -> if Set.member l bound then Set.empty else Set.singleton l
-    Let _ l val body -> Set.union (go bound val) (go (Set.insert l bound) body)
-    EffectBind _ l val body -> Set.union (go bound val) (go (Set.insert l bound) body)
-    Abs params body -> go (addParams bound (NEA.toArray params)) body
-    UncurriedAbs params body -> go (addParams bound params) body
-    UncurriedEffectAbs params body -> go (addParams bound params) body
-    LetRec l binds body ->
+freeLevels expr = freeLevelsDirect expr
+
+mapNonShadowedOpt
+  :: Level -> (NeutralExpr -> Maybe NeutralExpr) -> BackendSyntax NeutralExpr -> Maybe NeutralExpr
+mapNonShadowedOpt target go syntax = case syntax of
+  Let ident l val body ->
+    let
+      mv = go val
+      mb = if l == target then Nothing else go body
+    in
+      case mv, mb of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (NeutralExpr (Let ident l (fromMaybe val mv) (fromMaybe body mb)))
+  EffectBind ident l val body ->
+    let
+      mv = go val
+      mb = if l == target then Nothing else go body
+    in
+      case mv, mb of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (NeutralExpr (EffectBind ident l (fromMaybe val mv) (fromMaybe body mb)))
+  Abs params body ->
+    if anyBindsLevelNea target params then Nothing
+    else map (\b' -> NeutralExpr (Abs params b')) (go body)
+  UncurriedAbs params body ->
+    if anyBindsLevel target params then Nothing
+    else map (\b' -> NeutralExpr (UncurriedAbs params b')) (go body)
+  UncurriedEffectAbs params body ->
+    if anyBindsLevel target params then Nothing
+    else map (\b' -> NeutralExpr (UncurriedEffectAbs params b')) (go body)
+  LetRec l _ _ ->
+    if l == target then Nothing
+    else
+      case mapSyntaxOpt go syntax of
+        Nothing -> Nothing
+        Just s' -> Just (NeutralExpr s')
+  other -> case mapSyntaxOpt go other of
+    Nothing -> Nothing
+    Just s' -> Just (NeutralExpr s')
+
+stateNonShadowedOpt
+  :: forall s
+   . Level
+  -> (s -> NeutralExpr -> Maybe (Tuple s NeutralExpr))
+  -> s
+  -> BackendSyntax NeutralExpr
+  -> Maybe (Tuple s NeutralExpr)
+stateNonShadowedOpt target go s0 syntax = case syntax of
+  Let ident l val body -> case go s0 val of
+    Nothing ->
+      if l == target then Nothing
+      else case go s0 body of
+        Nothing -> Nothing
+        Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (Let ident l val b')))
+    Just (Tuple s1 v') ->
+      if l == target then Just (Tuple s1 (NeutralExpr (Let ident l v' body)))
+      else case go s1 body of
+        Nothing -> Just (Tuple s1 (NeutralExpr (Let ident l v' body)))
+        Just (Tuple s2 b') -> Just (Tuple s2 (NeutralExpr (Let ident l v' b')))
+  EffectBind ident l val body -> case go s0 val of
+    Nothing ->
+      if l == target then Nothing
+      else case go s0 body of
+        Nothing -> Nothing
+        Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (EffectBind ident l val b')))
+    Just (Tuple s1 v') ->
+      if l == target then Just (Tuple s1 (NeutralExpr (EffectBind ident l v' body)))
+      else case go s1 body of
+        Nothing -> Just (Tuple s1 (NeutralExpr (EffectBind ident l v' body)))
+        Just (Tuple s2 b') -> Just (Tuple s2 (NeutralExpr (EffectBind ident l v' b')))
+  Abs params body ->
+    if anyBindsLevelNea target params then Nothing
+    else case go s0 body of
+      Nothing -> Nothing
+      Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (Abs params b')))
+  UncurriedAbs params body ->
+    if anyBindsLevel target params then Nothing
+    else case go s0 body of
+      Nothing -> Nothing
+      Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (UncurriedAbs params b')))
+  UncurriedEffectAbs params body ->
+    if anyBindsLevel target params then Nothing
+    else case go s0 body of
+      Nothing -> Nothing
+      Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (UncurriedEffectAbs params b')))
+  LetRec l binds body ->
+    if l == target then Nothing
+    else
       let
-        bound' = Set.insert l bound
+        goBind s (Tuple id v) = case go s v of
+          Nothing -> Nothing
+          Just (Tuple s' v') -> Just (Tuple s' (Tuple id v'))
       in
-        Set.union
-          (foldl (\s (Tuple _ v) -> Set.union s (go bound' v)) Set.empty (NEA.toArray binds))
-          (go bound' body)
-    other -> foldl (\s child -> Set.union s (go bound child)) Set.empty other
+        case stateNeaOpt goBind s0 binds of
+          Nothing -> case go s0 body of
+            Nothing -> Nothing
+            Just (Tuple s1 b') -> Just (Tuple s1 (NeutralExpr (LetRec l binds b')))
+          Just (Tuple s1 bs') -> case go s1 body of
+            Nothing -> Just (Tuple s1 (NeutralExpr (LetRec l bs' body)))
+            Just (Tuple s2 b') -> Just (Tuple s2 (NeutralExpr (LetRec l bs' b')))
+  other -> case stateSyntaxOpt go s0 other of
+    Nothing -> Nothing
+    Just (Tuple s1 s') -> Just (Tuple s1 (NeutralExpr s'))
 
 mapNonShadowed
   :: Level -> (NeutralExpr -> NeutralExpr) -> BackendSyntax NeutralExpr -> NeutralExpr
@@ -218,7 +301,7 @@ mapNonShadowed target go = case _ of
   EffectBind ident l val body ->
     NeutralExpr (EffectBind ident l (go val) (if l == target then body else go body))
   Abs params body ->
-    NeutralExpr (Abs params (if anyBindsLevel target (NEA.toArray params) then body else go body))
+    NeutralExpr (Abs params (if anyBindsLevelNea target params then body else go body))
   UncurriedAbs params body ->
     NeutralExpr (UncurriedAbs params (if anyBindsLevel target params then body else go body))
   UncurriedEffectAbs params body ->
@@ -262,25 +345,27 @@ traverseNonShadowed target go = case _ of
   other -> NeutralExpr <$> traverse go other
 
 replaceLevelWithExpr :: Level -> NeutralExpr -> NeutralExpr -> NeutralExpr
-replaceLevelWithExpr target replacement = go
+replaceLevelWithExpr target replacement expr = fromMaybe expr (go expr)
   where
   go (NeutralExpr syntax) = case syntax of
-    Local _ l | l == target -> replacement
-    other -> mapNonShadowed target go other
+    Local _ l -> if l == target then Just replacement else Nothing
+    other -> mapNonShadowedOpt target go other
 
 renameLevel :: Level -> Level -> NeutralExpr -> NeutralExpr
-renameLevel oldLvl newLvl = go
+renameLevel oldLvl newLvl expr =
+  if oldLvl == newLvl then expr
+  else fromMaybe expr (go expr)
   where
   go (NeutralExpr syntax) = case syntax of
-    Local id l -> NeutralExpr (Local id (if l == oldLvl then newLvl else l))
-    other -> mapNonShadowed oldLvl go other
+    Local id l -> if l == oldLvl then Just (NeutralExpr (Local id newLvl)) else Nothing
+    other -> mapNonShadowedOpt oldLvl go other
 
 renameLevelWithIdent :: Level -> Maybe Ident -> Level -> NeutralExpr -> NeutralExpr
-renameLevelWithIdent old newId newLvl = go
+renameLevelWithIdent old newId newLvl expr = fromMaybe expr (go expr)
   where
   go (NeutralExpr syntax) = case syntax of
-    Local _ l | l == old -> NeutralExpr (Local newId newLvl)
-    other -> mapNonShadowed old go other
+    Local _ l -> if l == old then Just (NeutralExpr (Local newId newLvl)) else Nothing
+    other -> mapNonShadowedOpt old go other
 
 descendLocals
   :: forall m

@@ -27,19 +27,18 @@ module Purjs.TastPass.StaticSpec.Support
 
 import Prelude
 
-import Control.Monad.State (State, evalState, get, modify_)
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
-import Data.Foldable (any, foldl, foldr)
+import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.Foreign.Contracts (knownRegistryContracts)
+import Purjs.TastPass.Common.Freshen (freshenWithEnvDirect)
 import Purjs.TastPass.Common.NeutralExpr
   ( Binder
   , LetFrame
@@ -49,6 +48,7 @@ import Purjs.TastPass.Common.NeutralExpr
   , rewrapLetFrames
   )
 import Purjs.TastPass.Common.Scope (freeLevels, replaceLevelWithExpr)
+import Purjs.TastPass.Common.ScopeWalk (foldSyntax, syntaxAny)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ident
@@ -100,17 +100,17 @@ hasEffects (NeutralExpr syntax) = case syntax of
   PrimEffect _ -> true
   UncurriedEffectAbs _ _ -> true
   UncurriedEffectApp _ _ -> true
-  other -> any hasEffects other
+  other -> syntaxAny hasEffects other
 
 hasLetRec :: NeutralExpr -> Boolean
 hasLetRec (NeutralExpr syntax) = case syntax of
   LetRec _ _ _ -> true
-  other -> any hasLetRec other
+  other -> syntaxAny hasLetRec other
 
 mentionsAnyLocal :: ModuleName -> Set Ident -> NeutralExpr -> Boolean
 mentionsAnyLocal mn names (NeutralExpr syntax) = case syntax of
   Var (Qualified (Just m) i) | m == mn -> Set.member i names
-  other -> any (mentionsAnyLocal mn names) other
+  other -> syntaxAny (mentionsAnyLocal mn names) other
 
 collectStaticDicts :: BackendModule -> StaticDicts
 collectStaticDicts mod = foldl addGroup Map.empty mod.bindings
@@ -262,73 +262,113 @@ lookupStaticDictProp dicts qual prop = do
     if bounded Budget.inlineBody wrapped then Just wrapped else Nothing
 
 collectCalledLevels :: NeutralExpr -> Set Level
-collectCalledLevels (NeutralExpr syntax) = case syntax of
-  App fn args ->
-    let
-      headSet = case peel fn of
-        Local _ l -> Set.singleton l
-        _ -> Set.empty
-    in
-      Set.unions ([ headSet, collectCalledLevels fn ] <> map collectCalledLevels (NEA.toArray args))
-  UncurriedApp fn args ->
-    let
-      headSet = case peel fn of
-        Local _ l -> Set.singleton l
-        _ -> Set.empty
-    in
-      Set.unions ([ headSet, collectCalledLevels fn ] <> map collectCalledLevels args)
-  other -> foldl (\acc c -> Set.union acc (collectCalledLevels c)) Set.empty other
+collectCalledLevels expr = addCalled Set.empty expr
+  where
+  addCalled acc (NeutralExpr syntax) = case syntax of
+    App fn args ->
+      let
+        a0 = case peel fn of
+          Local _ l -> if Set.member l acc then acc else Set.insert l acc
+          _ -> acc
+        a1 = addCalled a0 fn
+      in
+        foldl addCalled a1 (NEA.toArray args)
+    UncurriedApp fn args ->
+      let
+        a0 = case peel fn of
+          Local _ l -> if Set.member l acc then acc else Set.insert l acc
+          _ -> acc
+        a1 = addCalled a0 fn
+      in
+        foldl addCalled a1 args
+    other -> foldSyntax addCalled acc other
 
 collectAccessedLevels :: NeutralExpr -> Set Level
-collectAccessedLevels (NeutralExpr syntax) = case syntax of
-  Accessor target (GetProp _) ->
-    let
-      headSet = case peel target of
-        Local _ l -> Set.singleton l
-        _ -> Set.empty
-    in
-      Set.union headSet (collectAccessedLevels target)
-  other -> foldl (\acc c -> Set.union acc (collectAccessedLevels c)) Set.empty other
+collectAccessedLevels expr = addAccessed Set.empty expr
+  where
+  addAccessed acc (NeutralExpr syntax) = case syntax of
+    Accessor target (GetProp _) ->
+      let
+        a0 = case peel target of
+          Local _ l -> if Set.member l acc then acc else Set.insert l acc
+          _ -> acc
+      in
+        addAccessed a0 target
+    other -> foldSyntax addAccessed acc other
 
 instantiateStaged :: Int -> StagedFn -> Array NeutralExpr -> NeutralExpr
-instantiateStaged startLvl fn args = evalState (goStages Map.empty fn.stages args) startLvl
+instantiateStaged startLvl fn args =
+  let
+    Tuple _ res = goStages Map.empty startLvl fn.stages args
+  in
+    res
   where
-  goStages :: Map Binder Level -> Array ParamStage -> Array NeutralExpr -> State Int NeutralExpr
-  goStages env stages remArgs = case A.uncons stages of
-    Nothing -> do
-      body' <- renameExpr env fn.body
-      pure case NEA.fromArray remArgs of
-        Just ne -> NeutralExpr (App body' ne)
-        Nothing -> body'
-    Just { head: StageLet b@(Tuple mbId _) val, tail } -> do
-      val' <- renameExpr env val
-      l' <- freshLvl
-      rest <- goStages (Map.insert b l' env) tail remArgs
-      pure (NeutralExpr (Let mbId l' val' rest))
-    Just { head: StageAbs bs, tail } -> do
-      let k = min (A.length bs) (A.length remArgs)
-      let supplied = A.take k bs
-      let leftover = A.drop k bs
-      Tuple env1 letPairs <- bindSupplied env supplied (A.take k remArgs)
-      if A.null leftover then do
-        rest <- goStages env1 tail (A.drop k remArgs)
-        pure (applyBoundArgs letPairs rest)
-      else do
-        Tuple env2 remFresh <- freshenAll env1 leftover
-        rest <- goStages env2 tail []
-        let
-          absNode = case NEA.fromArray remFresh of
-            Just ne -> NeutralExpr (Abs ne rest)
-            Nothing -> rest
-        pure (applyBoundArgs letPairs absNode)
+  goStages
+    :: Map Binder Level -> Int -> Array ParamStage -> Array NeutralExpr -> Tuple Int NeutralExpr
+  goStages env n0 stages remArgs = case A.uncons stages of
+    Nothing ->
+      let
+        Tuple n1 body' = freshenWithEnvDirect env n0 fn.body
+        out = case NEA.fromArray remArgs of
+          Just ne -> NeutralExpr (App body' ne)
+          Nothing -> body'
+      in
+        Tuple n1 out
+    Just { head: StageLet b@(Tuple mbId _) val, tail } ->
+      let
+        Tuple n1 val' = freshenWithEnvDirect env n0 val
+        l' = Level n1
+        Tuple n2 rest = goStages (Map.insert b l' env) (n1 + 1) tail remArgs
+      in
+        Tuple n2 (NeutralExpr (Let mbId l' val' rest))
+    Just { head: StageAbs bs, tail } ->
+      let
+        k = min (A.length bs) (A.length remArgs)
+        supplied = A.take k bs
+        leftover = A.drop k bs
+        Tuple n1 (Tuple env1 letPairs) = bindSupplied env n0 supplied (A.take k remArgs)
+      in
+        if A.null leftover then
+          let
+            Tuple n2 rest = goStages env1 n1 tail (A.drop k remArgs)
+          in
+            Tuple n2 (applyBoundArgs letPairs rest)
+        else
+          let
+            Tuple n2 (Tuple env2 remFresh) = freshenAll env1 n1 leftover
+            Tuple n3 rest = goStages env2 n2 tail []
+            absNode = case NEA.fromArray remFresh of
+              Just ne -> NeutralExpr (Abs ne rest)
+              Nothing -> rest
+          in
+            Tuple n3 (applyBoundArgs letPairs absNode)
 
-  bindSupplied env bs xs = goBind env (A.zip bs xs) []
+  bindSupplied env0 n0 bs xs = goBind 0 env0 n0 []
     where
-    goBind cur pairs acc = case A.uncons pairs of
-      Nothing -> pure (Tuple cur acc)
-      Just { head: Tuple b arg, tail } -> do
-        Tuple cur' b' <- freshenPair cur b
-        goBind cur' tail (A.snoc acc (Tuple b' arg))
+    len = min (A.length bs) (A.length xs)
+    goBind i cur n acc
+      | i >= len = Tuple n (Tuple cur acc)
+      | otherwise = case A.index bs i, A.index xs i of
+          Just b@(Tuple mbId _), Just arg ->
+            let
+              l' = Level n
+              b' = Tuple mbId l'
+            in
+              goBind (i + 1) (Map.insert b l' cur) (n + 1) (A.snoc acc (Tuple b' arg))
+          _, _ -> Tuple n (Tuple cur acc)
+
+  freshenAll env0 n0 bs = goF 0 env0 n0 []
+    where
+    len = A.length bs
+    goF i cur n acc
+      | i >= len = Tuple n (Tuple cur acc)
+      | otherwise = case A.index bs i of
+          Just b@(Tuple mbId _) ->
+            let
+              l' = Level n
+            in
+              goF (i + 1) (Map.insert b l' cur) (n + 1) (A.snoc acc (Tuple mbId l'))
+          Nothing -> Tuple n (Tuple cur acc)
 
   applyBoundArgs pairs inner =
     foldr
@@ -338,63 +378,3 @@ instantiateStaged startLvl fn args = evalState (goStages Map.empty fn.stages arg
       )
       inner
       pairs
-
-freshLvl :: State Int Level
-freshLvl = do
-  n <- get
-  modify_ (_ + 1)
-  pure (Level n)
-
-freshenPair :: Map Binder Level -> Binder -> State Int (Tuple (Map Binder Level) Binder)
-freshenPair env b@(Tuple mbId _) = do
-  l' <- freshLvl
-  pure (Tuple (Map.insert b l' env) (Tuple mbId l'))
-
-freshenAll
-  :: Map Binder Level -> Array Binder -> State Int (Tuple (Map Binder Level) (Array Binder))
-freshenAll env bs = goF env bs []
-  where
-  goF cur arr acc = case A.uncons arr of
-    Nothing -> pure (Tuple cur acc)
-    Just { head: b, tail } -> do
-      Tuple cur' b' <- freshenPair cur b
-      goF cur' tail (A.snoc acc b')
-
-renameExpr :: Map Binder Level -> NeutralExpr -> State Int NeutralExpr
-renameExpr env expr@(NeutralExpr syntax) = case syntax of
-  Local mbId l -> case Map.lookup (Tuple mbId l) env of
-    Just l' -> pure (NeutralExpr (Local mbId l'))
-    Nothing -> pure expr
-  Let mbId l v b -> do
-    v' <- renameExpr env v
-    l' <- freshLvl
-    b' <- renameExpr (Map.insert (Tuple mbId l) l' env) b
-    pure (NeutralExpr (Let mbId l' v' b'))
-  EffectBind mbId l v b -> do
-    v' <- renameExpr env v
-    l' <- freshLvl
-    b' <- renameExpr (Map.insert (Tuple mbId l) l' env) b
-    pure (NeutralExpr (EffectBind mbId l' v' b'))
-  Abs ps b -> do
-    Tuple env' ps' <- freshenAll env (NEA.toArray ps)
-    b' <- renameExpr env' b
-    pure case NEA.fromArray ps' of
-      Just ne -> NeutralExpr (Abs ne b')
-      Nothing -> b'
-  UncurriedAbs ps b -> do
-    Tuple env' ps' <- freshenAll env ps
-    b' <- renameExpr env' b
-    pure (NeutralExpr (UncurriedAbs ps' b'))
-  UncurriedEffectAbs ps b -> do
-    Tuple env' ps' <- freshenAll env ps
-    b' <- renameExpr env' b
-    pure (NeutralExpr (UncurriedEffectAbs ps' b'))
-  LetRec l binds b -> do
-    l' <- freshLvl
-    let
-      env' = foldl (\acc (Tuple id _) -> Map.insert (Tuple (Just id) l) l' acc) env
-        (NEA.toArray binds)
-    binds' <- traverse (\(Tuple id v) -> Tuple id <$> renameExpr env' v) binds
-    b' <- renameExpr env' b
-    pure (NeutralExpr (LetRec l' binds' b'))
-  other -> NeutralExpr <$> traverse (renameExpr env) other

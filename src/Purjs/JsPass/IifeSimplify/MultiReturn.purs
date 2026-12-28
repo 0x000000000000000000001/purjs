@@ -5,6 +5,7 @@ module Purjs.JsPass.IifeSimplify.MultiReturn
   , flattenWhileCondIife
   , stripVoidReturn
   , canInlineConstInExpr
+  , stmtsToExpr
   ) where
 
 import Prelude
@@ -31,10 +32,13 @@ import Purjs.JsPass.AstUtil
   , hasReturnInStmts
   , isPureExpr
   , isSimpleAtom
+  , localRefsInExpr
   , localRefsInStmts
+  , substExpr
   )
 import Purjs.JsPass.Scope
-  ( allBoundInStmts
+  ( allBoundInExpr
+  , allBoundInStmts
   , allDeclaredInStmts
   , pickFresh
   , renameCollidingDecls
@@ -202,3 +206,34 @@ isSimplePropChain = case _ of
   JsProp (JsVar (Qualified Nothing _)) _ -> true
   JsProp (JsProp (JsVar (Qualified Nothing _)) _) _ -> true
   _ -> false
+
+stmtsToExpr :: Array JsStmt -> Maybe JsExpr
+stmtsToExpr stmts = case Array.uncons stmts of
+  Just { head: JsReturn (Just e), tail: [] } -> Just e
+  Just { head: JsExprStmt (JsRuntimeCall "fail" []), tail: [] } ->
+    Just (JsRuntimeCall "fail" [])
+  Just { head: JsConst bs, tail }
+    | [ Tuple id rhs ] <- NonEmptyArray.toArray bs
+    , rhsRefs <- localRefsInExpr rhs
+    , not (Set.member id rhsRefs)
+    , Set.isEmpty (Set.intersection rhsRefs (declaredInStmts tail))
+    , canInlineConstInExpr id rhs tail -> do
+        inner <- stmtsToExpr tail
+        if Set.isEmpty (Set.intersection rhsRefs (allBoundInExpr inner)) then
+          Just (substExpr id rhs inner)
+        else Nothing
+  Just { head: JsIf (JsBool true) t _, tail: [] } -> stmtsToExpr t
+  Just { head: JsIf (JsBool true) t _, tail }
+    | Array.null t -> stmtsToExpr tail
+    | otherwise -> stmtsToExpr t
+  Just { head: JsIf (JsBool false) _ [], tail } -> stmtsToExpr tail
+  Just { head: JsIf (JsBool false) _ f, tail: [] } -> stmtsToExpr f
+  Just { head: JsIf cond t f, tail: [] } | not (Array.null f) -> do
+    tExpr <- stmtsToExpr t
+    fExpr <- stmtsToExpr f
+    Just (JsTernary cond tExpr fExpr)
+  Just { head: JsIf cond t [], tail } -> do
+    tExpr <- stmtsToExpr t
+    fExpr <- stmtsToExpr tail
+    Just (JsTernary cond tExpr fExpr)
+  _ -> Nothing

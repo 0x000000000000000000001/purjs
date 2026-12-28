@@ -16,6 +16,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Set (Set)
 import Data.Set as Set
+import Data.Tuple (Tuple(..))
 import Purjs.Foreign.PureFfi (PureFfiMap)
 import Purjs.TastPass.CountedEndoFusion as CountedEndoFusion
 import Purjs.TastPass.GenericDeforest as GenericDeforest
@@ -40,12 +41,14 @@ optimizeModule pureFfi pureArities crossDicts mod0 =
     r1 = ThunkFusion.optimize mod0
     r2 = CountedEndoFusion.optimize r1.module_
     mGen = GenericDeforest.optimize r2.module_
-    m2 =
+    Tuple (Tuple arities0 clean0) m2 =
       if moduleNeedsPreSimplify pureFfi mGen then
-        Simplify.optimize pureFfi pureArities mGen
-      else mGen
+        Simplify.optimizeTracked pureFfi pureArities Map.empty Set.empty mGen
+      else Tuple (Tuple Map.empty Set.empty) mGen
     r3 = runStaticFixpoint 6 pureFfi pureArities (StaticSpec.prepareCross m2.name crossDicts)
       Map.empty
+      arities0
+      clean0
       m2
       (Set.union r1.privateNames r2.privateNames)
     exportedDicts = collectExportedStaticDicts r3.privateNames r3.module_
@@ -61,22 +64,29 @@ runStaticFixpoint
   -> Map (Qualified Ident) Int
   -> StaticSpec.PreparedCross
   -> Map String Ident
+  -> Map (Qualified Ident) Int
+  -> Set Ident
   -> BackendModule
   -> Set Ident
   -> { module_ :: BackendModule, privateNames :: Set Ident }
-runStaticFixpoint remaining pureFfi pureArities prep specCache mod privs
+runStaticFixpoint remaining pureFfi pureArities prep specCache prevArities clean0 mod privs
   | remaining <= 0 = { module_: mod, privateNames: privs }
   | otherwise =
       let
-        specRes = StaticSpec.optimizePreparedWithCache prep specCache mod
+        Tuple dirtyBindings specRes =
+          StaticSpec.optimizePreparedTrackedWithCache prep specCache mod
         privs' = Set.union privs specRes.privateNames
       in
         if not specRes.changed then
           { module_: specRes.module_, privateNames: privs' }
         else
           let
-            simplified = Simplify.optimize pureFfi pureArities specRes.module_
+            cleanNext = Set.difference clean0 dirtyBindings
+            Tuple (Tuple arities1 clean1) simplified =
+              Simplify.optimizeTracked pureFfi pureArities prevArities cleanNext specRes.module_
           in
             runStaticFixpoint (remaining - 1) pureFfi pureArities prep specRes.specCache
+              arities1
+              clean1
               simplified
               privs'
