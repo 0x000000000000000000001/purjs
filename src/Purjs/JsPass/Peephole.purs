@@ -25,9 +25,11 @@ import Purjs.JsAst
   , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent
+  , JsObjElem(..)
   , JsStmt(..)
   , JsUnaryOp(..)
   )
+import Purjs.RuntimeNames as RN
 import Purjs.JsPass.AstUtil
   ( isImmutablePureExpr
   , isPureExpr
@@ -59,6 +61,9 @@ peepholeExpr mutated = case _ of
   JsUnary op e -> simplifyUnary op e
   JsBinary op a b -> simplifyBinary mutated op a b
   JsTernary c t f -> simplifyTernary c t f
+  JsRuntimeCall h [ JsCall (JsProp arr "slice") [ JsArrayVal s, JsArrayVal e ] ]
+    | h == RN.fromCodePointArrayHelper ->
+        JsRuntimeCall RN.fromCodePointArraySliceHelper [ arr, s, e ]
   other -> other
 
 simplifyUnary :: JsUnaryOp -> JsExpr -> JsExpr
@@ -75,11 +80,13 @@ simplifyBinary mutated op a b = case op of
     JsBool true, _ -> b
     JsBool false, _ -> JsBool false
     _, JsBool true | isBoolExpr a -> a
+    _, JsBinary JsAnd a2 c | a == a2 && isImmutablePureExpr mutated a -> JsBinary JsAnd a c
     _, _ -> JsBinary JsAnd a b
   JsOr -> case a, b of
     JsBool true, _ -> JsBool true
     JsBool false, _ -> b
     _, JsBool false | isBoolExpr a -> a
+    _, JsBinary JsOr a2 c | a == a2 && isImmutablePureExpr mutated a -> JsBinary JsOr a c
     _, _ -> JsBinary JsOr a b
   JsBitOr -> case b of
     JsInt 0 -> simplifyInt32Coerce mutated a
@@ -140,6 +147,10 @@ simplifyIfStmt = case _ of
     , t1 == t2
     , isPureExpr a && isPureExpr b ->
         [ JsIf (JsBinary mergedOp a b) t1 f2 ]
+  JsExprStmt (JsTernary cond (JsObject [ JsObjProp _ eff ]) f)
+    | isPureExpr f -> [ JsIf cond [ JsExprStmt eff ] [] ]
+  JsExprStmt (JsTernary cond t (JsObject [ JsObjProp _ eff ]))
+    | isPureExpr t -> [ JsIf (JsUnary JsNot cond) [ JsExprStmt eff ] [] ]
   other -> [ other ]
 
 mergeOrdOps :: JsBinaryOp -> JsBinaryOp -> Maybe JsBinaryOp

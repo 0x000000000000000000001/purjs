@@ -75,6 +75,15 @@ substStmts target replacement stmts =
       in
         JsForIn r { objExpr = objE', body = body' }
     JsLabeled l b -> JsLabeled l (substStmts target replacement b)
+    JsSwitch scrut cases def ->
+      JsSwitch (substExpr target replacement scrut)
+        ( map
+            ( \(Tuple k b) -> Tuple (substExpr target replacement k)
+                (substStmts target replacement b)
+            )
+            cases
+        )
+        (substStmts target replacement def)
     other -> other
 
 substExpr :: JsIdent -> JsExpr -> JsExpr -> JsExpr
@@ -138,6 +147,10 @@ mapBlocksBottomUp applyTopLevel f stmts =
       }
     JsForIn r -> JsForIn r { objExpr = descendExpr r.objExpr, body = descendBlock r.body }
     JsLabeled l b -> JsLabeled l (descendBlock b)
+    JsSwitch scrut cases def ->
+      JsSwitch (descendExpr scrut)
+        (map (\(Tuple k b) -> Tuple (descendExpr k) (descendBlock b)) cases)
+        (descendBlock def)
     other -> other
 
   descendExpr = case _ of
@@ -187,6 +200,10 @@ mapExprsBottomUp f = map goStmt
       }
     JsForIn r -> JsForIn r { objExpr = goExpr r.objExpr, body = map goStmt r.body }
     JsLabeled l b -> JsLabeled l (map goStmt b)
+    JsSwitch scrut cases def ->
+      JsSwitch (goExpr scrut)
+        (map (\(Tuple k b) -> Tuple (goExpr k) (map goStmt b)) cases)
+        (map goStmt def)
     other -> other
 
   goExpr expr = f case expr of

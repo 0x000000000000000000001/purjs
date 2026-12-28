@@ -1,15 +1,15 @@
 {
-  "reviewed": "2026-12-27",
+  "reviewed": "2026-12-28",
   "note": "Accepted maintainability debt. Ratchet down: remove an entry when the file no longer violates the limit.",
   "modules": {
     "src/Main/Generate.purs": 797,
     "src/Purjs/Build/CacheWire.purs": 488,
     "src/Purjs/Build/ModuleCache.purs": 869,
-    "src/Purjs/CodeGen/ArrayLoops.purs": 1712,
-    "src/Purjs/CodeGen/Convert.purs": 2035,
-    "src/Purjs/JsPass/TcoRecordOpt.purs": 619,
+    "src/Purjs/CodeGen/ArrayLoops.purs": 1693,
+    "src/Purjs/CodeGen/Convert.purs": 1997,
+    "src/Purjs/JsPass/TcoRecordOpt.purs": 503,
     "src/Purjs/Printer.purs": 571,
-    "src/Purjs/TastPass/Simplify.purs": 532
+    "src/Purjs/TastPass/Simplify.purs": 528
   },
   "functions": {
     "src/Main/Generate.purs::generateUncached": 64,
@@ -26,8 +26,6 @@
     "src/Purjs/CodeGen/Convert.purs::inlineApp": 95,
     "src/Purjs/Foreign/Contracts.purs::sha256K": 67,
     "src/Purjs/JsAst/Names.purs::reservedNames": 124,
-    "src/Purjs/JsPass/TcoRecordOpt.purs::rewriteLoopStmts": 126,
-    "src/Purjs/JsPass/TcoRecordOpt.purs::verifySafeUsage": 92,
     "src/Purjs/Printer.purs::rewriteExternalImport": 69,
     "src/Purjs/Printer.purs::transformForeignForBundle": 97,
     "src/Purjs/TastPass/Simplify.purs::stepApp": 68

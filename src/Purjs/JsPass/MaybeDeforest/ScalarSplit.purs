@@ -3,6 +3,8 @@
 -- | arbitrary mutations, calls, loops, and multiple consumers.
 module Purjs.JsPass.MaybeDeforest.ScalarSplit
   ( tryScalarSplit
+  , onlyTagAndField1
+  , rewriteTagAndField1
   ) where
 
 import Prelude

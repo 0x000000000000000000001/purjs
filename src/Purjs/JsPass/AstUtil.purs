@@ -12,6 +12,7 @@ module Purjs.JsPass.AstUtil
   , countLocalRefsStmts
   , mutatedVarsInStmts
   , hasReturnInStmts
+  , hasUnlabeledBreak
   , endsWithControlTransfer
   , cannotFallThrough
   , module Walk
@@ -25,7 +26,7 @@ import Data.Foldable (all, any, foldl)
 import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), snd)
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
@@ -166,6 +167,12 @@ localRefsInStmt = case _ of
   JsForIn r ->
     Set.union (localRefsInExpr r.objExpr) (Set.delete r.keyIdent (localRefsInStmts r.body))
   JsLabeled _ b -> localRefsInStmts b
+  JsSwitch s cs d ->
+    Set.union (localRefsInExpr s)
+      ( foldl (\a (Tuple k b) -> Set.union a (Set.union (localRefsInExpr k) (localRefsInStmts b)))
+          (localRefsInStmts d)
+          cs
+      )
   _ -> Set.empty
 
 localRefsInExpr :: JsExpr -> Set JsIdent
@@ -224,6 +231,10 @@ countLocalRefsStmt target = case _ of
     countLocalRefsExpr target r.objExpr
       + if r.keyIdent == target then 0 else countLocalRefsStmts target r.body
   JsLabeled _ b -> countLocalRefsStmts target b
+  JsSwitch s cs d ->
+    countLocalRefsExpr target s + countLocalRefsStmts target d
+      + foldl (\a (Tuple k b) -> a + countLocalRefsExpr target k + countLocalRefsStmts target b) 0
+          cs
   _ -> 0
 
 countLocalRefsExpr :: JsIdent -> JsExpr -> Int
@@ -265,62 +276,68 @@ mutatedVarsInStmts :: Array JsStmt -> Set JsIdent
 mutatedVarsInStmts = foldl (\acc s -> Set.union acc (mutatedInStmt s)) Set.empty
   where
   mutatedInStmt = case _ of
-    JsConst bs -> foldl (\a (Tuple _ e) -> Set.union a (mutatedInExpr e)) Set.empty bs
+    JsConst bs -> foldl (\a (Tuple _ e) -> Set.union a (mutatedVarsInExpr e)) Set.empty bs
     JsLet bs ->
       foldl
         ( \a (Tuple id mb) ->
-            Set.insert id (maybe a (\e -> Set.union a (mutatedInExpr e)) mb)
+            Set.insert id (maybe a (\e -> Set.union a (mutatedVarsInExpr e)) mb)
         )
         Set.empty
         bs
-    JsExprStmt e -> mutatedInExpr e
+    JsExprStmt e -> mutatedVarsInExpr e
     JsReturn Nothing -> Set.empty
-    JsReturn (Just e) -> mutatedInExpr e
+    JsReturn (Just e) -> mutatedVarsInExpr e
     JsIf c t f ->
-      Set.unions [ mutatedInExpr c, mutatedVarsInStmts t, mutatedVarsInStmts f ]
-    JsWhile c b -> Set.union (mutatedInExpr c) (mutatedVarsInStmts b)
+      Set.unions [ mutatedVarsInExpr c, mutatedVarsInStmts t, mutatedVarsInStmts f ]
+    JsWhile c b -> Set.union (mutatedVarsInExpr c) (mutatedVarsInStmts b)
     JsFor r ->
       Set.insert r.initIdent
         ( Set.unions
-            [ mutatedInExpr r.initExpr
-            , maybe Set.empty (\(Tuple _ e) -> mutatedInExpr e) r.endIdent
-            , mutatedInExpr r.cond
-            , mutatedInExpr r.step
+            [ mutatedVarsInExpr r.initExpr
+            , maybe Set.empty (mutatedVarsInExpr <<< snd) r.endIdent
+            , mutatedVarsInExpr r.cond
+            , mutatedVarsInExpr r.step
             , mutatedVarsInStmts r.body
             ]
         )
     JsForIn r ->
-      Set.insert r.keyIdent (Set.union (mutatedInExpr r.objExpr) (mutatedVarsInStmts r.body))
+      Set.insert r.keyIdent (Set.union (mutatedVarsInExpr r.objExpr) (mutatedVarsInStmts r.body))
     JsLabeled _ b -> mutatedVarsInStmts b
+    JsSwitch s cs d -> Set.union (mutatedVarsInExpr s)
+      ( foldl
+          (\a (Tuple k b) -> Set.union a (Set.union (mutatedVarsInExpr k) (mutatedVarsInStmts b)))
+          (mutatedVarsInStmts d)
+          cs
+      )
     _ -> Set.empty
 
-  mutatedInExpr = case _ of
-    JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedInExpr rhs)
-    JsAssign lhs rhs -> Set.union (mutatedInExpr lhs) (mutatedInExpr rhs)
-    JsRuntimeCall _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
-    JsIntrinsic _ args -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty args
-    JsArray elems -> foldl (\a el -> Set.union a (mutArr el)) Set.empty elems
-    JsObject elems -> foldl (\a el -> Set.union a (mutObj el)) Set.empty elems
-    JsProp e _ -> mutatedInExpr e
-    JsIndex a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsCall fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsNew fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedInExpr fn) args
-    JsArrow _ body -> mutatedVarsInStmts body
-    JsUnary _ e -> mutatedInExpr e
-    JsBinary _ a b -> Set.union (mutatedInExpr a) (mutatedInExpr b)
-    JsTernary c t f -> Set.unions [ mutatedInExpr c, mutatedInExpr t, mutatedInExpr f ]
-    JsSeq es -> foldl (\a e -> Set.union a (mutatedInExpr e)) Set.empty es
-    JsPure e -> mutatedInExpr e
-    JsComment _ e -> mutatedInExpr e
-    _ -> Set.empty
-
+mutatedVarsInExpr :: JsExpr -> Set JsIdent
+mutatedVarsInExpr = case _ of
+  JsAssign (JsVar (Qualified Nothing id)) rhs -> Set.insert id (mutatedVarsInExpr rhs)
+  JsAssign lhs rhs -> Set.union (mutatedVarsInExpr lhs) (mutatedVarsInExpr rhs)
+  JsRuntimeCall _ args -> foldl (\a e -> Set.union a (mutatedVarsInExpr e)) Set.empty args
+  JsIntrinsic _ args -> foldl (\a e -> Set.union a (mutatedVarsInExpr e)) Set.empty args
+  JsArray elems -> foldl (\a el -> Set.union a (mutArr el)) Set.empty elems
+  JsObject elems -> foldl (\a el -> Set.union a (mutObj el)) Set.empty elems
+  JsProp e _ -> mutatedVarsInExpr e
+  JsIndex a b -> Set.union (mutatedVarsInExpr a) (mutatedVarsInExpr b)
+  JsCall fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedVarsInExpr fn) args
+  JsNew fn args -> foldl (\a el -> Set.union a (mutArr el)) (mutatedVarsInExpr fn) args
+  JsArrow _ body -> mutatedVarsInStmts body
+  JsUnary _ e -> mutatedVarsInExpr e
+  JsBinary _ a b -> Set.union (mutatedVarsInExpr a) (mutatedVarsInExpr b)
+  JsTernary c t f -> Set.unions [ mutatedVarsInExpr c, mutatedVarsInExpr t, mutatedVarsInExpr f ]
+  JsSeq es -> foldl (\a e -> Set.union a (mutatedVarsInExpr e)) Set.empty es
+  JsPure e -> mutatedVarsInExpr e
+  JsComment _ e -> mutatedVarsInExpr e
+  _ -> Set.empty
+  where
   mutArr = case _ of
-    JsArrayVal e -> mutatedInExpr e
-    JsArraySpread e -> mutatedInExpr e
-
+    JsArrayVal e -> mutatedVarsInExpr e
+    JsArraySpread e -> mutatedVarsInExpr e
   mutObj = case _ of
-    JsObjProp _ e -> mutatedInExpr e
-    JsObjSpread e -> mutatedInExpr e
+    JsObjProp _ e -> mutatedVarsInExpr e
+    JsObjSpread e -> mutatedVarsInExpr e
 
 -- | True if any `JsReturn` occurs directly in the statements (not inside nested `JsArrow`).
 hasReturnInStmts :: Array JsStmt -> Boolean
@@ -333,6 +350,7 @@ hasReturnInStmts = any hasRet
     JsFor r -> hasReturnInStmts r.body
     JsForIn r -> hasReturnInStmts r.body
     JsLabeled _ b -> hasReturnInStmts b
+    JsSwitch _ cs d -> any (\(Tuple _ b) -> hasReturnInStmts b) cs || hasReturnInStmts d
     _ -> false
 
 -- | True if execution cannot fall through past the end of this statement list.
@@ -346,6 +364,9 @@ endsWithControlTransfer stmts = case Array.last stmts of
   Just (JsConst bs) | [ Tuple _ (JsRuntimeCall "fail" []) ] <- NonEmptyArray.toArray bs -> true
   Just (JsIf _ t f) ->
     not (Array.null f) && endsWithControlTransfer t && endsWithControlTransfer f
+  Just (JsSwitch _ cs d) ->
+    not (Array.null d) && all (\(Tuple _ b) -> endsWithControlTransfer b) cs
+      && endsWithControlTransfer d
   _ -> false
 
 -- | True if execution cannot fall through past the end of `stmts`, including
@@ -355,6 +376,8 @@ cannotFallThrough stmts =
   endsWithControlTransfer stmts || case Array.last stmts of
     Just (JsWhile (JsBool true) b) -> not (hasUnlabeledBreak b)
     Just (JsIf _ t f) -> not (Array.null f) && cannotFallThrough t && cannotFallThrough f
+    Just (JsSwitch _ cs d) ->
+      not (Array.null d) && all (\(Tuple _ b) -> cannotFallThrough b) cs && cannotFallThrough d
     _ -> false
 
 hasUnlabeledBreak :: Array JsStmt -> Boolean

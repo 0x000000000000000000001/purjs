@@ -55,10 +55,12 @@ inlineTailLocalCalls stmts =
         , fnId == callId
         , countLocalRefsStmts fnId body == 0
         , Just argExprs <- BetaReduce.extractPlainArgs args
-        , Array.length params == Array.length argExprs ->
+        , Array.length argExprs <= Array.length params ->
             let
               prefix = Array.take (n - 2) stmts
               argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
+              paddedArgs = argExprs <> Array.replicate (Array.length params - Array.length argExprs)
+                JsUndefined
             in
               if countLocalRefsStmts fnId prefix > 0 || Set.member fnId argRefs then stmts
               else
@@ -74,7 +76,7 @@ inlineTailLocalCalls stmts =
                     , Set.fromFoldable params
                     ]
                 in
-                  prefix <> bindParams outerDecls outerUsed params argExprs
+                  prefix <> bindParams outerDecls outerUsed params paddedArgs
                     (BetaReduce.ensureReturn body)
       _, _ -> stmts
 

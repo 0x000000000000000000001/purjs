@@ -12,11 +12,11 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (all, foldl)
+import Data.Foldable (foldl)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -37,11 +37,13 @@ import Purjs.JsPass.AstUtil
 import Purjs.JsPass.TcoRecordOpt.Shape
   ( ShapeKind(..)
   , collectConsistentShape
+  , emitOpaqueFieldReload
   , extractShapeFieldMap
   , hasBareReturnRef
   , initMatchesShape
   , isAdtShape
   , shapeKeys
+  , verifySafeRecordUsage
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -155,7 +157,7 @@ analyzeCandidate body rest accId initExpr =
     if
       not (atMostOneAssignPerPath accId checkBody)
         || not (noAliasReadAfterAssign accId aliasId checkBody)
-        || not (verifySafeUsage accId targets keySet checkBody)
+        || not (verifySafeRecordUsage (not (isAdtShape shape)) accId targets keySet checkBody)
         ||
           ( isAdtShape shape && not (initMatchesShape shape initExpr) && hasBareReturnRef targets
               checkBody
@@ -298,105 +300,6 @@ noAliasReadAfterAssign accId (Just aliasId) body = (goBlock false body).ok
     Just (JsIf _ t f) -> not (Array.null f) && endsWithTransfer t && endsWithTransfer f
     _ -> false
 
--- | Verify that `targets` (`accId` and optional `aliasId`) NEVER escape, are
--- | NEVER captured by any `JsArrow`, are NEVER mutated on properties, and only
--- | appear as:
--- |   - `JsExprStmt (JsAssign accId (JsObject ...))` (checked by `collectConsistentUpdateKeys`)
--- |   - `JsReturn (Just (JsVar target))`
--- |   - `JsProp (JsVar target) k` where `k ∈ keySet`
-verifySafeUsage :: JsIdent -> Set JsIdent -> Set String -> Array JsStmt -> Boolean
-verifySafeUsage accId targets keySet = all checkStmt
-  where
-  checkStmt = case _ of
-    JsConst bs -> all (\(Tuple _ e) -> checkExpr e) bs
-    JsLet bs -> all (\(Tuple _ mb) -> maybe true checkExpr mb) bs
-    JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) rhs) | id == accId ->
-      checkAssignRhs rhs
-    JsExprStmt e -> checkExpr e
-    JsReturn Nothing -> true
-    JsReturn (Just e) -> checkReturnExpr e
-    JsIf c t f -> checkExpr c && all checkStmt t && all checkStmt f
-    JsWhile c b -> checkExpr c && all checkStmt b
-    JsFor r ->
-      checkExpr r.initExpr
-        && maybe true (\(Tuple _ e) -> checkExpr e) r.endIdent
-        && checkExpr r.cond
-        && checkExpr r.step
-        && all checkStmt r.body
-    JsForIn r ->
-      checkExpr r.objExpr && (Set.member r.keyIdent targets || all checkStmt r.body)
-    JsLabeled _ b -> all checkStmt b
-    _ -> true
-
-  checkExpr = case _ of
-    JsProp (JsVar (Qualified Nothing id)) prop | Set.member id targets ->
-      Set.member prop keySet
-    JsVar (Qualified Nothing id) | Set.member id targets ->
-      false
-    -- Reject any mention inside a nested closure (avoids mutable loop-var capture issues).
-    JsArrow params body ->
-      let
-        liveTargets = Set.difference targets (Set.fromFoldable params)
-      in
-        if Set.isEmpty liveTargets then true
-        else all (\t -> countLocalRefsStmts t body == 0) (Array.fromFoldable liveTargets)
-    -- Reject property assignment on a target (e.g. `r.k = v`).
-    JsAssign (JsProp (JsVar (Qualified Nothing id)) _) _ | Set.member id targets ->
-      false
-    JsAssign (JsVar (Qualified Nothing id)) _ | Set.member id targets ->
-      false
-    JsRuntimeCall _ args -> all checkExpr args
-    JsIntrinsic _ args -> all checkExpr args
-    JsArray elems -> all (checkExpr <<< arrElemE) elems
-    JsObject elems -> all (checkExpr <<< objElemE) elems
-    JsProp e _ -> checkExpr e
-    JsIndex a b -> checkExpr a && checkExpr b
-    JsCall fn args -> checkExpr fn && all (checkExpr <<< arrElemE) args
-    JsNew fn args -> checkExpr fn && all (checkExpr <<< arrElemE) args
-    JsUnary _ e -> checkExpr e
-    JsBinary _ a b -> checkExpr a && checkExpr b
-    JsTernary c t f -> checkExpr c && checkExpr t && checkExpr f
-    JsAssign a b -> checkExpr a && checkExpr b
-    JsSeq es -> all checkExpr es
-    JsPure e -> checkExpr e
-    JsComment _ e -> checkExpr e
-    _ -> true
-
-  checkAssignRhs = case _ of
-    JsVar (Qualified Nothing src) | Set.member src targets -> true
-    JsTernary c t f -> checkExpr c && checkAssignRhs t && checkAssignRhs f
-    rhs -> checkExpr rhs
-
-  -- | Inside a `return` expression (executed only on loop exit), bare references
-  -- | to `targets` are safe and reconstructed once upon exit (enables multi-level
-  -- | nested record scalarization across fixed-point iterations).
-  checkReturnExpr = case _ of
-    JsVar (Qualified Nothing id) | Set.member id targets -> true
-    JsProp (JsVar (Qualified Nothing id)) prop | Set.member id targets ->
-      Set.member prop keySet
-    JsArrow params body ->
-      let
-        liveTargets = Set.difference targets (Set.fromFoldable params)
-      in
-        if Set.isEmpty liveTargets then true
-        else all (\t -> countLocalRefsStmts t body == 0) (Array.fromFoldable liveTargets)
-    JsRuntimeCall _ args -> all checkReturnExpr args
-    JsIntrinsic _ args -> all checkReturnExpr args
-    JsArray elems -> all (checkReturnExpr <<< arrElemE) elems
-    JsObject elems -> all (checkReturnExpr <<< objElemE) elems
-    JsProp e _ -> checkReturnExpr e
-    JsIndex a b -> checkReturnExpr a && checkReturnExpr b
-    JsCall fn args -> checkReturnExpr fn && all (checkReturnExpr <<< arrElemE) args
-    JsNew fn args -> checkReturnExpr fn && all (checkReturnExpr <<< arrElemE) args
-    JsUnary _ e -> checkReturnExpr e
-    JsBinary _ a b -> checkReturnExpr a && checkReturnExpr b
-    JsTernary c t f -> checkReturnExpr c && checkReturnExpr t && checkReturnExpr f
-    JsAssign a b -> checkExpr a && checkExpr b
-    JsSeq es -> all checkReturnExpr es
-    JsPure e -> checkReturnExpr e
-    JsComment _ e -> checkReturnExpr e
-    _ -> true
-
 buildInitSetup
   :: ScalarPlan
   -> { prefix :: Array JsStmt, letBindings :: Array (Tuple JsIdent (Maybe JsExpr)) }
@@ -425,28 +328,61 @@ buildInitSetup plan = case extractShapeFieldMap plan.shape plan.initExpr of
             plan.fieldVarList
         }
 
-rewriteLoopStmts
-  :: ScalarPlan -> Int -> Array JsStmt -> { nextTmp :: Int, stmts :: Array JsStmt }
-rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
+planTargets :: ScalarPlan -> Set JsIdent
+planTargets plan = case plan.aliasId of
+  Nothing -> Set.singleton plan.accId
+  Just alias -> Set.fromFoldable [ plan.accId, alias ]
+
+reconstructPlanValue :: ScalarPlan -> JsExpr
+reconstructPlanValue plan = case plan.shape of
+  ShapeObject _ ->
+    JsObject (map (\(Tuple k fv) -> JsObjProp k (JsVar (Qualified Nothing fv))) plan.fieldVarList)
+  ShapeProduct ctorFn _ ->
+    JsCall ctorFn
+      (map (\(Tuple _ fv) -> JsArrayVal (JsVar (Qualified Nothing fv))) plan.fieldVarList)
+
+rwPlanExpr :: ScalarPlan -> Set JsIdent -> Boolean -> JsExpr -> JsExpr
+rwPlanExpr plan targets allowBare = go
   where
-  targets = case plan.aliasId of
-    Nothing -> Set.singleton plan.accId
-    Just alias -> Set.fromFoldable [ plan.accId, alias ]
+  go = case _ of
+    JsProp (JsVar (Qualified Nothing id)) prop
+      | Set.member id targets
+      , Just fv <- Map.lookup prop plan.fieldVars ->
+          JsVar (Qualified Nothing fv)
+    JsVar (Qualified Nothing id)
+      | Set.member id targets && allowBare ->
+          reconstructPlanValue plan
+    JsRuntimeCall h args -> JsRuntimeCall h (map go args)
+    JsIntrinsic op args -> JsIntrinsic op (map go args)
+    JsArray elems -> JsArray (map (mapArrElem go) elems)
+    JsObject elems -> JsObject (map (mapObjElem go) elems)
+    JsProp e p -> JsProp (go e) p
+    JsIndex a b -> JsIndex (go a) (go b)
+    JsCall fn args -> JsCall (go fn) (map (mapArrElem go) args)
+    JsNew fn args -> JsNew (go fn) (map (mapArrElem go) args)
+    JsArrow params body -> JsArrow params body
+    JsUnary op e -> JsUnary op (go e)
+    JsBinary op a b -> JsBinary op (go a) (go b)
+    JsTernary c t f -> JsTernary (go c) (go t) (go f)
+    JsAssign a b -> JsAssign (rwPlanExpr plan targets (not (isAdtShape plan.shape)) a) (go b)
+    JsSeq es -> JsSeq (map go es)
+    JsPure e -> JsPure (go e)
+    JsComment l e -> JsComment l (go e)
+    other -> other
 
-  reconstructValue = case plan.shape of
-    ShapeObject _ ->
-      JsObject (map (\(Tuple k fv) -> JsObjProp k (JsVar (Qualified Nothing fv))) plan.fieldVarList)
-    ShapeProduct ctorFn _ ->
-      JsCall ctorFn
-        (map (\(Tuple _ fv) -> JsArrayVal (JsVar (Qualified Nothing fv))) plan.fieldVarList)
+emitPlanAssignRhs
+  :: ScalarPlan -> Set JsIdent -> Int -> JsExpr -> { nextTmp :: Int, stmts :: Array JsStmt }
+emitPlanAssignRhs plan targets = go
+  where
+  rwExpr = rwPlanExpr plan targets (not (isAdtShape plan.shape))
 
-  emitAssignRhs nextTmp = case _ of
+  go nextTmp = case _ of
     JsVar (Qualified Nothing src) | Set.member src targets ->
       { nextTmp, stmts: [] }
     JsTernary c t f ->
       let
-        rt = emitAssignRhs nextTmp t
-        rf = emitAssignRhs rt.nextTmp f
+        rt = go nextTmp t
+        rf = go rt.nextTmp f
       in
         { nextTmp: rf.nextTmp
         , stmts: [ JsIf (rwExpr c) rt.stmts rf.stmts ]
@@ -465,9 +401,15 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
         in
           emitFieldUpdates plan.accId nextTmp rewrittenFields
       Nothing ->
-        { nextTmp
-        , stmts: [ JsExprStmt (JsAssign (JsVar (Qualified Nothing plan.accId)) (rwExpr rhs)) ]
-        }
+        emitOpaqueFieldReload plan.accId nextTmp plan.fieldVarList (rwExpr rhs)
+
+rewriteLoopStmts
+  :: ScalarPlan -> Int -> Array JsStmt -> { nextTmp :: Int, stmts :: Array JsStmt }
+rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
+  where
+  targets = planTargets plan
+  rwExpr = rwPlanExpr plan targets (not (isAdtShape plan.shape))
+  rwReturnExpr = rwPlanExpr plan targets true
 
   emitOne acc s = acc { stmts = Array.snoc acc.stmts s }
   rwSub acc b wrap =
@@ -479,7 +421,7 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
   step acc stmt = case stmt of
     JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) rhs) | id == plan.accId ->
       let
-        emitted = emitAssignRhs acc.nextTmp rhs
+        emitted = emitPlanAssignRhs plan targets acc.nextTmp rhs
       in
         { nextTmp: emitted.nextTmp, stmts: acc.stmts <> emitted.stmts }
     JsConst bs -> emitOne acc (JsConst (map (\(Tuple id e) -> Tuple id (rwExpr e)) bs))
@@ -503,64 +445,6 @@ rewriteLoopStmts plan startTmp = foldl step { nextTmp: startTmp, stmts: [] }
     JsForIn r -> rwSub acc r.body (\b -> JsForIn r { objExpr = rwExpr r.objExpr, body = b })
     JsLabeled l b -> rwSub acc b (JsLabeled l)
     other -> emitOne acc other
-
-  rwExpr = case _ of
-    JsProp (JsVar (Qualified Nothing id)) prop
-      | Set.member id targets
-      , Just fv <- Map.lookup prop plan.fieldVars ->
-          JsVar (Qualified Nothing fv)
-    JsRuntimeCall h args -> JsRuntimeCall h (map rwExpr args)
-    JsIntrinsic op args -> JsIntrinsic op (map rwExpr args)
-    JsArray elems -> JsArray (map (mapArrElem rwExpr) elems)
-    JsObject elems -> JsObject (map (mapObjElem rwExpr) elems)
-    JsProp e p -> JsProp (rwExpr e) p
-    JsIndex a b -> JsIndex (rwExpr a) (rwExpr b)
-    JsCall fn args -> JsCall (rwExpr fn) (map (mapArrElem rwExpr) args)
-    JsNew fn args -> JsNew (rwExpr fn) (map (mapArrElem rwExpr) args)
-    JsArrow params body -> JsArrow params body
-    JsUnary op e -> JsUnary op (rwExpr e)
-    JsBinary op a b -> JsBinary op (rwExpr a) (rwExpr b)
-    JsTernary c t f -> JsTernary (rwExpr c) (rwExpr t) (rwExpr f)
-    JsAssign a b -> JsAssign (rwExpr a) (rwExpr b)
-    JsSeq es -> JsSeq (map rwExpr es)
-    JsPure e -> JsPure (rwExpr e)
-    JsComment l e -> JsComment l (rwExpr e)
-    other -> other
-
-  rwReturnExpr = case _ of
-    JsProp (JsVar (Qualified Nothing id)) prop
-      | Set.member id targets
-      , Just fv <- Map.lookup prop plan.fieldVars ->
-          JsVar (Qualified Nothing fv)
-    JsVar (Qualified Nothing id) | Set.member id targets ->
-      reconstructValue
-    JsRuntimeCall h args -> JsRuntimeCall h (map rwReturnExpr args)
-    JsIntrinsic op args -> JsIntrinsic op (map rwReturnExpr args)
-    JsArray elems -> JsArray (map (mapArrElem rwReturnExpr) elems)
-    JsObject elems -> JsObject (map (mapObjElem rwReturnExpr) elems)
-    JsProp e p -> JsProp (rwReturnExpr e) p
-    JsIndex a b -> JsIndex (rwReturnExpr a) (rwReturnExpr b)
-    JsCall fn args -> JsCall (rwReturnExpr fn) (map (mapArrElem rwReturnExpr) args)
-    JsNew fn args -> JsNew (rwReturnExpr fn) (map (mapArrElem rwReturnExpr) args)
-    JsArrow params body -> JsArrow params body
-    JsUnary op e -> JsUnary op (rwReturnExpr e)
-    JsBinary op a b -> JsBinary op (rwReturnExpr a) (rwReturnExpr b)
-    JsTernary c t f -> JsTernary (rwReturnExpr c) (rwReturnExpr t) (rwReturnExpr f)
-    JsAssign a b -> JsAssign (rwExpr a) (rwExpr b)
-    JsSeq es -> JsSeq (map rwReturnExpr es)
-    JsPure e -> JsPure (rwReturnExpr e)
-    JsComment l e -> JsComment l (rwReturnExpr e)
-    other -> other
-
-arrElemE :: JsArrayElem -> JsExpr
-arrElemE = case _ of
-  JsArrayVal e -> e
-  JsArraySpread e -> e
-
-objElemE :: JsObjElem -> JsExpr
-objElemE = case _ of
-  JsObjProp _ e -> e
-  JsObjSpread e -> e
 
 mapArrElem :: (JsExpr -> JsExpr) -> JsArrayElem -> JsArrayElem
 mapArrElem f = case _ of

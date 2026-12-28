@@ -115,6 +115,12 @@ scanStmt isTop acc = case _ of
   JsBreak -> acc
   JsContinue -> acc
   JsLabeled _ b -> scanBlock acc b
+  JsSwitch scrut cases def ->
+    let
+      a1 = scanExpr (acc { hasBranch = true }) scrut
+      a2 = foldl (\a (Tuple k b) -> scanBlock (scanExpr a k) b) a1 cases
+    in
+      scanBlock a2 def
   JsBreakLabel _ -> acc
 
 scanExpr :: AstFeatures -> JsExpr -> AstFeatures

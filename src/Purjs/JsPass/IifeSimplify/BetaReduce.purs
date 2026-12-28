@@ -70,6 +70,13 @@ betaReduceExpr = case _ of
     , Just arg0 <- A.head argExprs
     , Just reduced <- tryPushArgIntoIife body arg0 ->
         JsCall (JsArrow [] reduced) []
+  JsCall tern@(JsTernary _ _ _) argElems
+    | Just argExprs <- extractPlainArgs argElems
+    , A.length argExprs == 1
+    , Just arg0 <- A.head argExprs
+    , Just stmts <- ternaryToArrowStmts tern
+    , Just reduced <- tryPushArgIntoIife stmts arg0 ->
+        JsCall (JsArrow [] reduced) []
   JsCall (JsArrow params body) argElems
     | Just argExprs <- extractPlainArgs argElems
     , A.length params == A.length argExprs
@@ -282,3 +289,20 @@ extractPlainArgs elems =
       elems
   in
     if A.length vals == A.length elems then Just vals else Nothing
+
+-- | Convert a ternary whose leaves are 1-arg arrows (or `$runtime.fail()`)
+-- | into `if/else` statements so `tryPushArgIntoIife` can distribute an
+-- | immediately applied argument (e.g. `bindEither` CPS chains) with zero closures.
+ternaryToArrowStmts :: JsExpr -> Maybe (Array JsStmt)
+ternaryToArrowStmts expr = do
+  res <- go expr
+  if res.hasArrow then Just res.stmts else Nothing
+  where
+  go = case _ of
+    JsTernary c t f -> do
+      rt <- go t
+      rf <- go f
+      Just { hasArrow: rt.hasArrow || rf.hasArrow, stmts: [ JsIf c rt.stmts rf.stmts ] }
+    arr@(JsArrow [ _ ] _) -> Just { hasArrow: true, stmts: [ JsReturn (Just arr) ] }
+    failExpr@(JsRuntimeCall "fail" []) -> Just { hasArrow: false, stmts: [ JsExprStmt failExpr ] }
+    _ -> Nothing

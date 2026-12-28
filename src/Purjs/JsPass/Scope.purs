@@ -48,6 +48,12 @@ allDeclaredInStmts = foldl step Set.empty
     JsFor r -> Set.union acc (Set.insert r.initIdent (allDeclaredInStmts r.body))
     JsForIn r -> Set.union acc (Set.insert r.keyIdent (allDeclaredInStmts r.body))
     JsLabeled _ b -> Set.union acc (allDeclaredInStmts b)
+    JsSwitch _ cases def ->
+      Set.unions
+        [ acc
+        , foldl (\s (Tuple _ b) -> Set.union s (allDeclaredInStmts b)) Set.empty cases
+        , allDeclaredInStmts def
+        ]
     _ -> acc
 
 -- | Collect every identifier declared or bound anywhere in `stmts`, including
@@ -82,6 +88,15 @@ allBoundInStmts = foldl step Set.empty
     JsContinue -> acc
     JsBreak -> acc
     JsLabeled _ b -> Set.union acc (allBoundInStmts b)
+    JsSwitch scrut cases def ->
+      Set.unions
+        [ acc
+        , allBoundInExpr scrut
+        , foldl (\s (Tuple k b) -> Set.union s (Set.union (allBoundInExpr k) (allBoundInStmts b)))
+            Set.empty
+            cases
+        , allBoundInStmts def
+        ]
     JsBreakLabel _ -> acc
 
 -- | Collect every identifier declared or bound inside `expr` (including arrows).
@@ -246,4 +261,8 @@ renameTopDecl oldId newId = map rwStmt
     JsContinue -> JsContinue
     JsBreak -> JsBreak
     JsLabeled l b -> JsLabeled l (substStmts oldId repl b)
+    JsSwitch scrut cases def ->
+      JsSwitch (substExpr oldId repl scrut)
+        (map (\(Tuple k b) -> Tuple (substExpr oldId repl k) (substStmts oldId repl b)) cases)
+        (substStmts oldId repl def)
     JsBreakLabel l -> JsBreakLabel l

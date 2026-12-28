@@ -4,6 +4,8 @@ module Purjs.Printer.EmitOps
   ( accessProp
   , binPrec
   , binSymbol
+  , emitArrayElemWith
+  , emitSwitchStmt
   , formatObjKey
   , indentStr
   , intrinsicToExpr
@@ -16,11 +18,21 @@ module Purjs.Printer.EmitOps
 
 import Prelude
 
+import Control.Monad.ST (ST)
 import Data.Array as Array
+import Data.Foldable (for_)
 import Data.Maybe (Maybe(..))
 import Data.String as String
 import Data.String.CodeUnits as SCU
-import Purjs.JsAst (JsArrayElem(..), JsBinaryOp(..), JsExpr(..), JsIntrinsicOp(..), JsUnaryOp(..))
+import Data.Tuple (Tuple(..))
+import Purjs.JsAst
+  ( JsArrayElem(..)
+  , JsBinaryOp(..)
+  , JsExpr(..)
+  , JsIntrinsicOp(..)
+  , JsStmt(..)
+  , JsUnaryOp(..)
+  )
 import Purjs.JsAst.Names (escapeProp, formatNumber)
 
 pad64 :: String
@@ -148,3 +160,59 @@ unaryPrefix = case _ of
   JsDelete -> "delete "
   JsTypeof -> "typeof "
   JsVoid -> "void "
+
+emitSwitchStmt
+  :: forall r
+   . (String -> ST r Unit)
+  -> (Int -> JsExpr -> ST r Unit)
+  -> (Int -> JsStmt -> ST r Unit)
+  -> (Int -> Array JsStmt -> ST r Unit)
+  -> Int
+  -> JsExpr
+  -> Array (Tuple JsExpr (Array JsStmt))
+  -> Array JsStmt
+  -> ST r Unit
+emitSwitchStmt push emitExpr emitStmt emitBlock ind scrut cases def = do
+  push "switch ("
+  emitExpr ind scrut
+  push ") {\n"
+  for_ cases \(Tuple key body) -> do
+    push (indentStr (ind + 2))
+    push "case "
+    emitExpr (ind + 2) key
+    push ":"
+    emitArm (ind + 2) body
+  when (not (Array.null def)) do
+    push (indentStr (ind + 2))
+    push "default:"
+    emitArm (ind + 2) def
+  push (indentStr ind)
+  push "}"
+  where
+  emitArm armInd body
+    | Array.any isDecl body = do
+        emitBlock armInd body
+        push "\n"
+    | otherwise = do
+        push "\n"
+        for_ body \s -> do
+          emitStmt (armInd + 2) s
+          push "\n"
+
+  isDecl = case _ of
+    JsConst _ -> true
+    JsLet _ -> true
+    _ -> false
+
+emitArrayElemWith
+  :: forall r
+   . (String -> ST r Unit)
+  -> (Int -> Int -> JsExpr -> ST r Unit)
+  -> Int
+  -> JsArrayElem
+  -> ST r Unit
+emitArrayElemWith push emitExpr ind = case _ of
+  JsArrayVal e -> emitExpr ind 0 e
+  JsArraySpread e -> do
+    push "..."
+    emitExpr ind 0 e

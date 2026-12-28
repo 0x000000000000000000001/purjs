@@ -141,6 +141,12 @@ goStmtRefs b acc = case _ of
   JsForIn r ->
     goBlockRefs (Set.insert (identToString r.keyIdent) b) (goExprRefs b acc r.objExpr) r.body
   JsLabeled _ body -> goBlockRefs b acc body
+  JsSwitch scrut cases def ->
+    let
+      a1 = goExprRefs b acc scrut
+      a2 = foldl (\a (Tuple k body) -> goBlockRefs b (goExprRefs b a k) body) a1 cases
+    in
+      goBlockRefs b a2 def
   _ -> acc
   where
   maybeAcc f a = case _ of

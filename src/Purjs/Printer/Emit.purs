@@ -23,7 +23,7 @@ import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
-  ( JsArrayElem(..)
+  ( JsArrayElem
   , JsExpr(..)
   , JsIdent
   , JsObjElem(..)
@@ -36,6 +36,8 @@ import Purjs.Printer.EmitOps
   ( accessProp
   , binPrec
   , binSymbol
+  , emitArrayElemWith
+  , emitSwitchStmt
   , formatObjKey
   , indentStr
   , intrinsicToExpr
@@ -177,6 +179,11 @@ emitControlStmt ctx ind = case _ of
     push ctx "break "
     push ctx label
     push ctx ";"
+  JsSwitch scrut cases def ->
+    emitSwitchStmt (push ctx) (\i e -> emitExprBuf ctx i 0 e) (emitStmtBuf ctx) (emitBlock ctx) ind
+      scrut
+      cases
+      def
   _ -> pure unit
 
 emitIfTail :: forall r. EmitCtx r -> Int -> JsExpr -> Array JsStmt -> Array JsStmt -> ST r Unit
@@ -375,11 +382,7 @@ emitArrowExpr ctx ind minPrec params body = emitWrapped ctx minPrec 1 do
       push ctx "}"
 
 emitArrayElem :: forall r. EmitCtx r -> Int -> JsArrayElem -> ST r Unit
-emitArrayElem ctx ind = case _ of
-  JsArrayVal e -> emitExprBuf ctx ind 0 e
-  JsArraySpread e -> do
-    push ctx "..."
-    emitExprBuf ctx ind 0 e
+emitArrayElem ctx = emitArrayElemWith (push ctx) (emitExprBuf ctx)
 
 emitObjElem :: forall r. EmitCtx r -> Int -> JsObjElem -> ST r Unit
 emitObjElem ctx ind = case _ of

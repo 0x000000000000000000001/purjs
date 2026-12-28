@@ -149,6 +149,7 @@ data JsStmt
   | JsBreak
   | JsLabeled String (Array JsStmt)
   | JsBreakLabel String
+  | JsSwitch JsExpr (Array (Tuple JsExpr (Array JsStmt))) (Array JsStmt)
 
 derive instance Eq JsStmt
 
@@ -232,6 +233,14 @@ collectStmtUsage = case _ of
   JsBreak -> emptyUsage
   JsLabeled _ b -> collectStmtsUsage b
   JsBreakLabel _ -> emptyUsage
+  JsSwitch scrut cases def ->
+    mergeUsage (collectExprUsage scrut)
+      ( mergeUsage
+          ( foldMapUsage (\(Tuple k b) -> mergeUsage (collectExprUsage k) (collectStmtsUsage b))
+              cases
+          )
+          (collectStmtsUsage def)
+      )
 
 maybeUsage :: Maybe JsExpr -> JsUsage
 maybeUsage = case _ of

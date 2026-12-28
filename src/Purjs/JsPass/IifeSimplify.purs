@@ -240,7 +240,7 @@ flattenStep allowMulti mutated suffixRefs ix acc stmt =
       Nothing -> Set.empty
     otherRefs = Set.union acc.prefixRefs suf
     baseForb = Set.union acc.decls otherRefs
-    fallback s = hoistRemaining allowMulti mutated baseForb acc s 4
+    fallback s = hoistRemaining allowMulti mutated baseForb acc s 32
   in
     case stmt of
       JsReturn (Just retExpr) ->
@@ -324,7 +324,7 @@ flattenReturnStep allowMulti mutated otherRefs baseForb acc stmt = case _ of
         spliceInitIntoAcc otherRefs Set.empty acc init retExpr
           (\e -> JsReturn (Just (JsUnary op e)))
   _ ->
-    hoistRemaining allowMulti mutated baseForb acc stmt 4
+    hoistRemaining allowMulti mutated baseForb acc stmt 32
 
 flattenConstStep
   :: Boolean
@@ -364,7 +364,7 @@ flattenConstStep allowMulti mutated baseForb otherRefs acc stmt id = case _ of
           spliceInitIntoAcc (Set.union otherRefs r) r acc init retExpr
             (\e -> JsConst (NonEmptyArray.singleton (Tuple id (JsBinary op lhs e))))
   _ ->
-    hoistRemaining allowMulti mutated (Set.insert id baseForb) acc stmt 4
+    hoistRemaining allowMulti mutated (Set.insert id baseForb) acc stmt 32
 
 flattenConstMultiReturn
   :: Set.Set JsIdent -> FlattenAcc -> JsStmt -> JsIdent -> Array JsStmt -> FlattenAcc

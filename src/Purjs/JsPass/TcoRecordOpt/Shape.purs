@@ -7,34 +7,40 @@
 module Purjs.JsPass.TcoRecordOpt.Shape
   ( ShapeKind(..)
   , collectConsistentShape
+  , emitOpaqueFieldReload
   , extractShapeFieldMap
   , extractShapeKind
   , hasBareReturnRef
   , initMatchesShape
   , isAdtShape
   , shapeKeys
+  , verifySafeRecordUsage
   ) where
 
 import Prelude
 
 import Data.Array as Array
+import Data.Array.NonEmpty as NEA
 import Data.Foldable (all, any, foldl)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust, maybe)
+import Data.Maybe (Maybe(..), isJust, isNothing, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
+  , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
   , JsObjElem(..)
   , JsStmt(..)
+  , identToString
   )
 import Purjs.JsAst.Names (isCtorHelperName)
+import Purjs.JsPass.AstUtil (countLocalRefsStmts)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 data ShapeKind
@@ -87,20 +93,22 @@ initMatchesShape shape = go
 -- | closed `ShapeObject` or untagged `ShapeProduct` shape (1..32 fields).
 -- | Identity updates (`accId = accId` or `accId = aliasId`) are allowed.
 collectConsistentShape :: JsIdent -> Set JsIdent -> Array JsStmt -> Maybe ShapeKind
-collectConsistentShape accId targets stmts =
-  case gather stmts of
+collectConsistentShape accId targets stmts = do
+  entries <- gather stmts
+  let explicit = Array.catMaybes entries
+  let hasOpaque = any isNothing entries
+  case Array.uncons explicit of
     Nothing -> Nothing
-    Just shapes -> case Array.uncons shapes of
-      Nothing -> Nothing
-      Just { head, tail } ->
-        let
-          ks = shapeKeys head
-        in
-          if Array.null ks || Array.length ks > 32 then Nothing
-          else if all (_ == head) tail then Just head
-          else Nothing
+    Just { head, tail } ->
+      let
+        ks = shapeKeys head
+      in
+        if Array.null ks || Array.length ks > 32 then Nothing
+        else if hasOpaque && isAdtShape head then Nothing
+        else if all (_ == head) tail then Just head
+        else Nothing
   where
-  gather :: Array JsStmt -> Maybe (Array ShapeKind)
+  gather :: Array JsStmt -> Maybe (Array (Maybe ShapeKind))
   gather = foldl
     ( \acc s -> do
         a <- acc
@@ -119,9 +127,10 @@ collectConsistentShape accId targets stmts =
     JsWhile _ b -> gather b
     JsFor r -> gather r.body
     JsForIn r -> gather r.body
+    JsLabeled _ b -> gather b
     _ -> Just []
 
-collectRhsShapes :: Set JsIdent -> JsExpr -> Maybe (Array ShapeKind)
+collectRhsShapes :: Set JsIdent -> JsExpr -> Maybe (Array (Maybe ShapeKind))
 collectRhsShapes targets = go
   where
   go = case _ of
@@ -130,9 +139,10 @@ collectRhsShapes targets = go
       a <- go t
       b <- go f
       Just (a <> b)
-    rhs -> do
-      sh <- extractShapeKind rhs
-      Just [ sh ]
+    rhs@(JsObject _) -> map (\sh -> [ Just sh ]) (extractShapeKind rhs)
+    rhs -> case extractShapeKind rhs of
+      Just sh -> Just [ Just sh ]
+      Nothing -> Just [ Nothing ]
 
 extractShapeKind :: JsExpr -> Maybe ShapeKind
 extractShapeKind = case _ of
@@ -239,3 +249,116 @@ hasBareReturnRef targets = any checkStmt
   checkObj = case _ of
     JsObjProp _ e -> checkExpr e
     JsObjSpread e -> checkExpr e
+
+-- | Verify safe usage of `targets` in a scalarized TCO loop.
+-- | When `allowColdBare` is true (closed non-ADT records), bare `target` reads
+-- | are also permitted inside `if` branch bodies (not at unconditional loop top
+-- | level, not inside closures, not mutated, and not compared with `===`/`!==`),
+-- | reconstructing the record only along cold paths.
+verifySafeRecordUsage
+  :: Boolean -> JsIdent -> Set JsIdent -> Set String -> Array JsStmt -> Boolean
+verifySafeRecordUsage allowColdBare accId targets keySet = all (checkStmt false)
+  where
+  checkE = checkRecordExpr allowColdBare targets keySet
+
+  checkStmt inBr = case _ of
+    JsConst bs -> all (\(Tuple _ e) -> checkE inBr e) bs
+    JsLet bs -> all (\(Tuple _ mb) -> maybe true (checkE inBr) mb) bs
+    JsExprStmt (JsAssign (JsVar (Qualified Nothing id)) rhs) | id == accId ->
+      checkAssignRhs inBr rhs
+    JsExprStmt e -> checkE inBr e
+    JsReturn Nothing -> true
+    JsReturn (Just e) -> checkE true e
+    JsIf c t f -> checkE inBr c && all (checkStmt true) t && all (checkStmt true) f
+    JsWhile c b -> checkE inBr c && all (checkStmt inBr) b
+    JsFor r ->
+      checkE inBr r.initExpr && maybe true (\(Tuple _ e) -> checkE inBr e) r.endIdent
+        && checkE inBr r.cond
+        && checkE inBr r.step
+        && all (checkStmt inBr) r.body
+    JsForIn r ->
+      checkE inBr r.objExpr && (Set.member r.keyIdent targets || all (checkStmt inBr) r.body)
+    JsLabeled _ b -> all (checkStmt inBr) b
+    _ -> true
+
+  checkAssignRhs inBr = case _ of
+    JsVar (Qualified Nothing src) | Set.member src targets -> true
+    JsTernary c t f -> checkE inBr c && checkAssignRhs true t && checkAssignRhs true f
+    rhs -> checkE inBr rhs
+
+checkRecordExpr :: Boolean -> Set JsIdent -> Set String -> Boolean -> JsExpr -> Boolean
+checkRecordExpr allowColdBare targets keySet = go
+  where
+  go inBr = case _ of
+    JsProp (JsVar (Qualified Nothing id)) prop | Set.member id targets -> Set.member prop keySet
+    JsVar (Qualified Nothing id) | Set.member id targets -> allowColdBare && inBr
+    JsArrow params body ->
+      let
+        live = Set.difference targets (Set.fromFoldable params)
+      in
+        Set.isEmpty live || all (\t -> countLocalRefsStmts t body == 0) (Array.fromFoldable live)
+    JsAssign (JsProp (JsVar (Qualified Nothing id)) _) _ | Set.member id targets -> false
+    JsAssign (JsVar (Qualified Nothing id)) _ | Set.member id targets -> false
+    JsBinary op a b | (op == JsEq || op == JsNotEq) && (isBare a || isBare b) -> false
+    JsRuntimeCall _ args -> all (go inBr) args
+    JsIntrinsic _ args -> all (go inBr) args
+    JsArray es -> all (go inBr <<< arrE) es
+    JsObject es -> all (go inBr <<< objE) es
+    JsProp e _ -> go inBr e
+    JsIndex a b -> go inBr a && go inBr b
+    JsCall fn args -> go inBr fn && all (go inBr <<< arrE) args
+    JsNew fn args -> go inBr fn && all (go inBr <<< arrE) args
+    JsUnary _ e -> go inBr e
+    JsBinary _ a b -> go inBr a && go inBr b
+    JsTernary c t f -> go inBr c && go true t && go true f
+    JsAssign a b -> go inBr a && go inBr b
+    JsSeq es -> all (go inBr) es
+    JsPure e -> go inBr e
+    JsComment _ e -> go inBr e
+    _ -> true
+
+  isBare = case _ of
+    JsVar (Qualified Nothing id) -> Set.member id targets
+    _ -> false
+
+  arrE = case _ of
+    JsArrayVal e -> e
+    JsArraySpread e -> e
+
+  objE = case _ of
+    JsObjProp _ e -> e
+    JsObjSpread e -> e
+
+-- | Reload scalar field variables from a non-literal closed-record assignment.
+emitOpaqueFieldReload
+  :: JsIdent
+  -> Int
+  -> Array (Tuple String JsIdent)
+  -> JsExpr
+  -> { nextTmp :: Int, stmts :: Array JsStmt }
+emitOpaqueFieldReload accId nextTmp fieldVarList rhs =
+  let
+    fvSet = Set.fromFoldable (map (\(Tuple _ fv) -> fv) fieldVarList)
+  in
+    case rhs of
+      JsVar (Qualified Nothing v) | not (Set.member v fvSet) ->
+        { nextTmp
+        , stmts: map
+            (\(Tuple k fv) -> JsExprStmt (JsAssign (JsVar (Qualified Nothing fv)) (JsProp rhs k)))
+            fieldVarList
+        }
+      _ ->
+        let
+          tmpId = JsGenIdent (identToString accId <> "$r" <> show nextTmp)
+          tmpVar = JsVar (Qualified Nothing tmpId)
+        in
+          { nextTmp: nextTmp + 1
+          , stmts:
+              Array.cons (JsConst (NEA.singleton (Tuple tmpId rhs)))
+                ( map
+                    ( \(Tuple k fv) -> JsExprStmt
+                        (JsAssign (JsVar (Qualified Nothing fv)) (JsProp tmpVar k))
+                    )
+                    fieldVarList
+                )
+          }
