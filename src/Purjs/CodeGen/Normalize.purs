@@ -114,9 +114,9 @@ go hasRB envTys nextLvl (NeutralExpr expr) = case expr of
     let
       Tuple lvl1 body' = go hasRB envTys nextLvl body
     in
-      case body' of
-        NeutralExpr (Abs args2 inner) -> Tuple lvl1 (NeutralExpr (Abs (args1 <> args2) inner))
-        _ -> Tuple lvl1 (NeutralExpr (Abs args1 body'))
+      case EffectDesugar.sinkDictLetsAcrossAbs args1 body' of
+        Just merged -> Tuple lvl1 merged
+        Nothing -> Tuple lvl1 (NeutralExpr (Abs args1 body'))
   App fn args1
     | hasRB
     , [ r ] <- NonEmptyArray.toArray args1
@@ -350,17 +350,16 @@ closedRowFieldNames = case _ of
   _ -> Nothing
 
 isUnsafeUnionFn :: NeutralExpr -> Boolean
-isUnsafeUnionFn (NeutralExpr syn) = case syn of
-  Typed _ inner -> isUnsafeUnionFn inner
-  TypeApp inner _ -> isUnsafeUnionFn inner
-  Var (Qualified (Just (ModuleName "Record.Unsafe.Union")) (Ident "unsafeUnionFn")) -> true
-  _ -> false
+isUnsafeUnionFn = isQualNamed "Record.Unsafe.Union" "unsafeUnionFn"
 
 isCopyRecordFn :: NeutralExpr -> Boolean
-isCopyRecordFn (NeutralExpr syn) = case syn of
-  Typed _ inner -> isCopyRecordFn inner
-  TypeApp inner _ -> isCopyRecordFn inner
-  Var (Qualified (Just (ModuleName "Record.Builder")) (Ident "copyRecord")) -> true
+isCopyRecordFn = isQualNamed "Record.Builder" "copyRecord"
+
+isQualNamed :: String -> String -> NeutralExpr -> Boolean
+isQualNamed m f (NeutralExpr syn) = case syn of
+  Typed _ inner -> isQualNamed m f inner
+  TypeApp inner _ -> isQualNamed m f inner
+  Var (Qualified (Just (ModuleName m')) (Ident f')) -> m' == m && f' == f
   _ -> false
 
 maxExprLevel :: NeutralExpr -> Int

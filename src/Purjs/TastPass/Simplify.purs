@@ -44,14 +44,10 @@ import Purjs.TastPass.Simplify.Predicates
   )
 import Purjs.TastPass.Simplify.EtaLift as EtaLift
 import Purjs.TastPass.Simplify.Rules as Rules
+import Purjs.TastPass.Simplify.Sink as Sink
 import Purjs.TastPass.StaticSpec.Support (hasEffects, hasLetRec)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
-import PureScript.Backend.Optimizer.CoreFn
-  ( Ident
-  , Literal(..)
-  , Prop(..)
-  , Qualified(..)
-  )
+import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Prop(..), Qualified(..))
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax
   ( BackendAccessor(..)
@@ -406,9 +402,7 @@ stepLet env fuel ident lvl val body
   | fuel <= 0 = pure (NeutralExpr (Let ident lvl val body))
   | local lvl body = pure val
   | isPureVal env val && not (hasFreeLevel lvl body) = pure body
-  | isAtomicSub val body = do
-      let subbed = replaceLevelWithExpr lvl val body
-      simplifyExpr env (fuel - 1) subbed
+  | isAtomicSub val body = simplifyExpr env (fuel - 1) (replaceLevelWithExpr lvl val body)
   | (Rules.isPartialTraverseArray val || isPurePartialApp (isPureVal env) env.pureArities val)
       && countLevelCap 2 lvl body == 1
       && allUsesAreCalls lvl (freeLevels val) body = do
@@ -449,7 +443,9 @@ stepLet env fuel ident lvl val body
             pairs' <- traverse (\(Pair c b) -> Pair c <$> commuteArm b) pairs
             def' <- commuteArm def
             stepBranch env (fuel - 1) (NeutralExpr (Branch pairs' def')) pairs' def'
-      _ -> pure (NeutralExpr (Let ident lvl val body))
+      _ -> case Sink.trySinkLetIntoBranch ident lvl val body of
+        Just sunk -> simplifyExpr env (fuel - 1) sunk
+        Nothing -> pure (NeutralExpr (Let ident lvl val body))
 
 tryInlineProjected
   :: SimplifyEnv

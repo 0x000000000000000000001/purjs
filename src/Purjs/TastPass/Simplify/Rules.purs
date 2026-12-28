@@ -30,6 +30,7 @@ import Purjs.TastPass.Common.Freshen (freshLevel)
 import Purjs.TastPass.Common.NeutralExpr (peel)
 import Purjs.TastPass.Common.Scope (exprSizeCap)
 import Purjs.TastPass.Simplify.EtaLift (canEtaLift)
+import Purjs.TastPass.Simplify.Sink (hasSinkCandidate)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn
   ( Ident(..)
@@ -357,4 +358,5 @@ moduleNeedsPreSimplify pureFfi mod =
         (\(Pair c b) -> isJust (matchIdentityCtorArm c b) || exprHasTrigger c || exprHasTrigger b)
         pairs
         || exprHasTrigger def
+    Let _ _ _ _ | hasSinkCandidate (NeutralExpr syn) -> true
     other -> any exprHasTrigger other

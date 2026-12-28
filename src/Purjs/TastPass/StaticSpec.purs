@@ -5,6 +5,7 @@ module Purjs.TastPass.StaticSpec
   , StaticSpecResult
   , optimize
   , optimizePrepared
+  , optimizePreparedWithCache
   , prepareCross
   ) where
 
@@ -21,7 +22,10 @@ import Purjs.TastPass.StaticSpec.NonRecInline
   , inlineModulePrepared
   )
 import Purjs.TastPass.StaticSpec.RecAnalysis (RecCandidate)
-import Purjs.TastPass.StaticSpec.RecSpec (collectCrossRecCandidates, specializeModulePrepared)
+import Purjs.TastPass.StaticSpec.RecSpec
+  ( collectCrossRecCandidates
+  , specializeModulePreparedWithCache
+  )
 import Purjs.TastPass.StaticSpec.Support (StaticDicts, collectStaticDicts)
 import PureScript.Backend.Optimizer.Convert (BackendModule)
 import PureScript.Backend.Optimizer.CoreFn (Ident, ModuleName, Qualified)
@@ -29,6 +33,7 @@ import PureScript.Backend.Optimizer.CoreFn (Ident, ModuleName, Qualified)
 type StaticSpecResult =
   { module_ :: BackendModule
   , privateNames :: Set Ident
+  , specCache :: Map String Ident
   , changed :: Boolean
   }
 
@@ -49,12 +54,17 @@ optimize :: StaticDicts -> BackendModule -> StaticSpecResult
 optimize crossDicts mod = optimizePrepared (prepareCross mod.name crossDicts) mod
 
 optimizePrepared :: PreparedCross -> BackendModule -> StaticSpecResult
-optimizePrepared prep mod
-  | not (smallModule mod) = { module_: mod, privateNames: Set.empty, changed: false }
+optimizePrepared prep mod = optimizePreparedWithCache prep Map.empty mod
+
+optimizePreparedWithCache
+  :: PreparedCross -> Map String Ident -> BackendModule -> StaticSpecResult
+optimizePreparedWithCache prep specCache mod
+  | not (smallModule mod) =
+      { module_: mod, privateNames: Set.empty, specCache, changed: false }
   | otherwise =
       let
         dicts0 = Map.union (collectStaticDicts mod) prep.crossDicts
-        recRes = specializeModulePrepared dicts0 prep.crossRecCands mod
+        recRes = specializeModulePreparedWithCache dicts0 prep.crossRecCands specCache mod
         mod1 = recRes.result.module_
         dicts1 =
           if recRes.changed then Map.union (collectStaticDicts mod1) prep.crossDicts else dicts0
@@ -62,5 +72,6 @@ optimizePrepared prep mod
       in
         { module_: inlRes.module_
         , privateNames: recRes.result.privateNames
+        , specCache: recRes.cache
         , changed: recRes.changed || inlRes.changed
         }

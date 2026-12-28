@@ -4,17 +4,21 @@
 -- | consumed effect positions so `STRef` unboxing and `ST.while` lowering trigger.
 module Purjs.CodeGen.Normalize.EffectDesugar
   ( desugarEffects
+  , sinkDictLetsAcrossAbs
   ) where
 
 import Prelude
 
+import Data.Array as Array
+import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (all, any, foldl)
+import Data.Foldable (all, any, foldl, foldr)
 import Data.Maybe (Maybe(..))
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String.CodeUnits as SCU
 import Data.Traversable (mapAccumL)
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), snd)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Qualified(..))
 import PureScript.Backend.Optimizer.Semantics (NeutralExpr(..))
 import PureScript.Backend.Optimizer.Syntax
@@ -46,7 +50,33 @@ desugarWalk nextLvl (NeutralExpr syn) =
         case tryDesugarApp res.accum fn (NonEmptyArray.toArray args) of
           Just out -> out
           Nothing -> Tuple res.accum rebuilt
+      EffectBind id1 l1 (NeutralExpr (EffectBind id2 l2 e1 e2)) body ->
+        flattenAssocBind res.accum id1 l1 id2 l2 e1 e2 body
       _ -> Tuple res.accum rebuilt
+
+flattenAssocBind
+  :: Int
+  -> Maybe Ident
+  -> Level
+  -> Maybe Ident
+  -> Level
+  -> NeutralExpr
+  -> NeutralExpr
+  -> NeutralExpr
+  -> Tuple Int NeutralExpr
+flattenAssocBind nextLvl id1 l1 id2 l2 e1 e2 body =
+  let
+    collides = l2 == l1 || Set.member l2 (freeLevels body) || Set.member l2 (boundLevels body)
+    Tuple nextLvl1 (Tuple l2' e2') =
+      if not collides then Tuple nextLvl (Tuple l2 e2)
+      else
+        let
+          fresh = Level nextLvl
+        in
+          Tuple (nextLvl + 1) (Tuple fresh (substLevel l2 (NeutralExpr (Local id2 fresh)) e2))
+    Tuple nextLvl2 inner = desugarWalk nextLvl1 (NeutralExpr (EffectBind id1 l1 e2' body))
+  in
+    Tuple nextLvl2 (NeutralExpr (EffectBind id2 l2' e1 inner))
 
 tryDesugarApp :: Int -> NeutralExpr -> Array NeutralExpr -> Maybe (Tuple Int NeutralExpr)
 tryDesugarApp lvl fn args = case tryDesugarBind lvl fn args of
@@ -329,3 +359,38 @@ substLevel target repl = go
     EffectBind ident lvl eff body ->
       NeutralExpr (EffectBind ident lvl (go eff) (if lvl == target then body else go body))
     _ -> NeutralExpr (map go syn)
+
+sinkDictLetsAcrossAbs
+  :: NonEmptyArray (Tuple (Maybe Ident) Level) -> NeutralExpr -> Maybe NeutralExpr
+sinkDictLetsAcrossAbs args1 = peel 4 []
+  where
+  peel rem acc = case _ of
+    NeutralExpr (Abs args2 inner)
+      | not (any (\l -> any (\p -> snd p == l.lvl) args2) acc) ->
+          Just
+            ( NeutralExpr
+                ( Abs (args1 <> args2)
+                    (foldr (\l b -> NeutralExpr (Let l.id l.lvl l.val b)) inner acc)
+                )
+            )
+    NeutralExpr (Let id lvl val rest) | rem > 0 && isCheapDictProj val ->
+      peel (rem - 1) (Array.snoc acc { id, lvl, val }) rest
+    _ -> Nothing
+
+isCheapDictProj :: NeutralExpr -> Boolean
+isCheapDictProj (NeutralExpr syn) = case syn of
+  Accessor (NeutralExpr (Local _ _)) (GetProp _) -> true
+  App (NeutralExpr (Accessor base (GetProp p))) args
+    | isSuperProp p, isUnitArg (NonEmptyArray.toArray args) -> isBase base
+  UncurriedApp (NeutralExpr (Accessor base (GetProp p))) args
+    | isSuperProp p, Array.null args || isUnitArg args -> isBase base
+  _ -> false
+  where
+  isBase (NeutralExpr (Local _ _)) = true
+  isBase e = isCheapDictProj e
+  isUnitArg [ NeutralExpr PrimUndefined ] = true
+  isUnitArg [ NeutralExpr (Var (Qualified (Just (ModuleName "Data.Unit")) (Ident "unit"))) ] = true
+  isUnitArg _ = false
+  isSuperProp p = case SCU.charAt 0 p, SCU.charAt (SCU.length p - 1) p of
+    Just c0, Just c1 -> SCU.length p >= 2 && c0 >= 'A' && c0 <= 'Z' && c1 >= '0' && c1 <= '9'
+    _, _ -> false

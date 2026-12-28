@@ -23,6 +23,7 @@ import Data.Tuple (Tuple(..))
 import Purjs.Budget as Budget
 import Purjs.TastPass.Common.NeutralExpr (bounded, collectFlatApps, local, peel)
 import Purjs.TastPass.Common.Scope (freeLevels)
+import Purjs.TastPass.StaticSpec.AlphaKey (alphaExprKey)
 import Purjs.TastPass.StaticSpec.Support
   ( ParamStage(..)
   , StagedFn
@@ -133,6 +134,8 @@ cacheKey (Qualified mbMod fIdent) pairs =
         Just (show idx <> ":" <> unwrap m <> "." <> unwrap d <> "." <> p)
       _ | Just ordName <- matchPrimOrdApp arg ->
         Just (show idx <> ":ord:" <> ordName)
+      _ | Set.isEmpty (freeLevels arg) && bounded Budget.inputNodes arg ->
+        map (\k -> show idx <> ":expr:" <> k) (alphaExprKey arg)
       _ -> Nothing
   in
     map (\ps -> modPrefix <> unwrap fIdent <> "|" <> A.intercalate "," ps) (traverse part pairs)

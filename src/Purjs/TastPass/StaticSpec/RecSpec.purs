@@ -7,6 +7,7 @@ module Purjs.TastPass.StaticSpec.RecSpec
   ( collectCrossRecCandidates
   , specializeModule
   , specializeModulePrepared
+  , specializeModulePreparedWithCache
   ) where
 
 import Prelude
@@ -47,6 +48,7 @@ type SpecState =
   , privateNames :: Set Ident
   , count :: Int
   , cache :: Map String Ident
+  , declared :: Set Ident
   , changed :: Boolean
   }
 
@@ -64,10 +66,22 @@ specializeModulePrepared
   -> { result :: Result, changed :: Boolean }
 specializeModulePrepared dicts crossRecCands mod =
   let
+    res = specializeModulePreparedWithCache dicts crossRecCands Map.empty mod
+  in
+    { result: res.result, changed: res.changed }
+
+specializeModulePreparedWithCache
+  :: StaticDicts
+  -> Map (Qualified Ident) RecCandidate
+  -> Map String Ident
+  -> BackendModule
+  -> { result :: Result, cache :: Map String Ident, changed :: Boolean }
+specializeModulePreparedWithCache dicts crossRecCands initCache mod =
+  let
     recCands = Map.union (collectLocalRecCandidates mod) crossRecCands
   in
     if Map.isEmpty recCands then
-      { result: { module_: mod, privateNames: Set.empty }, changed: false }
+      { result: { module_: mod, privateNames: Set.empty }, cache: initCache, changed: false }
     else
       let
         prefix = freshPrefixFor "__purjs_spec_" mod
@@ -75,7 +89,8 @@ specializeModulePrepared dicts crossRecCands mod =
           { workers: []
           , privateNames: Set.empty
           , count: 0
-          , cache: Map.empty
+          , cache: initCache
+          , declared: Set.empty
           , changed: false
           }
         Tuple rewrittenChunks st1 = runState
@@ -86,6 +101,7 @@ specializeModulePrepared dicts crossRecCands mod =
             { module_: mod { bindings = A.concat rewrittenChunks }
             , privateNames: st1.privateNames
             }
+        , cache: st1.cache
         , changed: st1.changed
         }
 
@@ -125,6 +141,8 @@ rewriteGroup modName prefix dicts recCands g = do
   bs <- traverse (rewriteBinding modName prefix dicts recCands ownNames) g.bindings
   after <- get
   let newWorkers = A.drop (A.length before.workers) after.workers
+  let groupIdents = Set.fromFoldable (map (\(Tuple i _) -> i) g.bindings)
+  modify_ \s -> s { declared = Set.union s.declared groupIdents }
   pure (newWorkers <> [ g { bindings = bs } ])
 
 rewriteBinding
@@ -194,7 +212,12 @@ trySpecializeCall modName prefix dicts cand args origHead =
     else do
       st <- get
       let mbKey = cacheKey origQual specPairs
-      case mbKey >>= (\key -> Map.lookup key st.cache) of
+      let
+        mbExisting = do
+          key <- mbKey
+          w <- Map.lookup key st.cache
+          if Set.member w st.declared then Just w else Nothing
+      case mbExisting of
         Just existingWorker -> do
           modify_ \s -> s { changed = true }
           pure (callWorker cand.isUncurried modName existingWorker keptIndices k args)
@@ -211,6 +234,7 @@ trySpecializeCall modName prefix dicts cand args origHead =
               , cache = case mbKey of
                   Just key -> Map.insert key workerIdent s.cache
                   Nothing -> s.cache
+              , declared = Set.insert workerIdent s.declared
               , changed = true
               }
             pure (callWorker cand.isUncurried modName workerIdent keptIndices k args)
