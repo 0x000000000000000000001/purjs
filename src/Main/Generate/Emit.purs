@@ -20,7 +20,7 @@ import Main.Options (Options)
 import Purjs.Build.CacheBin as Bin
 import Purjs.Build.CacheWire (EncodedImplSection, ReadArity, ReadOwnerHash)
 import Purjs.Build.CacheWire.IntSafe (IntSafeWire)
-import Purjs.Build.FileEmission (mkdirAndWriteIfChanged)
+import Purjs.Build.FileEmission (mkdirAndWriteIfChanged, removeFileIfExists)
 import Purjs.Build.ModuleCache as ModuleCache
 import Purjs.Build.Profile as Profile
 import Purjs.CodeGen.Convert (CtorMetaMap, FnArityMap)
@@ -179,7 +179,10 @@ emitSharedOutputs profile options targetMains emitModular emitBundle outcomes = 
     let w f c = mkdirAndWriteIfChanged outDir (joinPath outDir f) c
     w "package.json" "{\"type\":\"module\"}\n"
     unless options.devMode $ w ".purjs-dev-stamp" "release\n"
-    unless (Set.isEmpty allHelpers) $ w RN.runtimeModuleFile (printRuntime allHelpers)
+    if Set.isEmpty allHelpers then
+      removeFileIfExists (joinPath outDir RN.runtimeModuleFile)
+    else
+      w RN.runtimeModuleFile (printRuntime allHelpers)
     for_ targetMains \mn ->
       mkdirAndWriteIfChanged (joinPath outDir mn) (joinPath (joinPath outDir mn) "main.mjs")
         (printEntrypoint mn)

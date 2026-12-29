@@ -873,10 +873,12 @@ test('verified-only charAt+toCharCode fusion preserves opaque records and patche
     assert.equal(bundleOut, devOut);
 
     const relJs = fs.readFileSync(path.join(tmp, 'out-rel/Main/index.js'), 'utf8');
-    // Opaque record callers must retain `.charAt(...).charCodeAt(0)` and never fuse to `box.charCodeAt`.
-    assert.match(relJs, /readCharDirect\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
-    assert.match(relJs, /readCharTemp\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
-    assert.match(relJs, /readCharDual\$u = \(box, i\) => box\.charAt\(i\)\.charCodeAt\(0\);/);
+    // Opaque record callers must retain `.charAt(...).charCodeAt(0)` and never fuse to `.charCodeAt`.
+    assert.match(relJs, /b1\.charAt\(idx\)\.charCodeAt\(0\)/);
+    assert.match(relJs, /b1\.charAt\(idx \+ 1 \| 0\)\.charCodeAt\(0\)/);
+    assert.match(relJs, /b2\.charAt\(idx\)\.charCodeAt\(0\)/);
+    assert.match(relJs, /b2\.charAt\(idx \+ 1 \| 0\)\.charCodeAt\(0\)/);
+    assert.doesNotMatch(relJs, /\b(?:box|b1|b2)\.charCodeAt\(/);
     // Verified Data.String.CodeUnits.charAt + Data.Enum.toCharCode still fuses directly.
     const verifiedMatch = relJs.match(/const verifiedCode\$u = [\s\S]*?\n\};/);
     assert.ok(verifiedMatch, 'verifiedCode$u should be emitted');

@@ -125,3 +125,51 @@ pub fn Purjs_Build_FileEmission_writeModuleFilesDirect(
         Value::Unit
     })))
 }
+
+pub fn Purjs_Build_FileEmission_removeFileIfExists(
+    file_path: purust_core::PursString,
+) -> Value {
+    Value::Func1(purust_core::Func1::Shared(Arc::new(move |_| {
+        let path_s = purust_core::purust_string_to_utf8_cow(file_path.as_str());
+        if let Err(e) = std::fs::remove_file(path_s.as_ref()) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                panic!("removeFileIfExists failed: {e}");
+            }
+        }
+        Value::Unit
+    })))
+}
+
+pub fn Purjs_Build_FileEmission_pruneStaleModuleDir(dir: purust_core::PursString) -> Value {
+    Value::Func1(purust_core::Func1::Shared(Arc::new(move |_| {
+        let dir_s = purust_core::purust_string_to_utf8_cow(dir.as_str());
+        if !std::path::Path::new(dir_s.as_ref()).is_dir() {
+            if let Some(cache) = CREATED_DIRS.get() {
+                cache.lock().unwrap().remove(dir_s.as_ref());
+            }
+            return Value::Unit;
+        }
+        for f in [
+            "index.js",
+            "index.js.map",
+            "foreign.js",
+            "main.mjs",
+            "main.bundle.mjs",
+        ] {
+            let mut p = String::with_capacity(dir_s.len() + 1 + f.len());
+            p.push_str(dir_s.as_ref());
+            p.push('/');
+            p.push_str(f);
+            if let Err(e) = std::fs::remove_file(&p) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    panic!("pruneStaleModuleDir remove_file failed: {e}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(dir_s.as_ref());
+        if let Some(cache) = CREATED_DIRS.get() {
+            cache.lock().unwrap().remove(dir_s.as_ref());
+        }
+        Value::Unit
+    })))
+}

@@ -7,8 +7,10 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..))
+import Data.List (List)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, isJust)
+import Data.Newtype (unwrap)
 import Data.Set as Set
 import Data.String as String
 import Data.Tuple (Tuple(..))
@@ -34,6 +36,7 @@ import Purjs.Analysis.PurlogDemand
   , isPurlogDisabledEnv
   , pruneModuleWithDemand
   )
+import Purjs.Build.FileEmission (syncEmittedModules)
 import Purjs.Build.Metrics as Metrics
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
@@ -44,8 +47,8 @@ import Purjs.Foreign.JsFiles (extractForeignModuleRefs, resolveForeignJs)
 import Purjs.Foreign.PureFfi (extractPureFfiRules, hashPureFfiRules)
 import Purjs.Frontend.MuHost.Dag as MuDag
 import Purjs.Frontend.Scope (DaemonWarmState)
-import PureScript.Backend.Optimizer.CoreFn (ModuleName(..))
-import Purlog.Demand (emptyDemand)
+import PureScript.Backend.Optimizer.CoreFn (Ann, Module(..), ModuleName(..))
+import Purlog.Demand (DemandResult, ModuleFacts, emptyDemand)
 
 type Toolchain =
   { purjsVersion :: String
@@ -188,20 +191,12 @@ compile mbWarmRef profile options = do
       case _ of
         Left errs -> throwError (error (String.joinWith "\n" errs))
         Right m -> pure m
-  noPurlog <- liftEffect isPurlogDisabledEnv
   let
     extraForeignDeps = collectExtraForeignDeps allForeignMap
     selectedModules = Selection.selectModules extraForeignDeps targetMains loaded.modules
-    usePurlog = not options.devMode && isJust options.mainModule && Array.length targetMains == 1
-      && not noPurlog
-  purlogDemand <-
-    if usePurlog then liftEffect $ Profile.measurePure profile "purlog" "" \_ ->
-      computeJsDemand options.mainModule (Array.fromFoldable selectedModules) loaded.demandFacts
-        allForeignMap
-    else pure emptyDemand
-  when (purlogDemand.enabled && (options.verbose || options.profileBuild))
-    $ liftEffect
-    $ Console.error (formatDemandStats purlogDemand)
+  purlogDemand <- liftEffect $ computeReleaseDemand profile options targetMains selectedModules
+    loaded.demandFacts
+    allForeignMap
   let
     activeModules = applyDemandToModules purlogDemand selectedModules
     activeDigests = applyDemandToDigests purlogDemand loaded.digests
@@ -233,6 +228,38 @@ compile mbWarmRef profile options = do
     , materializeAll: activeMaterializeAll
     , modules: activeModules
     }
+  liftEffect $ syncReleaseEmittedModules options activeModules selectedModules
+
+computeReleaseDemand
+  :: Profile.Profile
+  -> Options
+  -> Array String
+  -> List (Module Ann)
+  -> Map.Map String ModuleFacts
+  -> Map.Map ModuleName String
+  -> Effect DemandResult
+computeReleaseDemand profile options targetMains selectedModules demandFacts allForeignMap = do
+  noPurlog <- isPurlogDisabledEnv
+  let
+    usePurlog = not options.devMode && isJust options.mainModule && Array.length targetMains == 1
+      && not noPurlog
+  demand <-
+    if usePurlog then Profile.measurePure profile "purlog" "" \_ ->
+      computeJsDemand options.mainModule (Array.fromFoldable selectedModules) demandFacts
+        allForeignMap
+    else pure emptyDemand
+  when (demand.enabled && (options.verbose || options.profileBuild)) $
+    Console.error (formatDemandStats demand)
+  pure demand
+
+syncReleaseEmittedModules
+  :: Options -> List (Module Ann) -> List (Module Ann) -> Effect Unit
+syncReleaseEmittedModules options activeModules selectedModules =
+  when (options.emission /= Options.EmitBundleOnly) do
+    let
+      activeNames = map (\(Module m) -> unwrap m.name) (Array.fromFoldable activeModules)
+      selectedNames = map (\(Module m) -> unwrap m.name) (Array.fromFoldable selectedModules)
+    syncEmittedModules options.outputDir (isJust options.mainModule) activeNames selectedNames
 
 collectExtraForeignDeps :: Map.Map ModuleName String -> Map.Map String (Array String)
 collectExtraForeignDeps allForeignMap = Array.foldl

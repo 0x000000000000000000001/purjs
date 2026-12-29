@@ -15,6 +15,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Foldable (foldl)
+import Data.FoldableWithIndex (foldlWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
@@ -218,17 +219,13 @@ collectLiveHelpers shaken = foldl stepBlock Set.empty
     let
       kept = fromMaybe Set.empty (Map.lookup (modNameStr b.name) shaken.liveStmts)
     in
-      ( foldl
-          ( \s st ->
-              { ix: s.ix + 1
-              , h:
-                  if Set.member s.ix kept then foldl (flip Set.insert) s.h st.runtimeHelpers
-                  else s.h
-              }
-          )
-          { ix: 0, h: acc }
-          b.stmts
-      ).h
+      foldlWithIndex
+        ( \ix h st ->
+            if Set.member ix kept then foldl (flip Set.insert) h st.runtimeHelpers
+            else h
+        )
+        acc
+        b.stmts
 
 renderShakenBlock :: ShakeState -> BundleBlock -> String
 renderShakenBlock shaken b =

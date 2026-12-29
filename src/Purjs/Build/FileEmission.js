@@ -26,3 +26,35 @@ export const writeModuleFilesDirect =
     fs.writeFileSync(`${dir}/index.js`, indexCode, 'utf8');
     if (hasMap) fs.writeFileSync(`${dir}/index.js.map`, mapCode, 'utf8');
   };
+
+export const removeFileIfExists = (filePath) => () => {
+  try {
+    fs.unlinkSync(filePath);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') throw err;
+  }
+};
+
+export const pruneStaleModuleDir = (dir) => () => {
+  if (!fs.existsSync(dir)) return;
+  for (const f of ['index.js', 'index.js.map', 'foreign.js', 'main.mjs', 'main.bundle.mjs']) {
+    try {
+      fs.unlinkSync(`${dir}/${f}`);
+    } catch (err) {
+      if (err && err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+    }
+  }
+  try {
+    fs.rmdirSync(dir);
+  } catch (err) {
+    if (
+      err &&
+      err.code !== 'ENOENT' &&
+      err.code !== 'ENOTEMPTY' &&
+      err.code !== 'EEXIST' &&
+      err.code !== 'ENOTDIR'
+    ) {
+      throw err;
+    }
+  }
+};

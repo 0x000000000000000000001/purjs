@@ -29,7 +29,12 @@ import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
 import Main.Options (EmissionMode(..), Options)
 import Mu.Api as Mu
-import Purjs.Build.FileEmission (mkdirAndWriteIfChanged, writeFileDirect, writeModuleFilesDirect)
+import Purjs.Build.FileEmission
+  ( mkdirAndWriteIfChanged
+  , removeFileIfExists
+  , writeFileDirect
+  , writeModuleFilesDirect
+  )
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
 import Purjs.CodeGen.DevDirect (codegenMuModuleWithContract)
@@ -261,7 +266,9 @@ emitDevSharedOutputs
   when emitModular do
     writeOut outDir (joinPath outDir "package.json") "{\"type\":\"module\"}\n"
     if fullRebuild then
-      unless (Set.isEmpty allHelpers) $
+      if Set.isEmpty allHelpers then
+        removeFileIfExists (joinPath outDir RN.runtimeModuleFile)
+      else
         writeOut outDir (joinPath outDir RN.runtimeModuleFile) (printRuntime allHelpers)
     else
       unless (Set.isEmpty allHelpers) do

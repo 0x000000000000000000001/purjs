@@ -195,43 +195,7 @@ test('Wave 3d passes (CtorRewrap, deep EitherUnbox, EtaLift, Show record spec, T
       ].join('\n'),
     );
 
-    const outDir = path.join(tmp, 'out');
-    execFileSync(
-      process.execPath,
-      [PURJS_JS, '--spago', '--no-cache', '--main', 'Main', '--output', outDir],
-      { cwd: tmp, stdio: 'pipe' },
-    );
-
-    const mainJs = fs.readFileSync(path.join(outDir, 'Main/index.js'), 'utf8');
-    // Verify Show record dictionary chain was specialized away
-    assert.ok(
-      !mainJs.includes('showRecordFieldsCons'),
-      'expected Data.Show.showRecordFieldsCons to be specialized away for closed record',
-    );
-    // Verify EtaLift lifted evalOp to 3-arg uncurried function (limit, op, state)
-    assert.match(
-      mainJs,
-      /const evalOp\$u = \([^,]+, [^,]+, [^,)]+\) =>/,
-      'expected EtaLift to lift evalOp to 3-arg uncurried form',
-    );
-    // Verify deep EitherUnbox generated $r companions for curried callback factory
-    assert.match(
-      mainJs,
-      /const decodeLeaf\$u\$r =/,
-      'expected EitherUnbox $r companion for decodeLeaf',
-    );
-    assert.match(
-      mainJs,
-      /const decodeTree\$u\$r =/,
-      'expected EitherUnbox $r companion for decodeTree',
-    );
-
-    const stdout = execFileSync(process.execPath, [path.join(outDir, 'Main/main.mjs')], {
-      cwd: tmp,
-      encoding: 'utf8',
-    }).trim();
-    const lines = stdout.split('\n');
-    assert.deepEqual(lines, [
+    const expectedLines = [
       'rewrap:1,true',
       'nested:(Just (Left "err")),(Just (Right "ok"))',
       'treeOk:(Right [13,14])',
@@ -242,6 +206,74 @@ test('Wave 3d passes (CtorRewrap, deep EitherUnbox, EtaLift, Show record spec, T
       'lazy:7,rec:55',
       'show:{ a: 42, b: 0.0, c: "hi", d: true, e: "T" }',
       'showNan:{ a: -1, b: NaN, c: "", d: false, e: "N" }|{ a: 0, b: Infinity, c: "x", d: true, e: "I" }',
-    ]);
+    ];
+
+    // Library-mode build (without --main) keeps exported helpers (runFactoryDemo,
+    // runWithFactory, decodeLeaf) alive so deep EitherUnbox on curried callback
+    // factories is directly verified alongside EtaLift and Show specialization.
+    const libOutDir = path.join(tmp, 'out-lib');
+    execFileSync(process.execPath, [PURJS_JS, '--spago', '--no-cache', '--output', libOutDir], {
+      cwd: tmp,
+      stdio: 'pipe',
+    });
+
+    const libMainJs = fs.readFileSync(path.join(libOutDir, 'Main/index.js'), 'utf8');
+    // Verify Show record dictionary chain was specialized away
+    assert.ok(
+      !libMainJs.includes('showRecordFieldsCons'),
+      'expected Data.Show.showRecordFieldsCons to be specialized away for closed record',
+    );
+    // Verify EtaLift lifted evalOp to 3-arg uncurried function (limit, op, state)
+    assert.match(
+      libMainJs,
+      /const evalOp\$u = \([^,]+, [^,]+, [^,)]+\) =>/,
+      'expected EtaLift to lift evalOp to 3-arg uncurried form',
+    );
+    // Verify deep EitherUnbox generated $r companions for curried callback factory
+    assert.match(
+      libMainJs,
+      /const decodeLeaf\$u\$r =/,
+      'expected EitherUnbox $r companion for decodeLeaf',
+    );
+    assert.match(
+      libMainJs,
+      /const decodeTree\$u\$r =/,
+      'expected EitherUnbox $r companion for decodeTree',
+    );
+
+    const libStdout = execFileSync(process.execPath, [path.join(libOutDir, 'Main/main.mjs')], {
+      cwd: tmp,
+      encoding: 'utf8',
+    }).trim();
+    assert.deepEqual(libStdout.split('\n'), expectedLines);
+
+    // Whole-program --main build (with Purlog.Demand) must preserve identical
+    // runtime semantics and key codegen specializations.
+    const mainOutDir = path.join(tmp, 'out-main');
+    execFileSync(
+      process.execPath,
+      [PURJS_JS, '--spago', '--no-cache', '--main', 'Main', '--output', mainOutDir],
+      { cwd: tmp, stdio: 'pipe' },
+    );
+    const mainJs = fs.readFileSync(path.join(mainOutDir, 'Main/index.js'), 'utf8');
+    assert.ok(
+      !mainJs.includes('showRecordFieldsCons'),
+      'expected Data.Show.showRecordFieldsCons to be specialized away with --main',
+    );
+    assert.match(
+      mainJs,
+      /const evalOp\$u = \([^,]+, [^,]+, [^,)]+\) =>/,
+      'expected EtaLift to lift evalOp to 3-arg uncurried form with --main',
+    );
+    assert.match(
+      mainJs,
+      /const decodeTree\$u\$r =/,
+      'expected EitherUnbox $r companion for decodeTree with --main',
+    );
+    const mainStdout = execFileSync(process.execPath, [path.join(mainOutDir, 'Main/main.mjs')], {
+      cwd: tmp,
+      encoding: 'utf8',
+    }).trim();
+    assert.deepEqual(mainStdout.split('\n'), expectedLines);
   });
 });

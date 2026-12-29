@@ -39,6 +39,7 @@ import Main.Generate.DevStream
   )
 import Main.Options (EmissionMode(..), Options)
 import Mu.Api as Mu
+import Purjs.Build.FileEmission (syncEmittedModules)
 import Purjs.Build.Metrics as Metrics
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
@@ -173,6 +174,8 @@ emitDevBuild profile options jobs foreignCache streamed front = do
                 targetMains
                 streamed.runtimeHelpers
                 outcomes
+              when emitModular $
+                syncEmittedModules options.outputDir (isJust options.mainModule) selectedKeys []
               pure (Right unit)
 
 resolveTargetMains
