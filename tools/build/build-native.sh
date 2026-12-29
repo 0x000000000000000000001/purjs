@@ -17,6 +17,7 @@ if [[ -z "${PURJS_MU_DIR:-}" && -d "$HTDOCS/mu-purjs" ]]; then
 else
   MU_DIR="${PURJS_MU_DIR:-$HTDOCS/mu}"
 fi
+PURLOG_DIR="${PURJS_PURLOG_DIR:-$HTDOCS/purlog}"
 LIB_ROOT="${PURUST_LIBRARY_ROOT:-$HTDOCS/purust}"
 SPAGO_CACHE="${PURJS_SPAGO_CACHE:-$ROOT/.spago}"
 WORK="${PURJS_NATIVE_WORK:-/tmp/purjs-rust-native-build}"
@@ -138,6 +139,10 @@ cp "$ROOT/Cargo.toml" "$WORK/Cargo.toml"
   echo "      path: \"$PBO_DIR\""
   echo "    mu:"
   echo "      path: \"$MU_DIR\""
+  if [[ -d "$PURLOG_DIR" ]]; then
+    echo "    purlog:"
+    echo "      path: \"$PURLOG_DIR\""
+  fi
   for d in "$LIB_ROOT"/purust-*; do
     if [[ -d "$d" && -f "$d/spago.yaml" ]]; then
       base="$(basename "$d")"

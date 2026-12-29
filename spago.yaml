@@ -25,6 +25,7 @@ package:
     - parallel
     - partial
     - prelude
+    - purlog
     - refs
     - strings
     - tuples
@@ -40,3 +41,5 @@ workspace:
       path: '../purescript-backend-optimizer-purjs'
     mu:
       path: '../mu-purjs'
+    purlog:
+      path: '../purlog'

@@ -31,10 +31,12 @@ import Purjs.Build.Profile as Profile
 import PureScript.Backend.Optimizer.CoreFn (Ann, Module(..))
 import PureScript.Backend.Optimizer.CoreFn.Json.Text (parseModule)
 import PureScript.Backend.Optimizer.CoreFn.Sort (sortModules)
+import Purlog.Demand (ModuleFacts)
 
 type LoadedInputs =
   { modules :: List (Module Ann)
   , digests :: Map String String
+  , demandFacts :: Map String ModuleFacts
   , cacheable :: Boolean
   , prepareFresh :: Module Ann -> Aff (Module Ann)
   , materializeAll :: List (Module Ann) -> Aff (List (Module Ann))
@@ -100,6 +102,7 @@ loadCoreFnInputs profile _jobs outputDir = do
   pure
     { modules
     , digests
+    , demandFacts: Map.empty
     , cacheable: all _.valid results && Map.size digests == Array.length captured
     , prepareFresh: pure
     , materializeAll: pure

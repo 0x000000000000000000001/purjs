@@ -283,7 +283,7 @@ fuseModule mod builders =
       (traverse stepGroup mod.bindings)
       { fuel: Budget.stateFuel, workers: Set.empty, guards: Set.empty }
   in
-    if Set.isEmpty selected.workers then unchanged mod
+    if Set.size selected.workers == 0 then unchanged mod
     else
       { module_: mod { bindings = A.concat groupChunks }
       , privateNames:

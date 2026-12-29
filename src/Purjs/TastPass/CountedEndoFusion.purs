@@ -26,6 +26,7 @@ import Purjs.TastPass.Common.NeutralExpr
   , bounded
   , hasType
   , int
+  , local
   , peel
   , require
   , scalarInput
@@ -42,7 +43,14 @@ import Purjs.TastPass.CountedEndoFusion.Discover
   , sameModuleVar
   )
 import Purjs.TastPass.CountedEndoFusion.Emit (CountExpr(..), maxSafeInput) as Emit
-import Purjs.TastPass.CountedEndoFusion.Emit (CountExpr, makeGuard, maxSafeInput, unary)
+import Purjs.TastPass.CountedEndoFusion.Emit
+  ( CountExpr(..)
+  , GuardFallback(..)
+  , makeGuard
+  , maxSafeInput
+  , mkMul
+  , unary
+  )
 import Purjs.TastPass.Protocol (Result, privateName, smallModule, unchanged)
 import PureScript.Backend.Optimizer.Convert (BackendBindingGroup, BackendModule)
 import PureScript.Backend.Optimizer.CoreFn (ExprType(..), Ident(..), Literal(..), Qualified(..))
@@ -78,7 +86,7 @@ pureEndoBody expr = do
 type Site =
   { workerName :: Ident
   , guardName :: Ident
-  , origProd :: Ident
+  , fallback :: GuardFallback
   , countExpr :: CountExpr
   , maxN :: Int
   , stepBody :: NeutralExpr
@@ -99,7 +107,7 @@ scan ctx wPrefix gPrefix producers available expr@(NeutralExpr syntax) = do
   if st.fuel <= 0 then pure expr
   else do
     modify_ (\s -> s { fuel = s.fuel - 1 })
-    case matchSite ctx producers available expr of
+    case matchAnySite ctx producers available expr of
       Just m | A.length st.sites < Budget.workerLimit -> do
         let
           idx = st.nextSite
@@ -108,7 +116,7 @@ scan ctx wPrefix gPrefix producers available expr@(NeutralExpr syntax) = do
           site =
             { workerName: wName
             , guardName: gName
-            , origProd: m.prodName
+            , fallback: m.fallback
             , countExpr: m.countExpr
             , maxN: m.maxN
             , stepBody: m.stepBody
@@ -124,19 +132,28 @@ scan ctx wPrefix gPrefix producers available expr@(NeutralExpr syntax) = do
           )
       _ -> descendLocals (scan ctx wPrefix gPrefix producers) available syntax
 
+type MatchedSite =
+  { fallback :: GuardFallback
+  , countExpr :: CountExpr
+  , maxN :: Int
+  , count :: NeutralExpr
+  , seed :: NeutralExpr
+  , stepBody :: NeutralExpr
+  }
+
+matchAnySite
+  :: Context -> Map Ident CountExpr -> Locals -> NeutralExpr -> Maybe MatchedSite
+matchAnySite ctx producers available expr =
+  case matchSite ctx producers available expr of
+    Just m -> Just m
+    Nothing -> matchInlinedComposeSite ctx producers available expr
+
 matchSite
   :: Context
   -> Map Ident CountExpr
   -> Locals
   -> NeutralExpr
-  -> Maybe
-       { prodName :: Ident
-       , countExpr :: CountExpr
-       , maxN :: Int
-       , count :: NeutralExpr
-       , seed :: NeutralExpr
-       , stepBody :: NeutralExpr
-       }
+  -> Maybe MatchedSite
 matchSite ctx producers available expr = do
   require (hasType Int expr)
   c <- callArgs expr
@@ -148,7 +165,119 @@ matchSite ctx producers available expr = do
     [ count, cbExpr, seed ] -> do
       require (scalarInput available count && scalarInput available seed)
       stepBody <- pureEndoBody cbExpr
-      pure { prodName, countExpr, maxN, count, seed, stepBody }
+      pure
+        { fallback: FallbackProd (Qualified (Just ctx.name) prodName)
+        , countExpr
+        , maxN
+        , count
+        , seed
+        , stepBody
+        }
+    _ -> Nothing
+
+-- | Recognize inlined single-use self/binary endofunction compositions such as
+-- | `let c = fromInt n in c (c f) seed` (or where PBO expanded the outer `c`
+-- | into `fromInt n (c f) seed`).
+matchInlinedComposeSite
+  :: Context -> Map Ident CountExpr -> Locals -> NeutralExpr -> Maybe MatchedSite
+matchInlinedComposeSite ctx producers available expr = do
+  require (hasType Int expr)
+  case peel expr of
+    Let _ lLvl lRhs rest -> do
+      l <- matchProdApp1 ctx producers available lRhs
+      case peel rest of
+        Let _ rLvl rRhs inner -> do
+          r <- matchProdApp1 ctx producers available rRhs
+          require (sameScalar l.count r.count)
+          let p1 = Qualified (Just ctx.name) l.prodName
+          let p2 = Qualified (Just ctx.name) r.prodName
+          matchComposeBody ctx available lLvl rLvl l r (FallbackBinMul p1 p2) (FallbackBinAdd p1 p2)
+            inner
+        _ -> do
+          let p = Qualified (Just ctx.name) l.prodName
+          matchComposeBody ctx available lLvl lLvl l l (FallbackSelfMul p) (FallbackSelfAdd p) rest
+    _ -> Nothing
+
+type ProdApp1 = { prodName :: Ident, count :: NeutralExpr, countExpr :: CountExpr }
+
+matchProdApp1
+  :: Context -> Map Ident CountExpr -> Locals -> NeutralExpr -> Maybe ProdApp1
+matchProdApp1 ctx producers available expr = do
+  c <- callArgs expr
+  prodName <- sameModuleVar ctx c.fn
+  countExpr <- Map.lookup prodName producers
+  case c.args of
+    [ count ] -> require (scalarInput available count) *> pure { prodName, count, countExpr }
+    _ -> Nothing
+
+matchComposeBody
+  :: Context
+  -> Locals
+  -> Level
+  -> Level
+  -> ProdApp1
+  -> ProdApp1
+  -> GuardFallback
+  -> GuardFallback
+  -> NeutralExpr
+  -> Maybe MatchedSite
+matchComposeBody ctx available lLvl rLvl l r mulFb addFb body = do
+  outer <- matchChainApply2 ctx lLvl l.prodName l.count body
+  case matchChainApply1 ctx rLvl r.prodName r.count outer.arg0 of
+    Just cbExpr -> do
+      require (scalarInput available outer.arg1)
+      stepBody <- pureEndoBody cbExpr
+      let countExpr = mkMul l.countExpr r.countExpr
+      let maxN = maxSafeInput countExpr
+      require (maxN >= 0)
+      pure { fallback: mulFb, countExpr, maxN, count: l.count, seed: outer.arg1, stepBody }
+    Nothing -> do
+      inner <- matchChainApply2 ctx rLvl r.prodName r.count outer.arg1
+      require (scalarInput available inner.arg1)
+      stepBody <- pureEndoBody outer.arg0
+      stepBody2 <- pureEndoBody inner.arg0
+      require (sameStepBody stepBody stepBody2)
+      let countExpr = CAdd l.countExpr r.countExpr
+      let maxN = maxSafeInput countExpr
+      require (maxN >= 0)
+      pure { fallback: addFb, countExpr, maxN, count: l.count, seed: inner.arg1, stepBody }
+
+sameScalar :: NeutralExpr -> NeutralExpr -> Boolean
+sameScalar a b = case peel a, peel b of
+  Local _ l1, Local _ l2 -> l1 == l2
+  Lit (LitInt x), Lit (LitInt y) -> x == y
+  _, _ -> false
+
+sameStepBody :: NeutralExpr -> NeutralExpr -> Boolean
+sameStepBody a b = case peel a, peel b of
+  Local _ l1, Local _ l2 -> l1 == l2
+  Lit (LitInt x), Lit (LitInt y) -> x == y
+  PrimOp (Op2 (OpIntNum o1) x1 y1), PrimOp (Op2 (OpIntNum o2) x2 y2) ->
+    o1 == o2 && sameStepBody x1 x2 && sameStepBody y1 y2
+  _, _ -> false
+
+matchChainApply2
+  :: Context
+  -> Level
+  -> Ident
+  -> NeutralExpr
+  -> NeutralExpr
+  -> Maybe { arg0 :: NeutralExpr, arg1 :: NeutralExpr }
+matchChainApply2 ctx cLvl prodName count expr = do
+  c <- callArgs expr
+  case c.args of
+    [ a0, a1 ] | local cLvl c.fn -> Just { arg0: a0, arg1: a1 }
+    [ n', a0, a1 ]
+      | sameModuleVar ctx c.fn == Just prodName && sameScalar n' count ->
+          Just { arg0: a0, arg1: a1 }
+    _ -> Nothing
+
+matchChainApply1 :: Context -> Level -> Ident -> NeutralExpr -> NeutralExpr -> Maybe NeutralExpr
+matchChainApply1 ctx cLvl prodName count expr = do
+  c <- callArgs expr
+  case c.args of
+    [ a0 ] | local cLvl c.fn -> Just a0
+    [ n', a0 ] | sameModuleVar ctx c.fn == Just prodName && sameScalar n' count -> Just a0
     _ -> Nothing
 
 optimize :: BackendModule -> Result
@@ -178,7 +307,7 @@ emitModule mod ctx producers =
         , bindings:
             [ Tuple s.guardName
                 ( makeGuard
-                    (Qualified (Just mod.name) s.origProd)
+                    s.fallback
                     (Qualified (Just mod.name) s.workerName)
                     s.countExpr
                     s.maxN

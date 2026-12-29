@@ -2,6 +2,7 @@
 -- | emission for `Purjs.TastPass.CountedEndoFusion`.
 module Purjs.TastPass.CountedEndoFusion.Emit
   ( CountExpr(..)
+  , GuardFallback(..)
   , chain
   , makeGuard
   , maxSafeInput
@@ -119,14 +120,21 @@ emitCount nextLvl nExpr = go nextLvl
               )
           )
 
+data GuardFallback
+  = FallbackProd (Qualified Ident)
+  | FallbackSelfMul (Qualified Ident)
+  | FallbackSelfAdd (Qualified Ident)
+  | FallbackBinMul (Qualified Ident) (Qualified Ident)
+  | FallbackBinAdd (Qualified Ident) (Qualified Ident)
+
 makeGuard
-  :: Qualified Ident
+  :: GuardFallback
   -> Qualified Ident
   -> CountExpr
   -> Int
   -> NeutralExpr
   -> NeutralExpr
-makeGuard origProd worker countExpr maxN stepBody =
+makeGuard fb worker countExpr maxN stepBody =
   typed (Func [ Int, Int ] Int) $ NeutralExpr $ Abs
     ( NEA.cons' (Tuple (Just (Ident "depth")) (Level 0))
         [ Tuple (Just (Ident "seed")) (Level 1) ]
@@ -154,10 +162,69 @@ makeGuard origProd worker countExpr maxN stepBody =
     )
   fastCall = typed Int
     (NeutralExpr (App (NeutralExpr (Var worker)) (NEA.cons' totalCount [ seed ])))
-  step1 = typed chain (NeutralExpr (App (NeutralExpr (Var origProd)) (NEA.singleton depth)))
-  step2 = typed unary (NeutralExpr (App step1 (NEA.singleton cbExpr)))
-  fallback = typed Int (NeutralExpr (App step2 (NEA.singleton seed)))
+  fallback = buildFallback (nextLvl + 1) depth cbExpr seed fb
   body = typed Int (NeutralExpr (Branch (NEA.singleton (Pair inRange fastCall)) fallback))
+
+buildFallback :: Int -> NeutralExpr -> NeutralExpr -> NeutralExpr -> GuardFallback -> NeutralExpr
+buildFallback lvl depth cbExpr seed = case _ of
+  FallbackProd origProd ->
+    let
+      s1 = typed chain (NeutralExpr (App (NeutralExpr (Var origProd)) (NEA.singleton depth)))
+      s2 = typed unary (NeutralExpr (App s1 (NEA.singleton cbExpr)))
+    in
+      typed Int (NeutralExpr (App s2 (NEA.singleton seed)))
+  FallbackSelfMul p ->
+    let
+      cLvl = Level lvl
+      cRef = typed chain (NeutralExpr (Local (Just (Ident "c")) cLvl))
+      cDef = typed chain (NeutralExpr (App (NeutralExpr (Var p)) (NEA.singleton depth)))
+      inner = typed unary (NeutralExpr (App cRef (NEA.singleton cbExpr)))
+      call = typed Int (NeutralExpr (App cRef (NEA.cons' inner [ seed ])))
+    in
+      typed Int (NeutralExpr (Let (Just (Ident "c")) cLvl cDef call))
+  FallbackSelfAdd p ->
+    let
+      cLvl = Level lvl
+      cRef = typed chain (NeutralExpr (Local (Just (Ident "c")) cLvl))
+      cDef = typed chain (NeutralExpr (App (NeutralExpr (Var p)) (NEA.singleton depth)))
+      inner = typed Int (NeutralExpr (App cRef (NEA.cons' cbExpr [ seed ])))
+      call = typed Int (NeutralExpr (App cRef (NEA.cons' cbExpr [ inner ])))
+    in
+      typed Int (NeutralExpr (Let (Just (Ident "c")) cLvl cDef call))
+  FallbackBinMul p1 p2 ->
+    let
+      lLvl = Level lvl
+      rLvl = Level (lvl + 1)
+      lRef = typed chain (NeutralExpr (Local (Just (Ident "l")) lLvl))
+      rRef = typed chain (NeutralExpr (Local (Just (Ident "r")) rLvl))
+      lDef = typed chain (NeutralExpr (App (NeutralExpr (Var p1)) (NEA.singleton depth)))
+      rDef = typed chain (NeutralExpr (App (NeutralExpr (Var p2)) (NEA.singleton depth)))
+      inner = typed unary (NeutralExpr (App rRef (NEA.singleton cbExpr)))
+      call = typed Int (NeutralExpr (App lRef (NEA.cons' inner [ seed ])))
+    in
+      typed Int
+        ( NeutralExpr
+            ( Let (Just (Ident "l")) lLvl lDef
+                (typed Int (NeutralExpr (Let (Just (Ident "r")) rLvl rDef call)))
+            )
+        )
+  FallbackBinAdd p1 p2 ->
+    let
+      lLvl = Level lvl
+      rLvl = Level (lvl + 1)
+      lRef = typed chain (NeutralExpr (Local (Just (Ident "l")) lLvl))
+      rRef = typed chain (NeutralExpr (Local (Just (Ident "r")) rLvl))
+      lDef = typed chain (NeutralExpr (App (NeutralExpr (Var p1)) (NEA.singleton depth)))
+      rDef = typed chain (NeutralExpr (App (NeutralExpr (Var p2)) (NEA.singleton depth)))
+      inner = typed Int (NeutralExpr (App rRef (NEA.cons' cbExpr [ seed ])))
+      call = typed Int (NeutralExpr (App lRef (NEA.cons' cbExpr [ inner ])))
+    in
+      typed Int
+        ( NeutralExpr
+            ( Let (Just (Ident "l")) lLvl lDef
+                (typed Int (NeutralExpr (Let (Just (Ident "r")) rLvl rDef call)))
+            )
+        )
 
 rebindLevel :: Level -> Level -> NeutralExpr -> NeutralExpr
 rebindLevel old new (NeutralExpr syntax) = NeutralExpr case syntax of
