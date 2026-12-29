@@ -20,6 +20,10 @@
   <strong><a href="https://github.com/purescript/purescript"><code>purs</code></a> drop-in replacement · Zero GHC · Just JS</strong>
 </p>
 
+<p align="center">
+  <strong><a href="https://0x000000000000000000001.github.io/purescript.github.io/playground/?target=js">Try <code>purjs</code> in the interactive browser Playground &rarr;</a></strong>
+</p>
+
 ---
 
 `purjs` is an **autonomous native binary** (written in PureScript and compiled to Rust by [purust](https://github.com/0x000000000000000000001/purust)) embedding the [mu](https://github.com/0x000000000000000000001/mu) micro-compiler,
@@ -33,7 +37,7 @@ Targets **Linux amd64**, **Linux arm64**, and **macOS arm64**.
 
 ## Try it and delete it (no global install)
 
-Install in a temporary folder without touching `~/.local/bin` or your `PATH`:
+Just want to inspect and run the generated JavaScript first? [Try `purjs` live in your browser](https://0x000000000000000000001.github.io/purescript.github.io/playground/?target=js) (zero install, runs locally in a Web Worker). Or install in a temporary folder without touching `~/.local/bin` or your `PATH`:
 
 ```bash
 mkdir -p /tmp/purjs-try && cd /tmp/purjs-try
@@ -83,6 +87,8 @@ purjs --dev --daemon --main Main                                     # Fast dev 
 purjs --dev --watch --source-maps --main Main                        # Fast dev build + foreground watcher with Source Maps v3 (rebuilds on save)
 purjs --main Main --bundle-only && node output/Main/main.bundle.mjs  # Single-file self-contained bundle
 ```
+
+> **Note on `--dev`:** `--dev` trades runtime speed for fast compilation (using direct codegen and skipping PBO, TAST, and JS optimization passes), so **slower runtime performance is expected**. Omit `--dev` (release is the default) for production and runtime benchmarks.
 
 Keep your existing PureScript IDE/LSP setup (see [Editor and LSP](#editor-and-lsp)).
 
@@ -137,7 +143,7 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ### Runtime
 
-**Far faster** than `purs` JS, `purs-backend-es` (Arista), [Iris](https://github.com/purefunctor/purescript-iris), and **hand-written functional JS**, and **on par with hand-written imperative JS**.
+**Far faster** than `purs` JS, `purs-backend-es` (Arista), [Iris](https://github.com/purefunctor/purescript-iris), and **hand-written functional JS**, and **on par with hand-written imperative JS** (measured in default release mode; `--dev` skips optimization passes for fast iteration, so slower runtime is expected there).
 
 ![Runtime comparison across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime.svg?v=7496030d)
 
