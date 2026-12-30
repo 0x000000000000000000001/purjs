@@ -1,7 +1,8 @@
--- | Extract warning filters and extra package paths from spago.yaml.
+-- | Extract warning filters, package name, and extra package paths from spago.yaml.
 module Purjs.Frontend.SpagoYaml
   ( parseYamlCensorWarnings
   , parseYamlExtraPaths
+  , parseYamlPackageName
   ) where
 
 import Prelude
@@ -12,7 +13,7 @@ import Data.List (List(..))
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust)
 import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.String.Pattern (Pattern(..))
@@ -34,6 +35,44 @@ type ExtraState =
   , curPkg :: Maybe String
   , out :: Map String String
   }
+
+-- | Extract `package.name` from the root `spago.yaml`, if present.
+parseYamlPackageName :: String -> Maybe String
+parseYamlPackageName content =
+  ( foldl stepPkgName { pkgIndent: Nothing, childIndent: Nothing, found: Nothing }
+      (String.split (Pattern "\n") content)
+  ).found
+  where
+  stepPkgName st rawLine
+    | isJust st.found = st
+    | otherwise =
+        let
+          clean = stripInlineComment (stripCarriage rawLine)
+          trimmed = String.trim clean
+          indent = leadingSpaces clean
+        in
+          if trimmed == "" then st
+          else case st.pkgIndent of
+            Nothing -> case splitKeyValue trimmed of
+              Just { key: "package", value: "" } | indent == 0 ->
+                st { pkgIndent = Just 0 }
+              _ -> st
+            Just pi ->
+              if indent <= pi then
+                st { pkgIndent = Nothing, childIndent = Nothing }
+              else case splitKeyValue trimmed of
+                Nothing -> st
+                Just { key, value } ->
+                  let
+                    ci = fromMaybe indent st.childIndent
+                    st1 = st { childIndent = Just ci }
+                  in
+                    if indent == ci && key == "name" then
+                      let
+                        nm = unquoteYaml value
+                      in
+                        if nm /= "" then st1 { found = Just nm } else st1
+                    else st1
 
 -- | Extract `package.build.censorProjectWarnings` entries from `spago.yaml`.
 -- | Supports block lists, inline `[A, B]` lists, `"all"`, `"none"`, and `#` comments.

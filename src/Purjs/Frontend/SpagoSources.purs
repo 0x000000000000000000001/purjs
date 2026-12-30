@@ -25,7 +25,11 @@ import Purjs.Frontend.SpagoLock
   , collectTransitiveDeps
   , decodeLockFile
   )
-import Purjs.Frontend.SpagoYaml (parseYamlCensorWarnings, parseYamlExtraPaths)
+import Purjs.Frontend.SpagoYaml
+  ( parseYamlCensorWarnings
+  , parseYamlExtraPaths
+  , parseYamlPackageName
+  )
 
 type SpagoOptions =
   { includeTests :: Boolean
@@ -60,13 +64,14 @@ discoverSpagoProject opts = do
   yamlRes <- Host.readTextFile yamlPath
   let
     yamlExtraPaths = if yamlRes.ok then parseYamlExtraPaths yamlRes.value else Map.empty
+    yamlPackageName = if yamlRes.ok then parseYamlPackageName yamlRes.value else Nothing
     censorWarnings = if yamlRes.ok then parseYamlCensorWarnings yamlRes.value else []
 
   lockRes <- Host.readTextFile lockPath
   if not lockRes.ok then
     discoverYamlOnly opts wsDir prefix yamlRes.ok yamlExtraPaths censorWarnings
   else
-    discoverFromLock opts wsDir lockPath lockRes.value yamlExtraPaths censorWarnings
+    discoverFromLock opts wsDir lockPath lockRes.value yamlPackageName yamlExtraPaths censorWarnings
 
 discoverYamlOnly
   :: SpagoOptions
@@ -99,21 +104,27 @@ discoverFromLock
   -> String
   -> String
   -> String
+  -> Maybe String
   -> Map String String
   -> Array String
   -> Effect (Either String SpagoProject)
-discoverFromLock opts wsDir lockPath lockText yamlExtraPaths censorWarnings =
+discoverFromLock opts wsDir lockPath lockText yamlPackageName yamlExtraPaths censorWarnings =
   case decodeLockFile lockText of
     Left err -> pure (Left ("purjs: failed to parse " <> lockPath <> ": " <> err))
     Right lock -> do
       let
+        allWs = Object.toUnfoldable lock.workspacePackages :: Array (Tuple String WsPkg)
         selectedWs = case opts.packageName of
           Just name ->
             case Object.lookup name lock.workspacePackages of
               Just pkg -> [ Tuple name pkg ]
               Nothing -> []
-          Nothing ->
-            Object.toUnfoldable lock.workspacePackages :: Array (Tuple String WsPkg)
+          Nothing -> case yamlPackageName of
+            Just name ->
+              case Object.lookup name lock.workspacePackages of
+                Just pkg -> [ Tuple name pkg ]
+                Nothing -> allWs
+            Nothing -> allWs
       if Array.null selectedWs then
         pure (Left ("purjs: no matching workspace package found in " <> lockPath))
       else do

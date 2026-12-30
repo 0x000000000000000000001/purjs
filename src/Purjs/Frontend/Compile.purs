@@ -28,6 +28,7 @@ import Effect.Ref as Ref
 import Mu.Api as Mu
 import Purjs.Frontend.MuBridge (muModuleToCoreFn)
 import Purjs.Frontend.MuHost as Host
+import Purjs.Frontend.Path (dedupKeepLast)
 import Purjs.Frontend.Scope (FrontendConfig) as ReExport
 import Purjs.Frontend.Scope
   ( FrontendConfig
@@ -89,10 +90,13 @@ runMuFrontendLazy config = do
   res <- liftEffect (reportCompileResultEffect config runCtx.proj runCtx.muRes) >>= case _ of
     Left err -> throwError (error err)
     Right r -> pure r
-  targetEntries <- liftEffect (selectModuleEntries config res.moduleEntries)
+  targetEntries0 <- liftEffect (selectModuleEntries config res.moduleEntries)
   let
-    targetSet = Set.fromFoldable (map _.name targetEntries)
-    targetOrderedKeys = Array.filter (\k -> Set.member k targetSet) res.orderedKeys
+    entryByName = Map.fromFoldable (map (\e -> Tuple e.name e) targetEntries0)
+    targetEntries = Array.fromFoldable (Map.values entryByName)
+    targetSet = Map.keys entryByName
+    targetOrderedKeys =
+      dedupKeepLast (Array.filter (\k -> Set.member k targetSet) res.orderedKeys)
     targetCompiled = Array.filter (\m -> Set.member m.modKey targetSet) res.compiled
     compiledMap = mergeConvertedModules Map.empty targetCompiled
     reachablePaths = map _.path targetEntries

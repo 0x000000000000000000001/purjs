@@ -52,7 +52,7 @@ import Purjs.Foreign.JsFiles
 import Purjs.Frontend.DevCompile (DevFrontendResult, runMuFrontendDevDirect)
 import Purjs.Frontend.MuHost as Host
 import Purjs.Frontend.MuHost.Fs as HostFs
-import Purjs.Frontend.Path (joinPath)
+import Purjs.Frontend.Path (dedupKeepLast, joinPath)
 import Purjs.Frontend.Scope (DaemonWarmState)
 import PureScript.Backend.Optimizer.CoreFn (ModuleName(..))
 
@@ -135,22 +135,24 @@ emitDevBuild profile options jobs foreignCache streamed front = do
   let
     compiledMap0 = Map.fromFoldable (map (\m -> Tuple m.modKey m) front.compiled)
     entryByName = Map.fromFoldable (map (\e -> Tuple e.name e) front.moduleEntries)
-  eMains <- resolveTargetMains options front streamed compiledMap0 entryByName
+    uniqueEntries = Array.fromFoldable (Map.values entryByName)
+    orderedKeys = dedupKeepLast front.orderedKeys
+  eMains <- resolveTargetMains options orderedKeys front streamed compiledMap0 entryByName
   case eMains of
     Left err -> pure (Left err)
     Right { targetMains, extraCompiled } -> do
       let compiledMap1 = Map.union extraCompiled compiledMap0
       eForeign <- Profile.measureEffect profile "ffi" ""
-        ( resolveForeignsForDev options foreignCache streamed.emitted front.moduleEntries
+        ( resolveForeignsForDev options foreignCache streamed.emitted uniqueEntries
             compiledMap1
         )
       case eForeign of
         Left errs -> pure (Left (String.joinWith "\n" errs))
         Right foreignMap -> do
           let
-            selectedKeys = selectDevKeys options.mainModule targetMains front.moduleEntries
+            selectedKeys = selectDevKeys options.mainModule targetMains uniqueEntries
               foreignMap
-              front.orderedKeys
+              orderedKeys
             emitModular = options.emission /= EmitBundleOnly
             emitBundle = options.emission /= EmitModular
           ePlan <- planEmitKeys options emitModular emitBundle selectedKeys compiledMap1
@@ -180,6 +182,7 @@ emitDevBuild profile options jobs foreignCache streamed front = do
 
 resolveTargetMains
   :: Options
+  -> Array String
   -> DevFrontendResult
   -> DevStreamState
   -> Map String Mu.CompiledModuleMem
@@ -188,37 +191,38 @@ resolveTargetMains
        ( Either String
            { targetMains :: Array String, extraCompiled :: Map String Mu.CompiledModuleMem }
        )
-resolveTargetMains options front streamed compiledMap entryByName = case options.mainModule of
-  Just target ->
-    if not (Map.member target entryByName) then
-      pure (Left ("Module not found: " <> target))
-    else checkOneMain options front streamed compiledMap target >>= case _ of
-      Left err -> pure (Left err)
-      Right { hasMain, extra } ->
-        if hasMain then pure (Right { targetMains: [ target ], extraCompiled: extra })
-        else pure (Left ("Module " <> target <> " does not export `main`"))
-  Nothing ->
-    if not (Map.isEmpty front.interfaces) || not (Map.isEmpty compiledMap) then do
-      let
-        mains = Array.filter
-          ( \k ->
-              if Set.member k streamed.emitted then Set.member k streamed.mainExports
-              else case Map.lookup k compiledMap of
-                Just cm -> Array.elem "main" cm.coreModule.exports
-                Nothing -> case Map.lookup (String.split (Pattern ".") k) front.interfaces of
-                  Just iface -> Map.member "main" iface.values
-                  Nothing -> false
-          )
-          front.orderedKeys
-      pure (Right { targetMains: mains, extraCompiled: Map.empty })
-    else do
-      let paths = map (\k -> joinPath (joinPath options.outputDir k) "main.mjs") front.orderedKeys
-      stats <- HostFs.statFilesPar paths
-      let
-        mains = Array.mapMaybe
-          (\(Tuple k s) -> if s.exists then Just k else Nothing)
-          (Array.zip front.orderedKeys stats)
-      pure (Right { targetMains: mains, extraCompiled: Map.empty })
+resolveTargetMains options orderedKeys front streamed compiledMap entryByName =
+  case options.mainModule of
+    Just target ->
+      if not (Map.member target entryByName) then
+        pure (Left ("Module not found: " <> target))
+      else checkOneMain options front streamed compiledMap target >>= case _ of
+        Left err -> pure (Left err)
+        Right { hasMain, extra } ->
+          if hasMain then pure (Right { targetMains: [ target ], extraCompiled: extra })
+          else pure (Left ("Module " <> target <> " does not export `main`"))
+    Nothing ->
+      if not (Map.isEmpty front.interfaces) || not (Map.isEmpty compiledMap) then do
+        let
+          mains = Array.filter
+            ( \k ->
+                if Set.member k streamed.emitted then Set.member k streamed.mainExports
+                else case Map.lookup k compiledMap of
+                  Just cm -> Array.elem "main" cm.coreModule.exports
+                  Nothing -> case Map.lookup (String.split (Pattern ".") k) front.interfaces of
+                    Just iface -> Map.member "main" iface.values
+                    Nothing -> false
+            )
+            orderedKeys
+        pure (Right { targetMains: mains, extraCompiled: Map.empty })
+      else do
+        let paths = map (\k -> joinPath (joinPath options.outputDir k) "main.mjs") orderedKeys
+        stats <- HostFs.statFilesPar paths
+        let
+          mains = Array.mapMaybe
+            (\(Tuple k s) -> if s.exists then Just k else Nothing)
+            (Array.zip orderedKeys stats)
+        pure (Right { targetMains: mains, extraCompiled: Map.empty })
 
 checkOneMain
   :: Options
@@ -265,7 +269,7 @@ resolveForeignsForDev options foreignCache streamedEmitted entries compiledMap =
     | otherwise = case Map.lookup e.name compiledMap of
         Just cm ->
           if Array.null cm.coreModule.foreigns then Nothing
-          else Just { name: ModuleName e.name, path: e.path, required: true }
+          else Just { name: ModuleName e.name, path: cm.modulePath, required: true }
         Nothing ->
           Just { name: ModuleName e.name, path: e.path, required: false }
 

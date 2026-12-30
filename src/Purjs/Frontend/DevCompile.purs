@@ -15,6 +15,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Set as Set
+import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Console as Console
 import Effect.Ref as Ref
@@ -22,6 +23,7 @@ import Mu.Api as Mu
 import Mu.CoreFn.Types as MuCore
 import Mu.Module.Interface (ModuleInterface)
 import Purjs.Frontend.MuHost as Host
+import Purjs.Frontend.Path (dedupKeepLast)
 import Purjs.Frontend.Scope
   ( FrontendConfig
   , SpagoProject
@@ -59,10 +61,13 @@ runMuFrontendDevDirect config = do
       reportCompileResultEffect config runCtx.proj runCtx.muRes >>= case _ of
         Left err -> pure (Left err)
         Right res -> do
-          targetEntries <- selectModuleEntries config res.moduleEntries
+          targetEntries0 <- selectModuleEntries config res.moduleEntries
           let
-            targetSet = Set.fromFoldable (map _.name targetEntries)
-            targetOrderedKeys = Array.filter (\k -> Set.member k targetSet) res.orderedKeys
+            entryByName = Map.fromFoldable (map (\e -> Tuple e.name e) targetEntries0)
+            targetEntries = Array.fromFoldable (Map.values entryByName)
+            targetSet = Map.keys entryByName
+            targetOrderedKeys =
+              dedupKeepLast (Array.filter (\k -> Set.member k targetSet) res.orderedKeys)
             targetCompiled = Array.filter (\m -> Set.member m.modKey targetSet) res.compiled
             reachablePaths = map _.path targetEntries
           syncFastScopeEffect config paths runCtx.proj runCtx.usedFast res.moduleEntries
@@ -71,7 +76,7 @@ runMuFrontendDevDirect config = do
             let
               totalCount = Array.length targetOrderedKeys
               cachedCount = Array.length
-                (Array.filter (\k -> Set.member k targetSet) res.cachedKeys)
+                (Array.filter (\k -> Set.member k targetSet) (dedupKeepLast res.cachedKeys))
               compiledCount = totalCount - cachedCount
             Console.error
               ( "[purjs] mu: " <> show compiledCount <> " compiled, " <> show cachedCount

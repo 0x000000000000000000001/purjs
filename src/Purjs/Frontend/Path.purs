@@ -1,6 +1,7 @@
 -- | Pure path normalization and order-preserving deduplication helpers.
 module Purjs.Frontend.Path
   ( cleanRelPath
+  , dedupKeepLast
   , dedupPreserve
   , isAbsPath
   , joinPath
@@ -64,4 +65,17 @@ dedupPreserve xs =
         )
         { seen: Set.empty, rev: Nil }
         xs
+    ).rev
+
+-- | Remove duplicate strings while preserving last-occurrence order in O(n log n).
+dedupKeepLast :: Array String -> Array String
+dedupKeepLast xs =
+  Array.fromFoldable
+    ( foldl
+        ( \acc x ->
+            if Set.member x acc.seen then acc
+            else { seen: Set.insert x acc.seen, rev: Cons x acc.rev }
+        )
+        { seen: Set.empty, rev: Nil }
+        (Array.reverse xs)
     ).rev

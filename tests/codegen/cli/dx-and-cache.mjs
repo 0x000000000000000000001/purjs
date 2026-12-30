@@ -499,3 +499,104 @@ test('.mu-cache invalidates cleanly when toggling --spago and --spago-test on th
     }
   });
 });
+
+test('--spago selects root package.name over unrelated nested lockfile subpackages in --dev and release', () => {
+  withTempDir((tmp) => {
+    fs.mkdirSync(path.join(tmp, 'examples/shadow/src'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'spago.yaml'),
+      ['package:', '  name: rootapp', '  dependencies: []', ''].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'spago.lock'),
+      JSON.stringify(
+        {
+          workspace: {
+            packages: {
+              shadow: {
+                path: 'examples/shadow',
+                core: { dependencies: [] },
+                test: { dependencies: [] },
+              },
+              rootapp: {
+                path: './',
+                core: { dependencies: [] },
+                test: { dependencies: [] },
+              },
+            },
+            package_set: null,
+            extra_packages: {},
+          },
+          packages: {},
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    // Unrelated nested subpackage defines Main with no sibling .js file.
+    fs.writeFileSync(
+      path.join(tmp, 'examples/shadow/src/Main.purs'),
+      ['module Main where', '', 'shadowVal :: Int', 'shadowVal = 1', ''].join('\n'),
+    );
+    // Root package defines Main with foreign imports and a sibling src/Main.js file.
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.js'),
+      'export const printMsg = (s) => () => { console.log(s); };\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src/Main.purs'),
+      [
+        'module Main where',
+        '',
+        'foreign import data Effect :: Type -> Type',
+        'foreign import printMsg :: String -> Effect Unit',
+        '',
+        'main :: Effect Unit',
+        'main = printMsg "WINNER_OK"',
+        '',
+      ].join('\n'),
+    );
+
+    for (const [label, extraFlags, outDir] of [
+      ['dev', ['--dev'], 'out-dev'],
+      ['release', ['--release'], 'out-rel'],
+    ]) {
+      // Cold build
+      runBin(PURJS_JS, ['--spago', ...extraFlags, '--output', outDir, '-q'], tmp);
+      const out1 = execFileSync(process.execPath, [path.join(tmp, outDir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      }).trim();
+      assert.equal(out1, 'WINNER_OK', `${label} cold output mismatch`);
+
+      // Warm rebuild must preserve rootapp Main without corrupting cache
+      runBin(PURJS_JS, ['--spago', ...extraFlags, '--output', outDir, '-q'], tmp);
+      const out2 = execFileSync(process.execPath, [path.join(tmp, outDir, 'Main/main.mjs')], {
+        encoding: 'utf8',
+      }).trim();
+      assert.equal(out2, 'WINNER_OK', `${label} warm output mismatch`);
+    }
+
+    // Explicit --sources cold --dev build with a shadowed Main also resolves winning FFI cleanly
+    runBin(
+      PURJS_JS,
+      [
+        '--sources',
+        'examples/shadow/src/**/*.purs',
+        '--sources',
+        'src/**/*.purs',
+        '--dev',
+        '--output',
+        'out-shadow-dev',
+        '-q',
+      ],
+      tmp,
+    );
+    const outShadow = execFileSync(
+      process.execPath,
+      [path.join(tmp, 'out-shadow-dev/Main/main.mjs')],
+      { encoding: 'utf8' },
+    ).trim();
+    assert.equal(outShadow, 'WINNER_OK');
+  });
+});
