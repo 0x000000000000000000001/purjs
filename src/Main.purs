@@ -20,6 +20,7 @@ import Effect.Class (liftEffect)
 import Effect.Console as Console
 import Effect.Exception (error, message)
 import Effect.Ref (Ref)
+import Main.Daemon as Daemon
 import Main.Generate as Generate
 import Main.Generate.DevDirect as DevDirect
 import Main.Init as Init
@@ -41,7 +42,6 @@ import Purjs.Build.Metrics as Metrics
 import Purjs.Build.Parallel as Parallel
 import Purjs.Build.Profile as Profile
 import Purjs.CodeGen.Directives (loadPurjsDirectives, purjsDirectivesHash)
-import Purjs.Daemon as Daemon
 import Purjs.Foreign.Contracts (verifyContracts)
 import Purjs.Foreign.JsFiles (extractForeignModuleRefs, resolveForeignJs)
 import Purjs.Foreign.PureFfi (extractPureFfiRules, hashPureFfiRules)

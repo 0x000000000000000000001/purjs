@@ -2,7 +2,7 @@
 -- | Keeps warm in-memory workspace file snapshots, PackCache, and worker pools
 -- | across invocations for sub-5ms no-op checks and fast incremental rebuilds
 -- | with 100% byte-identical outputs to cold CLI builds.
-module Purjs.Daemon
+module Main.Daemon
   ( isDaemonSupported
   , daemonEnvEnabled
   , isInteractiveStderr

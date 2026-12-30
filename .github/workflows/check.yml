@@ -33,14 +33,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: 0x000000000000000000001/purescript-backend-optimizer
-          ref: a9956e7987bdddc73ec11586b6e8ceca64e4f273
+          ref: 33a0496daf4dc24b0dc29333d7818f88e38a4028
           path: purescript-backend-optimizer-purjs
 
       - name: Checkout pinned mu compiler
         uses: actions/checkout@v4
         with:
           repository: 0x000000000000000000001/mu
-          ref: 478463ad9b3d5702130b385620ed957a28073a28
+          ref: de4211c43499778a219530f0e4336ae421709c8c
           path: mu-purjs
 
       - name: Set up Node.js ${{ matrix.node }}

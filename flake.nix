@@ -22,12 +22,12 @@
 
     # Keep these source dependencies aligned with tools/check/toolchain.json.
     pbo = {
-      url = "github:0x000000000000000000001/purescript-backend-optimizer/a9956e7987bdddc73ec11586b6e8ceca64e4f273";
+      url = "github:0x000000000000000000001/purescript-backend-optimizer/33a0496daf4dc24b0dc29333d7818f88e38a4028";
       flake = false;
     };
 
     mu = {
-      url = "github:0x000000000000000000001/mu/478463ad9b3d5702130b385620ed957a28073a28";
+      url = "github:0x000000000000000000001/mu/de4211c43499778a219530f0e4336ae421709c8c";
       flake = false;
     };
   };

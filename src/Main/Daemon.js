@@ -1,4 +1,4 @@
-// Node.js fallback stubs for Purjs.Daemon (persistent daemon requires purjs-native).
+// Node.js fallback stubs for Main.Daemon (persistent daemon requires purjs-native).
 export const isDaemonSupported = false;
 
 export const daemonEnvEnabled = () => false;
