@@ -31,6 +31,7 @@ derive instance Eq EmissionMode
 
 type Options =
   { mainModule :: Maybe String
+  , extraRoots :: Array String
   , outputDir :: String
   , explicitOutputDir :: Boolean
   , ffiDirs :: Array String
@@ -63,6 +64,7 @@ type Options =
 defaultOptions :: Options
 defaultOptions =
   { mainModule: Nothing
+  , extraRoots: []
   , outputDir: "output"
   , explicitOutputDir: false
   , ffiDirs: []
@@ -131,6 +133,11 @@ parseOptions args = do
         Just flag -> case flag of
           "--main" -> needVal flag (i + 1) \v ->
             go (i + 2) (acc { mainModule = Just v })
+          "--roots" -> needVal flag (i + 1) \v ->
+            let
+              roots = Array.filter (_ /= "") (map String.trim (String.split (Pattern ",") v))
+            in
+              go (i + 2) (acc { extraRoots = acc.extraRoots <> roots })
           "--output" -> needVal flag (i + 1) \v ->
             go (i + 2) (acc { outputDir = v, explicitOutputDir = true })
           "--ffi" -> needVal flag (i + 1) \v ->
@@ -220,6 +227,7 @@ usageText = String.joinWith "\n"
   , ""
   , "Options:"
   , "  --main <Module>         Entry module (enables reachability pruning and entrypoint emission)"
+  , "  --roots <csv>           Additional root modules for multi-entry reachability and demand pruning"
   , "  --output <dir>          Output directory (default: output)"
   , "  --bundle                Emit both modular ESM files and single-file main.bundle.mjs"
   , "  --bundle-only           Emit only single-file output/<Main>/main.bundle.mjs"

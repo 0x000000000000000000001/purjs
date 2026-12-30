@@ -22,6 +22,7 @@ Run `purjs --help` for the built-in summary.
 | `--sources <glob>` | Explicit source glob(s) (repeatable), bypassing Spago discovery |
 | `--from-corefn` | Compile from pre-generated TAST `output/*/corefn.json` instead of embedded `mu` |
 | `--main <Module>` | Root entry module (prunes unreachable modules and generates `main.mjs` / `main.bundle.mjs`) |
+| `--roots <csv>` | Comma-separated root modules (repeatable) enabling multi-entry reachability and Release `Purlog.Demand` pruning across all listed roots |
 | `--output <dir>` | Output and cache directory (default: `output`) |
 
 ## Emission & optimization modes

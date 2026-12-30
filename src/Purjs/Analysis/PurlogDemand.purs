@@ -6,6 +6,7 @@ module Purjs.Analysis.PurlogDemand
   ( module ReExport
   , isPurlogDisabledEnv
   , computeJsDemand
+  , computeJsDemandForRoots
   , demandHashForModule
   , isModuleReachable
   , pruneModuleWithDemand
@@ -81,30 +82,56 @@ computeJsDemand
   -> DemandResult
 computeJsDemand mbMain mods precomputedFacts foreignSources = case mbMain of
   Nothing -> emptyDemand
-  Just mainMod ->
-    let
-      facts = map
-        ( \mod@(Module m) ->
-            fromMaybe (extractModuleFacts mod) (Map.lookup (unwrap m.name) precomputedFacts)
-        )
-        mods
-      knownMods = Set.fromFoldable (map _.name facts)
-      ffiTargets = Array.concatMap
-        ( \(Tuple (ModuleName nm) src) ->
-            if not (Set.member nm knownMods) then []
-            else map (\toMod -> { fromMod: nm, toMod }) (scanJsFfiTargetMods knownMods nm src)
-        )
-        (Map.toUnfoldable foreignSources :: Array (Tuple ModuleName String))
-      codegenTargets = Array.filter
-        (\e -> Set.member e.fromMod knownMods && Set.member e.toMod knownMods)
-        conditionalCodegenTargets
-      policy = (defaultPolicy mainMod)
-        { wholeOnReachMods = intrinsicWholeOnReachMods
-        , modWholeTargets = ffiTargets <> codegenTargets
-        , modHelperRefs = buildConditionalHelpers facts <> buildSpecDiscoveryHelpers knownMods facts
-        }
-    in
-      solveDemand policy facts
+  Just mainMod -> computeJsDemandForRoots [ mainMod ] mods precomputedFacts foreignSources
+
+computeJsDemandForRoots
+  :: Array String
+  -> Array (Module Ann)
+  -> Map String ModuleFacts
+  -> Map ModuleName String
+  -> DemandResult
+computeJsDemandForRoots rawRoots mods precomputedFacts foreignSources =
+  case Array.uncons (Array.nub rawRoots) of
+    Nothing -> emptyDemand
+    Just { head: primaryRoot, tail: otherRoots } ->
+      let
+        facts = map
+          ( \mod@(Module m) ->
+              fromMaybe (extractModuleFacts mod) (Map.lookup (unwrap m.name) precomputedFacts)
+          )
+          mods
+        factsByName = Map.fromFoldable (map (\f -> Tuple f.name f) facts)
+        knownMods = Set.fromFoldable (map _.name facts)
+        ffiTargets = Array.concatMap
+          ( \(Tuple (ModuleName nm) src) ->
+              if not (Set.member nm knownMods) then []
+              else map (\toMod -> { fromMod: nm, toMod }) (scanJsFfiTargetMods knownMods nm src)
+          )
+          (Map.toUnfoldable foreignSources :: Array (Tuple ModuleName String))
+        codegenTargets = Array.filter
+          (\e -> Set.member e.fromMod knownMods && Set.member e.toMod knownMods)
+          conditionalCodegenTargets
+        extraSeeds = foldl
+          ( \acc nm -> case Map.lookup nm factsByName of
+              Nothing -> acc
+              Just f ->
+                if Map.member "main" f.declRefs || Array.elem "main" f.foreignNames then
+                  acc { decls = Array.snoc acc.decls { mod: nm, ident: "main" } }
+                else
+                  acc { whole = Array.snoc acc.whole nm }
+          )
+          { decls: [], whole: [] }
+          otherRoots
+        policy = (defaultPolicy primaryRoot)
+          { extraRootDecls = extraSeeds.decls
+          , rootWholeMods = extraSeeds.whole
+          , wholeOnReachMods = intrinsicWholeOnReachMods
+          , modWholeTargets = ffiTargets <> codegenTargets
+          , modHelperRefs = buildConditionalHelpers facts <> buildSpecDiscoveryHelpers knownMods
+              facts
+          }
+      in
+        solveDemand policy facts
 
 buildConditionalHelpers
   :: Array ModuleFacts -> Array { fromMod :: String, target :: DeclRef }

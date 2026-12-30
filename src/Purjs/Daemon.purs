@@ -401,16 +401,18 @@ snapshotWorkspace cwd absOut options mbProj tick captured = do
             ffiDirPaths
           firstMod = map _.modKey (Array.head entries)
           lastMod = map _.modKey (Array.last entries)
-          mainVerify = case options.mainModule of
-            Just m ->
-              let
-                mDir = joinPath absOut m
-              in
-                [ joinPath mDir "index.js"
-                , joinPath mDir "main.mjs"
-                , joinPath mDir "main.bundle.mjs"
-                ] <> (if options.sourceMaps then [ joinPath mDir "index.js.map" ] else [])
-            Nothing -> []
+          rootVerifyList = Array.catMaybes [ options.mainModule ] <> options.extraRoots
+          mainVerify = Array.concatMap
+            ( \m ->
+                let
+                  mDir = joinPath absOut m
+                in
+                  [ joinPath mDir "index.js"
+                  , joinPath mDir "main.mjs"
+                  , joinPath mDir "main.bundle.mjs"
+                  ] <> (if options.sourceMaps then [ joinPath mDir "index.js.map" ] else [])
+            )
+            rootVerifyList
           modSamples = Array.catMaybes
             [ map (\k -> joinPath (joinPath absOut k) "index.js") firstMod
             , map (\k -> joinPath (joinPath absOut k) "index.js") lastMod
@@ -509,6 +511,7 @@ buildKey cwd absOut opts =
     , String.joinWith "\x1e" opts.sources
     , String.joinWith "\x1e" opts.ffiDirs
     , fromMaybe "" opts.mainModule
+    , String.joinWith "," (Array.sort opts.extraRoots)
     , if opts.emitTcorefn then "tc1" else "tc0"
     , if opts.strictWarnings then "sw1" else "sw0"
     , String.joinWith "," (Array.sort opts.censorCodes)

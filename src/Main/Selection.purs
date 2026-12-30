@@ -1,6 +1,7 @@
--- | Reachability selection from target main modules.
+-- | Reachability selection from target main/root modules.
 module Main.Selection
   ( selectTargetMains
+  , selectTargetRoots
   , selectModules
   ) where
 
@@ -37,6 +38,41 @@ selectTargetMains mbMain modules = case mbMain of
           (\(Module m) -> if exportsMain (Module m) then Just (unwrap m.name) else Nothing)
           modules
       )
+
+-- | Select reachability roots and `main`-exporting entrypoints when `--main` and/or
+-- | `--roots <csv>` are specified. Modules listed only in `--roots` may either export
+-- | `main` (becoming entrypoints) or act as library roots (preserving all their exports).
+selectTargetRoots
+  :: Maybe String
+  -> Array String
+  -> Array (Module Ann)
+  -> Either String { reachableRoots :: Array String, targetMains :: Array String }
+selectTargetRoots mbMain extraRoots modules
+  | Array.null extraRoots = do
+      mains <- selectTargetMains mbMain modules
+      pure { reachableRoots: mains, targetMains: mains }
+  | otherwise = do
+      mainList <- case mbMain of
+        Nothing -> Right []
+        Just _ -> selectTargetMains mbMain modules
+      let
+        byName = foldl (\acc mod@(Module m) -> Map.insert (unwrap m.name) mod acc) Map.empty modules
+        rawRoots = Array.nub (mainList <> extraRoots)
+      checked <- foldl
+        ( \acc nm -> case acc of
+            Left err -> Left err
+            Right st -> case Map.lookup nm byName of
+              Nothing -> Left ("Module not found: " <> nm)
+              Just mod ->
+                Right
+                  { reachableRoots: Array.snoc st.reachableRoots nm
+                  , targetMains:
+                      if exportsMain mod then Array.snoc st.targetMains nm else st.targetMains
+                  }
+        )
+        (Right { reachableRoots: [], targetMains: [] })
+        rawRoots
+      Right checked
 
 selectModules :: Map String (Array String) -> Array String -> List (Module Ann) -> List (Module Ann)
 selectModules extraDeps targetMains modules

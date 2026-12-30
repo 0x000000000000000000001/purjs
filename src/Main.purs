@@ -31,7 +31,7 @@ import Main.Watch as Watch
 import Purjs.Analysis.PurlogDemand
   ( applyDemandToDigests
   , applyDemandToModules
-  , computeJsDemand
+  , computeJsDemandForRoots
   , formatDemandStats
   , isPurlogDisabledEnv
   , pruneModuleWithDemand
@@ -109,7 +109,9 @@ runLocal :: Boolean -> Options -> Effect Unit
 runLocal allowDaemonTip options = do
   MuDag.enableBatchMode
   useDevFast <-
-    if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
+    if
+      options.devMode && not options.fromCoreFn && not options.emitTcorefn
+        && Array.null options.extraRoots then
       useMuFrontend options
     else pure false
   if useDevFast && not options.watch then do
@@ -155,7 +157,9 @@ runLocal allowDaemonTip options = do
 runBuildForDaemon :: Maybe (Ref DaemonWarmState) -> Options -> Effect Int
 runBuildForDaemon mbWarmRef options = do
   useDevFast <-
-    if options.devMode && not options.fromCoreFn && not options.emitTcorefn then
+    if
+      options.devMode && not options.fromCoreFn && not options.emitTcorefn
+        && Array.null options.extraRoots then
       useMuFrontend options
     else pure false
   if useDevFast then
@@ -182,9 +186,10 @@ compile mbWarmRef profile options = do
   let jobs = max 1 (fromMaybe defaultJ options.jobs)
   loaded <- loadInputs mbWarmRef profile jobs options
   let allModulesArr = Array.fromFoldable loaded.modules
-  targetMains <- case Selection.selectTargetMains options.mainModule allModulesArr of
+  rootSel <- case Selection.selectTargetRoots options.mainModule options.extraRoots allModulesArr of
     Left err -> throwError (error err)
-    Right ms -> pure ms
+    Right sel -> pure sel
+  let targetMains = rootSel.targetMains
   allForeignMap <-
     liftEffect
       (Profile.measureEffect profile "ffi" "" (resolveForeignJs options.ffiDirs allModulesArr)) >>=
@@ -193,8 +198,9 @@ compile mbWarmRef profile options = do
         Right m -> pure m
   let
     extraForeignDeps = collectExtraForeignDeps allForeignMap
-    selectedModules = Selection.selectModules extraForeignDeps targetMains loaded.modules
-  purlogDemand <- liftEffect $ computeReleaseDemand profile options targetMains selectedModules
+    selectedModules = Selection.selectModules extraForeignDeps rootSel.reachableRoots loaded.modules
+  purlogDemand <- liftEffect $ computeReleaseDemand profile options rootSel.reachableRoots
+    selectedModules
     loaded.demandFacts
     allForeignMap
   let
@@ -238,14 +244,15 @@ computeReleaseDemand
   -> Map.Map String ModuleFacts
   -> Map.Map ModuleName String
   -> Effect DemandResult
-computeReleaseDemand profile options targetMains selectedModules demandFacts allForeignMap = do
+computeReleaseDemand profile options reachableRoots selectedModules demandFacts allForeignMap = do
   noPurlog <- isPurlogDisabledEnv
   let
-    usePurlog = not options.devMode && isJust options.mainModule && Array.length targetMains == 1
+    explicitRoots = isJust options.mainModule || not (Array.null options.extraRoots)
+    usePurlog = not options.devMode && explicitRoots && not (Array.null reachableRoots)
       && not noPurlog
   demand <-
     if usePurlog then Profile.measurePure profile "purlog" "" \_ ->
-      computeJsDemand options.mainModule (Array.fromFoldable selectedModules) demandFacts
+      computeJsDemandForRoots reachableRoots (Array.fromFoldable selectedModules) demandFacts
         allForeignMap
     else pure emptyDemand
   when (demand.enabled && (options.verbose || options.profileBuild)) $
@@ -259,7 +266,8 @@ syncReleaseEmittedModules options activeModules selectedModules =
     let
       activeNames = map (\(Module m) -> unwrap m.name) (Array.fromFoldable activeModules)
       selectedNames = map (\(Module m) -> unwrap m.name) (Array.fromFoldable selectedModules)
-    syncEmittedModules options.outputDir (isJust options.mainModule) activeNames selectedNames
+      pruneStale = isJust options.mainModule || not (Array.null options.extraRoots)
+    syncEmittedModules options.outputDir pruneStale activeNames selectedNames
 
 collectExtraForeignDeps :: Map.Map ModuleName String -> Map.Map String (Array String)
 collectExtraForeignDeps allForeignMap = Array.foldl
