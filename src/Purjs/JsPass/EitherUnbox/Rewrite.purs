@@ -6,6 +6,7 @@ module Purjs.JsPass.EitherUnbox.Rewrite
 
 import Prelude
 
+import Control.Alternative ((<|>))
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl, foldr)
@@ -14,6 +15,7 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..), isJust)
 import Data.Set (Set)
 import Data.Set as Set
+import Data.TraversableWithIndex (traverseWithIndex)
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
@@ -47,7 +49,7 @@ import Purjs.JsPass.EitherUnbox.Uses
   , rewriteUnboxedUses
   , safeUnboxedUses
   )
-import Purjs.JsPass.Scope (pickFresh)
+import Purjs.JsPass.Scope (disjointRenderedNames, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type RewriteCtx =
@@ -55,6 +57,7 @@ type RewriteCtx =
   , curried :: Map JsIdent CurriedInfo
   , cbParamArities :: Map JsIdent Int
   , retAccums :: Set JsIdent
+  , scopeParams :: Set JsIdent
   , inUnboxedFn :: Boolean
   }
 
@@ -66,16 +69,23 @@ rewriteStmts
   -> Map JsIdent CurriedInfo
   -> Map JsIdent Int
   -> Set JsIdent
+  -> Set JsIdent
   -> Array JsStmt
   -> Array JsStmt
-rewriteStmts eligible curried cbParamArities retAccums =
-  rwBlock { eligible, curried, cbParamArities, retAccums, inUnboxedFn: true } Map.empty
+rewriteStmts eligible curried cbParamArities retAccums scopeParams =
+  rwBlock { eligible, curried, cbParamArities, retAccums, scopeParams, inUnboxedFn: true } Map.empty
 
 rewriteBoxedCallSites
-  :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> Array JsStmt -> Array JsStmt
-rewriteBoxedCallSites eligible curried =
+  :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> Set JsIdent -> Array JsStmt -> Array JsStmt
+rewriteBoxedCallSites eligible curried scopeParams =
   rwBlock
-    { eligible, curried, cbParamArities: Map.empty, retAccums: Set.empty, inUnboxedFn: false }
+    { eligible
+    , curried
+    , cbParamArities: Map.empty
+    , retAccums: Set.empty
+    , scopeParams
+    , inUnboxedFn: false
+    }
     Map.empty
 
 rwBlock :: RewriteCtx -> Map JsIdent EitherTag -> Array JsStmt -> Array JsStmt
@@ -106,7 +116,7 @@ rwSingleStmt ctx knownTags = case _ of
   JsConst bs
     | [ Tuple id (JsCall (JsArrow [] innerBody) []) ] <- NonEmptyArray.toArray bs ->
         let
-          innerCtx = ctx { inUnboxedFn = false, retAccums = Set.empty }
+          innerCtx = ctx { inUnboxedFn = false, retAccums = Set.empty, scopeParams = Set.empty }
         in
           JsConst
             ( NonEmptyArray.singleton
@@ -122,11 +132,12 @@ rwSingleStmt ctx knownTags = case _ of
       kt = case matchAnyTagCheck c of
         Just (Tuple v tag) -> Map.insert v tag knownTags
         Nothing -> knownTags
+      childCtx = ctx { scopeParams = Set.empty }
     in
-      JsIf c (rwBlock ctx kt t) (rwBlock ctx knownTags f)
-  JsWhile c b -> JsWhile c (rwBlock ctx knownTags b)
-  JsFor r -> JsFor (r { body = rwBlock ctx knownTags r.body })
-  JsForIn r -> JsForIn (r { body = rwBlock ctx knownTags r.body })
+      JsIf c (rwBlock childCtx kt t) (rwBlock childCtx knownTags f)
+  JsWhile c b -> JsWhile c (rwBlock (ctx { scopeParams = Set.empty }) knownTags b)
+  JsFor r -> JsFor (r { body = rwBlock (ctx { scopeParams = Set.empty }) knownTags r.body })
+  JsForIn r -> JsForIn (r { body = rwBlock (ctx { scopeParams = Set.empty }) knownTags r.body })
   other -> other
 
 unboxRetExpr :: RewriteCtx -> Map JsIdent EitherTag -> JsExpr -> JsExpr
@@ -137,7 +148,7 @@ unboxRetExpr ctx knownTags expr = case matchEitherCtor expr of
     JsTernary c t f ->
       JsTernary c (unboxRetExpr ctx knownTags t) (unboxRetExpr ctx knownTags f)
     JsCall (JsArrow [] body) [] ->
-      JsCall (JsArrow [] (rwBlock ctx knownTags body)) []
+      JsCall (JsArrow [] (rwBlock (ctx { scopeParams = Set.empty }) knownTags body)) []
     JsCall fn args -> case rewriteEligibleCall ctx fn args of
       Just unboxedCall -> unboxedCall
       Nothing -> boxToUnboxed expr
@@ -180,9 +191,9 @@ tryRewriteUnboxedCall ctx knownTags stmts ix = do
     [ JsReturn (Just (JsVar (Qualified Nothing retId))) ]
       | ctx.inUnboxedFn && retId == xId ->
           Just { nextIx: Array.length stmts, emitted: [ JsReturn (Just callExpr) ] }
-    _ -> case tryMatchTwoBranchDispatch ctx knownTags xId callExpr stmts ix of
-      Just r -> Just r
-      Nothing -> tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix
+    _ ->
+      tryMatchTwoBranchDispatch ctx knownTags xId callExpr stmts ix
+        <|> tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix
 
 tryMatchTwoBranchDispatch
   :: RewriteCtx
@@ -213,20 +224,22 @@ tryMatchTwoBranchDispatch ctx knownTags xId callExpr stmts ix = do
       Nothing
     else
       let
-        b1' = rwBlock ctx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
-        b2' = rwBlock ctx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t2 b2)
+        childCtx = ctx { scopeParams = Set.empty }
+        b1' = rwBlock childCtx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
+        b2' = rwBlock childCtx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t2 b2)
         guard1 =
           if t1 == TagLeft then mkIsLeft (JsVar (Qualified Nothing xId))
           else JsUnary JsNot (mkIsLeft (JsVar (Qualified Nothing xId)))
         bindStmt = JsConst (NonEmptyArray.singleton (Tuple xId callExpr))
         beforeStmts = Array.take ix stmts
         outerScopeNames = Set.unions
-          [ declaredInStmts beforeStmts
+          [ ctx.scopeParams
+          , declaredInStmts beforeStmts
           , Set.singleton xId
           , declaredInStmts afterStmts
           , localRefsInStmts afterStmts
           ]
-        canSpliceB2 = Set.isEmpty (Set.intersection (declaredInStmts b2') outerScopeNames)
+        canSpliceB2 = disjointRenderedNames (declaredInStmts b2') outerScopeNames
         flattenOuterNames = Set.unions
           [ outerScopeNames, declaredInStmts b2', localRefsInStmts b2' ]
         dispatchStmts =
@@ -264,7 +277,8 @@ tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix = do
         Nothing
       else
         let
-          b1' = rwBlock ctx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
+          b1' = rwBlock (ctx { scopeParams = Set.empty }) knownTags
+            (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
           tail' = rwBlock ctx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t2 tail)
           guard1 =
             if t1 == TagLeft then mkIsLeft (JsVar (Qualified Nothing xId))
@@ -272,7 +286,8 @@ tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix = do
           bindStmt = JsConst (NonEmptyArray.singleton (Tuple xId callExpr))
           beforeStmts = Array.take ix stmts
           flattenOuterNames = Set.unions
-            [ declaredInStmts beforeStmts
+            [ ctx.scopeParams
+            , declaredInStmts beforeStmts
             , Set.singleton xId
             , declaredInStmts tail'
             , localRefsInStmts tail'
@@ -306,7 +321,8 @@ matchEligibleCallBind ctx = case _ of
               innerBody then
             let
               innerUnboxed =
-                rewriteStmts ctx.eligible ctx.curried ctx.cbParamArities innerAccums innerBody
+                rewriteStmts ctx.eligible ctx.curried ctx.cbParamArities innerAccums Set.empty
+                  innerBody
             in
               Just (Tuple xId (JsCall (JsArrow [] innerUnboxed) []))
           else Nothing
@@ -314,6 +330,11 @@ matchEligibleCallBind ctx = case _ of
     , Just unboxedCall <- rewriteEligibleCall ctx fn args ->
         Just (Tuple xId unboxedCall)
   _ -> Nothing
+
+rewriteArgsWithCbs :: RewriteCtx -> Map Int Int -> Array JsExpr -> Maybe (Array JsArrayElem)
+rewriteArgsWithCbs ctx cbParams = traverseWithIndex \idx a -> case Map.lookup idx cbParams of
+  Just expAr -> JsArrayVal <$> unboxCbArgZeroAlloc ctx expAr a
+  Nothing -> Just (JsArrayVal a)
 
 rewriteEligibleCall :: RewriteCtx -> JsExpr -> Array JsArrayElem -> Maybe JsExpr
 rewriteEligibleCall ctx fn args = case fn of
@@ -323,22 +344,8 @@ rewriteEligibleCall ctx fn args = case fn of
         Just (JsCall fn args)
   _ -> do
     { info, args: plainArgs } <- matchDirectOrCurriedCall ctx.eligible ctx.curried (JsCall fn args)
-    rwArgs <- traverseWithIndex
-      ( \idx a -> case Map.lookup idx info.cbParams of
-          Just expAr -> JsArrayVal <$> unboxCbArgZeroAlloc ctx expAr a
-          Nothing -> Just (JsArrayVal a)
-      )
-      plainArgs
+    rwArgs <- rewriteArgsWithCbs ctx info.cbParams plainArgs
     Just (JsCall (JsVar (Qualified Nothing info.unboxedId)) rwArgs)
-
-traverseWithIndex :: forall a b. (Int -> a -> Maybe b) -> Array a -> Maybe (Array b)
-traverseWithIndex f xs = go 0 []
-  where
-  go i acc = case Array.index xs i of
-    Nothing -> Just acc
-    Just x -> case f i x of
-      Nothing -> Nothing
-      Just y -> go (i + 1) (Array.snoc acc y)
 
 unboxCbArgZeroAlloc :: RewriteCtx -> Int -> JsExpr -> Maybe JsExpr
 unboxCbArgZeroAlloc ctx expAr arg = case arg of
@@ -356,7 +363,10 @@ unboxCbArgZeroAlloc ctx expAr arg = case arg of
           innerCbs = Map.delete p ctx.cbParamArities
         in
           if bodyAlwaysReturnsEither ctx.eligible ctx.curried (arity1Cbs innerCbs) retAccums body then
-            Just (JsArrow [ p ] (rewriteStmts ctx.eligible ctx.curried innerCbs retAccums body))
+            Just
+              ( JsArrow [ p ]
+                  (rewriteStmts ctx.eligible ctx.curried innerCbs retAccums (Set.singleton p) body)
+              )
           else Nothing
   _ -> case peelCurriedApp arg of
     Just app
@@ -367,12 +377,7 @@ unboxCbArgZeroAlloc ctx expAr arg = case arg of
       Just part
         | part.arity - Array.length part.args == expAr
         , Just info <- Map.lookup part.targetId ctx.eligible -> do
-            rwPart <- traverseWithIndex
-              ( \idx a -> case Map.lookup idx info.cbParams of
-                  Just subAr -> JsArrayVal <$> unboxCbArgZeroAlloc ctx subAr a
-                  Nothing -> Just (JsArrayVal a)
-              )
-              part.args
+            rwPart <- rewriteArgsWithCbs ctx info.cbParams part.args
             let
               initUsed = localRefsInStmts (map JsExprStmt part.args)
               pIds =

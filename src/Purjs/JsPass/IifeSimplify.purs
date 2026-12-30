@@ -17,9 +17,10 @@ module Purjs.JsPass.IifeSimplify
 
 import Prelude
 
+import Control.Alternative ((<|>))
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (foldl)
+import Data.FoldableWithIndex (foldlWithIndex)
 import Data.Maybe (Maybe(..), fromMaybe, isJust)
 import Data.Set (Set)
 import Data.Set as Set
@@ -40,7 +41,7 @@ import Purjs.JsPass.AstUtil
   , localRefsInStmt
   , localRefsInStmts
   , mapArrayOpt
-  , mapBlocksBottomUpOpt
+  , mapBlocksBottomUpWithParamsOpt
   , mapExprsBottomUpOpt
   , mutatedVarsInStmts
   )
@@ -57,7 +58,8 @@ import Purjs.JsPass.IifeSimplify.MultiReturn
   )
 import Purjs.JsPass.IifeSimplify.ShortCircuit (tryHoistShortCircuitIife)
 import Purjs.JsPass.Scope
-  ( allDeclaredInStmts
+  ( allBoundInStmts
+  , allDeclaredInStmts
   , renameCollidingDecls
   , renameCollidingInitAndExpr
   )
@@ -97,7 +99,7 @@ runWithOpt allowMulti stmts =
     let
       mutated = mutatedVarsInStmts [ stmt ]
     in
-      case mapBlocksBottomUpOpt false (flattenBlockOpt multi mutated) [ stmt ] of
+      case mapBlocksBottomUpWithParamsOpt false (flattenBlockOpt multi mutated) [ stmt ] of
         Just [ s' ] -> Just s'
         _ -> Nothing
 
@@ -131,19 +133,19 @@ isNothingExpr = case _ of
   JsVar (Qualified (Just (ModuleName "Data.Maybe")) (JsUserIdent (Ident "Nothing"))) -> true
   _ -> false
 
-flattenBlockOpt :: Boolean -> Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
-flattenBlockOpt allowMulti mutated stmts =
+flattenBlockOpt :: Boolean -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
+flattenBlockOpt allowMulti mutated scopeParams stmts =
   let
     mStrip = mapArrayOpt stripExprStmtVoidSeqOpt stmts
     cleaned = fromMaybe stmts mStrip
-    initDecls = declaredInStmts cleaned
+    initDecls = Set.union scopeParams (declaredInStmts cleaned)
     stmtRefs = map localRefsInStmt cleaned
     Tuple allRefs suffixRefs = buildSuffixRefs stmtRefs
-    initUsed = Set.union initDecls (Set.union (allDeclaredInStmts cleaned) allRefs)
+    initUsed = Set.unions [ initDecls, allBoundInStmts cleaned, allRefs ]
     Tuple chStep res = foldlWithIndex (flattenStep allowMulti mutated stmtRefs suffixRefs)
       (Tuple false { decls: initDecls, used: initUsed, prefixRefs: Set.empty, out: [] })
       cleaned
-    out1 = inlineTailLocalCalls res.out
+    out1 = inlineTailLocalCalls scopeParams res.out
     out2 = fuseAdjacentCharCodeAt mutated out1
   in
     if isJust mStrip || chStep || out2 /= res.out then Just out2
@@ -161,15 +163,9 @@ buildSuffixRefs refs = go (Array.length refs - 1) [] Set.empty
     | ix < 0 = Tuple cur (Array.reverse revAcc)
     | otherwise =
         let
-          r = case Array.index refs ix of
-            Just s -> s
-            Nothing -> Set.empty
+          r = fromMaybe Set.empty (Array.index refs ix)
         in
           go (ix - 1) (Array.snoc revAcc cur) (Set.union r cur)
-
-foldlWithIndex :: forall a b. (Int -> b -> a -> b) -> b -> Array a -> b
-foldlWithIndex f z = _.acc <<< foldl (\st el -> { ix: st.ix + 1, acc: f st.ix st.acc el })
-  { ix: 0, acc: z }
 
 type FlattenAcc =
   { decls :: Set.Set JsIdent
@@ -186,7 +182,7 @@ spliceIntoAcc forbidden acc body =
     newRefs = localRefsInStmts renamed
   in
     { decls: Set.union acc.decls newDecls
-    , used: Set.union acc.used (Set.union newDecls (Set.union (allDeclaredInStmts renamed) newRefs))
+    , used: Set.unions [ acc.used, newDecls, allBoundInStmts renamed, newRefs ]
     , prefixRefs: Set.union acc.prefixRefs newRefs
     , out: acc.out <> renamed
     }
@@ -205,10 +201,11 @@ spliceInitIntoAcc extraForb extraUsed acc init retExpr mkFinal =
       init
       retExpr
     emitted = Array.snoc res.init (mkFinal res.expr)
+    emittedRefs = localRefsInStmts emitted
   in
     { decls: Set.union acc.decls (declaredInStmts res.init)
-    , used: Set.union (Set.union extraUsed acc.used) (allDeclaredInStmts res.init)
-    , prefixRefs: Set.union acc.prefixRefs (localRefsInStmts emitted)
+    , used: Set.unions [ extraUsed, acc.used, allBoundInStmts res.init, emittedRefs ]
+    , prefixRefs: Set.union acc.prefixRefs emittedRefs
     , out: acc.out <> emitted
     }
 
@@ -275,9 +272,9 @@ hoistRemaining allowMulti mutated baseForb curRef ch acc stmt fuel
   | fuel <= 0 = Tuple ch (emitPlain curRef acc stmt)
   | otherwise =
       let
-        hoisted = case tryHoistExprIife allowMulti mutated baseForb acc.used stmt of
-          Just res -> Just res
-          Nothing -> tryHoistShortCircuitIife baseForb acc.used stmt
+        hoisted =
+          tryHoistExprIife allowMulti mutated baseForb acc.used stmt
+            <|> tryHoistShortCircuitIife baseForb acc.used stmt
       in
         case hoisted of
           Just { prefix, stmt: stmt' } ->
@@ -286,7 +283,7 @@ hoistRemaining allowMulti mutated baseForb curRef ch acc stmt fuel
               prefixRefs = localRefsInStmts prefix
               acc1 =
                 { decls: Set.union acc.decls prefixDecls
-                , used: Set.union acc.used (Set.union (allDeclaredInStmts prefix) prefixRefs)
+                , used: Set.unions [ acc.used, prefixDecls, allBoundInStmts prefix, prefixRefs ]
                 , prefixRefs: Set.union acc.prefixRefs prefixRefs
                 , out: acc.out <> prefix
                 }

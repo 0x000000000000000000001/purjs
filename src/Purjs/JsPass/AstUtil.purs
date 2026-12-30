@@ -39,6 +39,7 @@ import Purjs.JsPass.AstUtil.Walk
   , hasReturnInStmts
   , hasUnlabeledBreak
   , mapBlocksBottomUp
+  , mapBlocksBottomUpWithParams
   , mapExprsBottomUp
   , substExpr
   , substStmts
@@ -46,6 +47,7 @@ import Purjs.JsPass.AstUtil.Walk
 import Purjs.JsPass.AstUtil.WalkOpt
   ( mapArrayOpt
   , mapBlocksBottomUpOpt
+  , mapBlocksBottomUpWithParamsOpt
   , mapExprsBottomUpOpt
   ) as WalkOpt
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))

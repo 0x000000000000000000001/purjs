@@ -29,7 +29,7 @@ import Purjs.JsPass.AstUtil
   , hasReturnInStmts
   , localRefsInExpr
   , localRefsInStmts
-  , mapBlocksBottomUp
+  , mapBlocksBottomUpWithParams
   , substStmts
   )
 import Purjs.JsPass.IifeSimplify.BetaReduce as BetaReduce
@@ -43,8 +43,8 @@ import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 -- | Inline `const fn = (p1, ...) => { <non-recursive body> }; return fn(a1, ...);`
 -- | when `fn` is defined immediately before its sole tail call.
-inlineTailLocalCalls :: Array JsStmt -> Array JsStmt
-inlineTailLocalCalls stmts =
+inlineTailLocalCalls :: Set JsIdent -> Array JsStmt -> Array JsStmt
+inlineTailLocalCalls scopeParams stmts =
   let
     n = Array.length stmts
   in
@@ -66,7 +66,7 @@ inlineTailLocalCalls stmts =
               else
                 let
                   outerDecls = Set.unions
-                    [ declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
+                    [ scopeParams, declaredInStmts prefix, localRefsInStmts prefix, argRefs ]
                   outerUsed = Set.unions
                     [ outerDecls
                     , allDeclaredInStmts prefix
@@ -83,36 +83,41 @@ inlineTailLocalCalls stmts =
 -- | Inline single-use non-recursive `const fn = (p...) => { body }; const res = fn(a...);`
 -- | across all blocks (run after `TcoRecordOpt` and `ScalarInduction`).
 inlineConstLocalCalls :: Array JsStmt -> Array JsStmt
-inlineConstLocalCalls = mapBlocksBottomUp false rewriteConstBlock
+inlineConstLocalCalls = mapBlocksBottomUpWithParams false rewriteConstBlock
 
-rewriteConstBlock :: Array JsStmt -> Array JsStmt
-rewriteConstBlock stmts = go 0 []
+rewriteConstBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
+rewriteConstBlock scopeParams stmts = go 0 []
   where
   len = Array.length stmts
 
   go ix acc
     | ix >= len = acc
-    | otherwise = case tryInlineConstAt stmts acc ix of
+    | otherwise = case tryInlineConstAt scopeParams stmts acc ix of
         Just { consumed, emitted } -> go (ix + consumed) (acc <> emitted)
         Nothing -> case Array.index stmts ix of
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
 tryInlineConstAt
-  :: Array JsStmt -> Array JsStmt -> Int -> Maybe { consumed :: Int, emitted :: Array JsStmt }
-tryInlineConstAt stmts prefix ix = do
+  :: Set JsIdent
+  -> Array JsStmt
+  -> Array JsStmt
+  -> Int
+  -> Maybe { consumed :: Int, emitted :: Array JsStmt }
+tryInlineConstAt scopeParams stmts prefix ix = do
   stmt0 <- Array.index stmts ix
   case stmt0 of
     JsConst bs0
       | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs0
       , countLocalRefsStmts fnId body == 0 ->
-          case tryMatchCallAt stmts prefix ix fnId params body 1 of
+          case tryMatchCallAt scopeParams stmts prefix ix fnId params body 1 of
             Just r -> Just r
-            Nothing -> tryMatchCallAt stmts prefix ix fnId params body 2
+            Nothing -> tryMatchCallAt scopeParams stmts prefix ix fnId params body 2
     _ -> Nothing
 
 tryMatchCallAt
-  :: Array JsStmt
+  :: Set JsIdent
+  -> Array JsStmt
   -> Array JsStmt
   -> Int
   -> JsIdent
@@ -120,7 +125,7 @@ tryMatchCallAt
   -> Array JsStmt
   -> Int
   -> Maybe { consumed :: Int, emitted :: Array JsStmt }
-tryMatchCallAt stmts prefix ix fnId params body gap = do
+tryMatchCallAt scopeParams stmts prefix ix fnId params body gap = do
   let
     mid = Array.slice (ix + 1) (ix + gap) stmts
     callIx = ix + gap
@@ -135,18 +140,21 @@ tryMatchCallAt stmts prefix ix fnId params body gap = do
       , fnId /= resId
       , Just argExprs <- BetaReduce.extractPlainArgs args
       , Array.length params == Array.length argExprs ->
-          inlineCallInto mid prefix suffix fnId resId true params body argExprs (gap + 1)
+          inlineCallInto scopeParams mid prefix suffix fnId resId true params body argExprs
+            (gap + 1)
     JsExprStmt
       (JsAssign (JsVar (Qualified Nothing resId)) (JsCall (JsVar (Qualified Nothing callId)) args))
       | fnId == callId
       , fnId /= resId
       , Just argExprs <- BetaReduce.extractPlainArgs args
       , Array.length params == Array.length argExprs ->
-          inlineCallInto mid prefix suffix fnId resId false params body argExprs (gap + 1)
+          inlineCallInto scopeParams mid prefix suffix fnId resId false params body argExprs
+            (gap + 1)
     _ -> Nothing
 
 inlineCallInto
-  :: Array JsStmt
+  :: Set JsIdent
+  -> Array JsStmt
   -> Array JsStmt
   -> Array JsStmt
   -> JsIdent
@@ -157,7 +165,7 @@ inlineCallInto
   -> Array JsExpr
   -> Int
   -> Maybe { consumed :: Int, emitted :: Array JsStmt }
-inlineCallInto mid prefix suffix fnId resId isConst params body argExprs consumed =
+inlineCallInto scopeParams mid prefix suffix fnId resId isConst params body argExprs consumed =
   let
     argRefs = foldl (\s e -> Set.union s (localRefsInExpr e)) Set.empty argExprs
     midDecls = declaredInStmts mid
@@ -172,7 +180,8 @@ inlineCallInto mid prefix suffix fnId resId isConst params body argExprs consume
     else
       let
         outerDecls = Set.unions
-          [ Set.singleton resId
+          [ scopeParams
+          , Set.singleton resId
           , declaredInStmts prefix
           , localRefsInStmts prefix
           , declaredInStmts mid
@@ -332,7 +341,8 @@ bindParams decls0 used0 params argExprs body0 =
     step acc (Tuple p arg) =
       let
         Tuple p' body' =
-          if not (Set.member p acc.decls) then Tuple p acc.body
+          if not (Set.member (identToString p) (Set.map identToString acc.decls)) then
+            Tuple p acc.body
           else
             let
               fresh = pickFresh acc.used (identToString p <> "$i")

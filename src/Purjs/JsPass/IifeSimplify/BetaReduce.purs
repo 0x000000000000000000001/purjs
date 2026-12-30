@@ -31,7 +31,7 @@ import Purjs.JsPass.AstUtil
   , mapBlocksBottomUpOpt
   , mapExprsBottomUpOpt
   )
-import Purjs.JsPass.Scope (allBoundInStmts)
+import Purjs.JsPass.Scope (allBoundInStmts, disjointRenderedNames)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
@@ -103,8 +103,8 @@ tryFlattenNullaryReturnIife :: Array JsStmt -> Maybe (Array JsStmt)
 tryFlattenNullaryReturnIife body = case A.unsnoc body of
   Just { init, last: JsReturn (Just (JsArrow [] innerBody)) }
     | not (anyReturnIn init)
-    , Set.isEmpty (Set.intersection (declaredInStmts init) (declaredInStmts innerBody))
-    , Set.isEmpty (Set.intersection (localRefsInStmts init) (declaredInStmts innerBody)) ->
+    , disjointRenderedNames (declaredInStmts init) (declaredInStmts innerBody)
+    , disjointRenderedNames (localRefsInStmts init) (declaredInStmts innerBody) ->
         Just (init <> innerBody)
   _ -> tryInlineMultiNullaryArrows body
   where
@@ -149,7 +149,7 @@ tryInlineMultiNullaryArrows body =
 
   inlineBlock outerDecls stmts =
     let
-      blkDecls = Set.union outerDecls (declaredInStmts stmts)
+      blkDecls = Set.unions [ outerDecls, declaredInStmts stmts, localRefsInStmts stmts ]
     in
       A.concatMap (rwStmt blkDecls) stmts
 
@@ -158,7 +158,7 @@ tryInlineMultiNullaryArrows body =
       let
         innerDecls = declaredInStmts innerBody
       in
-        if Set.isEmpty (Set.intersection outerDecls innerDecls) then
+        if disjointRenderedNames outerDecls innerDecls then
           ensureReturn innerBody
         else
           [ JsReturn (Just (JsCall (JsArrow [] innerBody) [])) ]

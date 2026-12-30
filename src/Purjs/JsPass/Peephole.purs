@@ -34,10 +34,11 @@ import Purjs.JsPass.AstUtil
   ( isImmutablePureExpr
   , isPureExpr
   , localRefsInExpr
-  , mapBlocksBottomUp
+  , mapBlocksBottomUpWithParams
   , mapExprsBottomUp
   , mutatedVarsInStmts
   )
+import Purjs.JsPass.Scope (spliceBranchClean)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
@@ -47,14 +48,31 @@ run = map runTopStmt
     let
       mutated = mutatedVarsInStmts [ stmt ]
       step1 = mapExprsBottomUp (peepholeExpr mutated) [ stmt ]
-      step2 = mapBlocksBottomUp false (simplifyBlock mutated) step1
+      step2 = mapBlocksBottomUpWithParams false (simplifyBlock mutated) step1
     in
       case step2 of
         [ s' ] -> s'
         _ -> stmt
 
-simplifyBlock :: Set JsIdent -> Array JsStmt -> Array JsStmt
-simplifyBlock mutated = coalescePushes mutated <<< Array.concatMap simplifyIfStmt
+simplifyBlock :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
+simplifyBlock mutated scopeParams stmts =
+  coalescePushes mutated (go 0 [])
+  where
+  len = Array.length stmts
+  go ix acc
+    | ix >= len = acc
+    | otherwise = case Array.index stmts ix of
+        Nothing -> acc
+        Just stmt ->
+          let
+            rest = Array.drop (ix + 1) stmts
+          in
+            case stmt of
+              JsIf (JsBool true) t _ ->
+                go (ix + 1) (acc <> spliceBranchClean scopeParams acc t rest)
+              JsIf (JsBool false) _ f ->
+                go (ix + 1) (acc <> spliceBranchClean scopeParams acc f rest)
+              _ -> go (ix + 1) (acc <> simplifyIfStmt stmt)
 
 peepholeExpr :: Set JsIdent -> JsExpr -> JsExpr
 peepholeExpr mutated = case _ of
@@ -139,8 +157,6 @@ isBoolExpr = case _ of
 -- | `NaN === x`, and `NaN <= x` are all `false`.
 simplifyIfStmt :: JsStmt -> Array JsStmt
 simplifyIfStmt = case _ of
-  JsIf (JsBool true) t _ -> t
-  JsIf (JsBool false) _ f -> f
   JsIf (JsBinary op1 a b) t1 [ JsIf (JsBinary op2 a2 b2) t2 f2 ]
     | Just mergedOp <- mergeOrdOps op1 op2
     , a == a2 && b == b2

@@ -38,7 +38,7 @@ import Purjs.JsPass.MaybeDeforest.Fields
   , onlyFieldReads
   , replaceFieldReads
   )
-import Purjs.JsPass.Scope (allBoundInStmts)
+import Purjs.JsPass.Scope (allBoundInStmts, spliceBranchClean)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type RewriteStep =
@@ -203,7 +203,8 @@ mapReturns f = go [] [] Map.empty
     Just { head, tail } -> case head of
       JsReturn (Just e) -> do
         r <- f e
-        go (acc <> r.body) (Array.snoc keys r.key) (Map.insert r.key r.origBody bodies) tail
+        let spliced = spliceBranchClean Set.empty acc r.body tail
+        go (acc <> spliced) (Array.snoc keys r.key) (Map.insert r.key r.origBody bodies) tail
       JsReturn Nothing -> Nothing
       JsIf c t el -> do
         rt <- mapReturns f t

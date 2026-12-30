@@ -96,7 +96,8 @@ emitWithUnboxed eligible curried topFns = Array.concatMap emitStmt
               Array.mapMaybe
                 (\(Tuple idx ar) -> map (\p -> Tuple p ar) (Array.index params idx))
                 (Map.toUnfoldable info.cbParams)
-            unboxedBody = rewriteStmts eligible curried cbArities tf.retAccums body
+            unboxedBody =
+              rewriteStmts eligible curried cbArities tf.retAccums (Set.fromFoldable params) body
             unboxedStmt = JsConst
               (NonEmptyArray.singleton (Tuple info.unboxedId (JsArrow params unboxedBody)))
             boxedStmt = JsConst
@@ -108,7 +109,11 @@ emitWithUnboxed eligible curried topFns = Array.concatMap emitStmt
       | [ Tuple fnId (JsArrow params body) ] <- NonEmptyArray.toArray bs ->
           [ JsConst
               ( NonEmptyArray.singleton
-                  (Tuple fnId (JsArrow params (rewriteBoxedCallSites eligible curried body)))
+                  ( Tuple fnId
+                      ( JsArrow params
+                          (rewriteBoxedCallSites eligible curried (Set.fromFoldable params) body)
+                      )
+                  )
               )
           ]
     other -> [ other ]

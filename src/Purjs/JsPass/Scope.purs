@@ -5,10 +5,12 @@ module Purjs.JsPass.Scope
   ( allBoundInStmts
   , allBoundInExpr
   , allDeclaredInStmts
+  , disjointRenderedNames
   , pickFresh
   , renameTopDecl
   , renameCollidingDecls
   , renameCollidingInitAndExpr
+  , spliceBranchClean
   ) where
 
 import Prelude
@@ -148,6 +150,32 @@ pickFreshSuffixed used base = go 0
       cand = prefix <> show n
     in
       if Set.member cand usedNames then go (n + 1) else JsGenIdent cand
+
+-- | True when two identifier sets share no rendered JavaScript name.
+disjointRenderedNames :: Set JsIdent -> Set JsIdent -> Boolean
+disjointRenderedNames a b =
+  Set.isEmpty (Set.intersection (Set.map identToString a) (Set.map identToString b))
+
+-- | Alpha-rename any top-level declarations in `branch` that collide with
+-- | `extraForb` (such as enclosing arrow parameters or loop guards) or with
+-- | sibling declarations/references in `before` and `after` when splicing
+-- | `branch` into an enclosing block.
+spliceBranchClean
+  :: Set JsIdent -> Array JsStmt -> Array JsStmt -> Array JsStmt -> Array JsStmt
+spliceBranchClean extraForb before branch after =
+  if Set.isEmpty (declaredInStmts branch) then branch
+  else
+    let
+      forbidden = Set.unions
+        [ extraForb
+        , declaredInStmts before
+        , localRefsInStmts before
+        , declaredInStmts after
+        , localRefsInStmts after
+        ]
+      used = Set.unions [ forbidden, allBoundInStmts before, allBoundInStmts after ]
+    in
+      renameCollidingDecls forbidden used branch
 
 -- | Alpha-rename any top-level declaration in `body0` that collides with `forbidden`.
 renameCollidingDecls :: Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt

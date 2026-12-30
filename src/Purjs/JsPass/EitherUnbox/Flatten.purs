@@ -16,7 +16,6 @@ import Prelude
 
 import Data.Array as A
 import Data.Array.NonEmpty as NEA
-import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), maybe)
@@ -34,14 +33,12 @@ import Purjs.JsAst
   )
 import Purjs.JsPass.AstUtil
   ( countLocalRefsStmts
-  , declaredInStmts
   , localRefsInExpr
-  , localRefsInStmts
   , mapBlocksBottomUp
   , substStmts
   )
 import Purjs.JsPass.EitherUnbox.Uses (CurriedInfo, mkIsLeft, peelCurriedCall)
-import Purjs.JsPass.Scope (allBoundInStmts, pickFresh, renameTopDecl)
+import Purjs.JsPass.Scope (allBoundInStmts, renameCollidingDecls)
 import Purjs.RuntimeNames as RN
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -141,7 +138,8 @@ tryFlattenUnboxedIife xId callExpr leftBranch tailStmts outerNames = case callEx
           JsReturn (Just finalExpr)
             | allReturnsAreLeft init ->
                 let
-                  renamed = freshenTopDecls outerNames (A.snoc init (JsReturn (Just finalExpr)))
+                  renamed = renameCollidingDecls outerNames outerNames
+                    (A.snoc init (JsReturn (Just finalExpr)))
                 in
                   case A.unsnoc renamed of
                     Just { init: init', last: JsReturn (Just final') } ->
@@ -215,30 +213,6 @@ isProvenNonLeft init finalExpr = case finalExpr of
   JsString _ -> true
   JsBool _ -> true
   _ -> false
-
-freshenTopDecls :: Set JsIdent -> Array JsStmt -> Array JsStmt
-freshenTopDecls outerNames stmts =
-  let
-    topDecls = declaredInStmts stmts
-    clashes = Set.intersection topDecls outerNames
-  in
-    if Set.isEmpty clashes then stmts
-    else
-      let
-        allUsed = Set.unions [ outerNames, allBoundInStmts stmts, localRefsInStmts stmts ]
-        res = foldl
-          ( \acc oldId ->
-              let
-                freshId = pickFresh acc.used "$fl"
-              in
-                { used: Set.insert freshId acc.used
-                , stmts: renameTopDecl oldId freshId acc.stmts
-                }
-          )
-          { used: allUsed, stmts }
-          (Set.toUnfoldable clashes :: Array JsIdent)
-      in
-        res.stmts
 
 -- | Sink a single-use `const x = eligibleCall(...)` into an immediately
 -- | following `const y = (() => { ... })()` IIFE when `x` is only used inside

@@ -43,7 +43,7 @@ import Purjs.JsPass.MaybeDeforest.Fields
   , replaceFieldReads
   )
 import Purjs.JsPass.MaybeDeforest.IifeConsumer (tryRewriteCtorIifeConsumer) as Consumer
-import Purjs.JsPass.Scope (allBoundInStmts)
+import Purjs.JsPass.Scope (allBoundInStmts, spliceBranchClean)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type ConstTagInfo = { tag :: Int, isPure :: Boolean }
@@ -96,11 +96,12 @@ uniformReturnTag stmts = do
 tryRewriteConstCtorBind
   :: Set JsIdent
   -> Set JsIdent
+  -> Set JsIdent
   -> (Array JsStmt -> Array JsStmt)
   -> Array JsStmt
   -> Int
   -> Maybe RewriteStep
-tryRewriteConstCtorBind mutated used rewriteBlock stmts ix = do
+tryRewriteConstCtorBind mutated used scopeParams rewriteBlock stmts ix = do
   stmt0 <- Array.index stmts ix
   Tuple tmpId ctor <- case stmt0 of
     JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs ->
@@ -109,14 +110,22 @@ tryRewriteConstCtorBind mutated used rewriteBlock stmts ix = do
   stmt1 <- Array.index stmts (ix + 1)
   Tuple tag1 body1 <- matchTagIf tmpId stmt1
   let
+    before = Array.take ix stmts
     emitBranch nextIx branch =
-      if not (onlyFieldReads tmpId branch) || hasTopDeclCapture tmpId ctor.fields branch then
-        Just { nextIx, emitted: Array.cons stmt0 (rewriteBlock branch) }
-      else
-        Just
-          { nextIx
-          , emitted: rewriteBlock (replaceFieldReads mutated used false tmpId ctor.fields branch)
-          }
+      let
+        after = Array.drop nextIx stmts
+      in
+        if not (onlyFieldReads tmpId branch) || hasTopDeclCapture tmpId ctor.fields branch then
+          let
+            cleaned = spliceBranchClean (Set.insert tmpId scopeParams) before (rewriteBlock branch)
+              after
+          in
+            Just { nextIx, emitted: Array.cons stmt0 cleaned }
+        else
+          let
+            rewritten = rewriteBlock (replaceFieldReads mutated used false tmpId ctor.fields branch)
+          in
+            Just { nextIx, emitted: spliceBranchClean scopeParams before rewritten after }
   if countLocalRefsStmts tmpId (Array.take ix stmts) > 0 then Nothing
   else case Array.index stmts (ix + 2) >>= matchTagIf tmpId of
     Just (Tuple tag2 body2) ->

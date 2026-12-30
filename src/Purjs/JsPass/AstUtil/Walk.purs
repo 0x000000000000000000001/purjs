@@ -9,6 +9,7 @@ module Purjs.JsPass.AstUtil.Walk
   , substExpr
   , substStmts
   , mapBlocksBottomUp
+  , mapBlocksBottomUpWithParams
   , mapExprsBottomUp
   ) where
 
@@ -176,34 +177,40 @@ substExpr target replacement = go
 -- | and control-flow blocks (does NOT apply `f` to the top-level module list
 -- | itself unless requested via `applyTopLevel`).
 mapBlocksBottomUp :: Boolean -> (Array JsStmt -> Array JsStmt) -> Array JsStmt -> Array JsStmt
-mapBlocksBottomUp applyTopLevel f stmts =
+mapBlocksBottomUp applyTopLevel f = mapBlocksBottomUpWithParams applyTopLevel (\_ -> f)
+
+-- | Like `mapBlocksBottomUp`, passing the lexical parameter set of the
+-- | immediately enclosing `JsArrow` (or `Set.empty` for control-flow blocks).
+mapBlocksBottomUpWithParams
+  :: Boolean -> (Set JsIdent -> Array JsStmt -> Array JsStmt) -> Array JsStmt -> Array JsStmt
+mapBlocksBottomUpWithParams applyTopLevel f stmts =
   let
     descended = map descendStmt stmts
   in
-    if applyTopLevel then f descended else descended
+    if applyTopLevel then f Set.empty descended else descended
   where
-  descendBlock bs = f (map descendStmt bs)
+  descendBlock scopeParams bs = f scopeParams (map descendStmt bs)
 
   descendStmt = case _ of
     JsConst bs -> JsConst (map (\(Tuple id e) -> Tuple id (descendExpr e)) bs)
     JsLet bs -> JsLet (map (\(Tuple id mb) -> Tuple id (map descendExpr mb)) bs)
     JsExprStmt e -> JsExprStmt (descendExpr e)
     JsReturn mb -> JsReturn (map descendExpr mb)
-    JsIf c t el -> JsIf (descendExpr c) (descendBlock t) (descendBlock el)
-    JsWhile c b -> JsWhile (descendExpr c) (descendBlock b)
+    JsIf c t el -> JsIf (descendExpr c) (descendBlock Set.empty t) (descendBlock Set.empty el)
+    JsWhile c b -> JsWhile (descendExpr c) (descendBlock Set.empty b)
     JsFor r -> JsFor r
       { initExpr = descendExpr r.initExpr
       , endIdent = map (\(Tuple id e) -> Tuple id (descendExpr e)) r.endIdent
       , cond = descendExpr r.cond
       , step = descendExpr r.step
-      , body = descendBlock r.body
+      , body = descendBlock Set.empty r.body
       }
-    JsForIn r -> JsForIn r { objExpr = descendExpr r.objExpr, body = descendBlock r.body }
-    JsLabeled l b -> JsLabeled l (descendBlock b)
+    JsForIn r -> JsForIn r { objExpr = descendExpr r.objExpr, body = descendBlock Set.empty r.body }
+    JsLabeled l b -> JsLabeled l (descendBlock Set.empty b)
     JsSwitch scrut cases def ->
       JsSwitch (descendExpr scrut)
-        (map (\(Tuple k b) -> Tuple (descendExpr k) (descendBlock b)) cases)
-        (descendBlock def)
+        (map (\(Tuple k b) -> Tuple (descendExpr k) (descendBlock Set.empty b)) cases)
+        (descendBlock Set.empty def)
     other -> other
 
   descendExpr = case _ of
@@ -215,7 +222,7 @@ mapBlocksBottomUp applyTopLevel f stmts =
     JsIndex a b -> JsIndex (descendExpr a) (descendExpr b)
     JsCall fn args -> JsCall (descendExpr fn) (map descendArr args)
     JsNew fn args -> JsNew (descendExpr fn) (map descendArr args)
-    JsArrow params body -> JsArrow params (descendBlock body)
+    JsArrow params body -> JsArrow params (descendBlock (Set.fromFoldable params) body)
     JsUnary op e -> JsUnary op (descendExpr e)
     JsBinary op a b -> JsBinary op (descendExpr a) (descendExpr b)
     JsTernary c t el -> JsTernary (descendExpr c) (descendExpr t) (descendExpr el)

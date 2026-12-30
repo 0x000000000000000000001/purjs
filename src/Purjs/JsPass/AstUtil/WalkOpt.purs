@@ -4,6 +4,7 @@
 module Purjs.JsPass.AstUtil.WalkOpt
   ( mapArrayOpt
   , mapBlocksBottomUpOpt
+  , mapBlocksBottomUpWithParamsOpt
   , mapExprsBottomUpOpt
   ) where
 
@@ -12,10 +13,13 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Set (Set)
+import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsExpr(..)
+  , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
   )
@@ -94,16 +98,25 @@ mapPairOpt fa fb (Tuple a b) = case fa a, fb b of
 -- | AST allocations whenever neither children nor `f` modify any block.
 mapBlocksBottomUpOpt
   :: Boolean -> (Array JsStmt -> Maybe (Array JsStmt)) -> Array JsStmt -> Maybe (Array JsStmt)
-mapBlocksBottomUpOpt applyTopLevel f stmts =
+mapBlocksBottomUpOpt applyTopLevel f = mapBlocksBottomUpWithParamsOpt applyTopLevel (\_ -> f)
+
+-- | Like `mapBlocksBottomUpOpt`, passing the enclosing `JsArrow` parameters
+-- | (or `Set.empty` for control-flow blocks) to `f`.
+mapBlocksBottomUpWithParamsOpt
+  :: Boolean
+  -> (Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt))
+  -> Array JsStmt
+  -> Maybe (Array JsStmt)
+mapBlocksBottomUpWithParamsOpt applyTopLevel f stmts =
   case mapArrayOpt (walkStmtOpt descendBlock descendExpr) stmts of
-    Nothing -> if applyTopLevel then f stmts else Nothing
+    Nothing -> if applyTopLevel then f Set.empty stmts else Nothing
     Just descended ->
-      if applyTopLevel then Just (fromMaybe descended (f descended))
+      if applyTopLevel then Just (fromMaybe descended (f Set.empty descended))
       else Just descended
   where
-  descendBlock bs = case mapArrayOpt (walkStmtOpt descendBlock descendExpr) bs of
-    Nothing -> f bs
-    Just bs' -> Just (fromMaybe bs' (f bs'))
+  descendBlock scopeParams bs = case mapArrayOpt (walkStmtOpt descendBlock descendExpr) bs of
+    Nothing -> f scopeParams bs
+    Just bs' -> Just (fromMaybe bs' (f scopeParams bs'))
 
   descendExpr e = walkExprOpt descendBlock descendExpr e
 
@@ -111,14 +124,14 @@ mapBlocksBottomUpOpt applyTopLevel f stmts =
 mapExprsBottomUpOpt :: (JsExpr -> Maybe JsExpr) -> Array JsStmt -> Maybe (Array JsStmt)
 mapExprsBottomUpOpt f = mapArrayOpt goStmt
   where
-  goBlock bs = mapArrayOpt goStmt bs
+  goBlock _ bs = mapArrayOpt goStmt bs
   goStmt s = walkStmtOpt goBlock goExpr s
   goExpr expr = case walkExprOpt goBlock goExpr expr of
     Nothing -> f expr
     Just inner' -> Just (fromMaybe inner' (f inner'))
 
 walkStmtOpt
-  :: (Array JsStmt -> Maybe (Array JsStmt))
+  :: (Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt))
   -> (JsExpr -> Maybe JsExpr)
   -> JsStmt
   -> Maybe JsStmt
@@ -127,10 +140,10 @@ walkStmtOpt onBlock onExpr = case _ of
   JsLet bs -> map JsLet (mapNeaOpt (mapTupleMaybeSndOpt onExpr) bs)
   JsExprStmt e -> map JsExprStmt (onExpr e)
   JsReturn mb -> map JsReturn (mapMaybeOpt onExpr mb)
-  JsIf c t el -> case onExpr c, onBlock t, onBlock el of
+  JsIf c t el -> case onExpr c, onBlock Set.empty t, onBlock Set.empty el of
     Nothing, Nothing, Nothing -> Nothing
     mc, mt, mel -> Just (JsIf (fromMaybe c mc) (fromMaybe t mt) (fromMaybe el mel))
-  JsWhile c b -> case onExpr c, onBlock b of
+  JsWhile c b -> case onExpr c, onBlock Set.empty b of
     Nothing, Nothing -> Nothing
     mc, mb -> Just (JsWhile (fromMaybe c mc) (fromMaybe b mb))
   JsFor r ->
@@ -139,7 +152,7 @@ walkStmtOpt onBlock onExpr = case _ of
       me = mapMaybeOpt (mapTupleSndOpt onExpr) r.endIdent
       mc = onExpr r.cond
       ms = onExpr r.step
-      mb = onBlock r.body
+      mb = onBlock Set.empty r.body
     in
       case mi, me, mc, ms, mb of
         Nothing, Nothing, Nothing, Nothing, Nothing -> Nothing
@@ -153,17 +166,18 @@ walkStmtOpt onBlock onExpr = case _ of
                 , body = fromMaybe r.body mb
                 }
             )
-  JsForIn r -> case onExpr r.objExpr, onBlock r.body of
+  JsForIn r -> case onExpr r.objExpr, onBlock Set.empty r.body of
     Nothing, Nothing -> Nothing
     mo, mb -> Just (JsForIn r { objExpr = fromMaybe r.objExpr mo, body = fromMaybe r.body mb })
-  JsLabeled l b -> map (JsLabeled l) (onBlock b)
-  JsSwitch s cs d -> case onExpr s, mapArrayOpt (mapPairOpt onExpr onBlock) cs, onBlock d of
-    Nothing, Nothing, Nothing -> Nothing
-    ms, mcs, md -> Just (JsSwitch (fromMaybe s ms) (fromMaybe cs mcs) (fromMaybe d md))
+  JsLabeled l b -> map (JsLabeled l) (onBlock Set.empty b)
+  JsSwitch s cs d ->
+    case onExpr s, mapArrayOpt (mapPairOpt onExpr (onBlock Set.empty)) cs, onBlock Set.empty d of
+      Nothing, Nothing, Nothing -> Nothing
+      ms, mcs, md -> Just (JsSwitch (fromMaybe s ms) (fromMaybe cs mcs) (fromMaybe d md))
   _ -> Nothing
 
 walkExprOpt
-  :: (Array JsStmt -> Maybe (Array JsStmt))
+  :: (Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt))
   -> (JsExpr -> Maybe JsExpr)
   -> JsExpr
   -> Maybe JsExpr
@@ -182,7 +196,7 @@ walkExprOpt onBlock onExpr = case _ of
   JsNew fn args -> case onExpr fn, mapArrayOpt onArr args of
     Nothing, Nothing -> Nothing
     mfn, margs -> Just (JsNew (fromMaybe fn mfn) (fromMaybe args margs))
-  JsArrow params body -> map (JsArrow params) (onBlock body)
+  JsArrow params body -> map (JsArrow params) (onBlock (Set.fromFoldable params) body)
   JsUnary op e -> map (JsUnary op) (onExpr e)
   JsBinary op a b -> case onExpr a, onExpr b of
     Nothing, Nothing -> Nothing

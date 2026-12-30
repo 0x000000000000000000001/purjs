@@ -11,6 +11,7 @@ module Purjs.JsPass.MaybeDeforest
 
 import Prelude
 
+import Control.Alternative ((<|>))
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl)
@@ -36,7 +37,7 @@ import Purjs.JsPass.AstUtil
   , localRefsInExpr
   , localRefsInStmts
   , mapArrayOpt
-  , mapBlocksBottomUpOpt
+  , mapBlocksBottomUpWithParamsOpt
   , mutatedVarsInStmts
   )
 import Purjs.JsPass.MaybeDeforest.Fields
@@ -88,7 +89,9 @@ runWithTagsOpt constTags stmts =
         mutated = Set.union topMut (mutatedVarsInStmts [ stmt ])
         fnUsed = Set.unions [ topDecls, allBoundInStmts [ stmt ], localRefsInStmts [ stmt ] ]
       in
-        case mapBlocksBottomUpOpt false (rewriteBlockOpt constTags mutated fnUsed) [ stmt ] of
+        case
+          mapBlocksBottomUpWithParamsOpt false (rewriteBlockOpt constTags mutated fnUsed) [ stmt ]
+          of
           Just [ s' ] -> Just s'
           _ -> Nothing
   in
@@ -99,60 +102,60 @@ type RewriteStep =
   , emitted :: Array JsStmt
   }
 
-rewriteBlock :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
-rewriteBlock constTags mutated enclosingUsed stmts =
-  fromMaybe stmts (rewriteBlockOpt constTags mutated enclosingUsed stmts)
+rewriteBlock
+  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Array JsStmt
+rewriteBlock constTags mutated enclosingUsed scopeParams stmts =
+  fromMaybe stmts (rewriteBlockOpt constTags mutated enclosingUsed scopeParams stmts)
 
 rewriteBlockOpt
-  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
-rewriteBlockOpt constTags mutated enclosingUsed stmts = scan 0
+  :: ConstTagMap
+  -> Set JsIdent
+  -> Set JsIdent
+  -> Set JsIdent
+  -> Array JsStmt
+  -> Maybe (Array JsStmt)
+rewriteBlockOpt constTags mutated enclosingUsed scopeParams stmts = scan 0
   where
   len = Array.length stmts
-  blkUsed = Set.unions [ enclosingUsed, allBoundInStmts stmts, localRefsInStmts stmts ]
+  blkUsed = Set.unions [ enclosingUsed, scopeParams, allBoundInStmts stmts, localRefsInStmts stmts ]
 
   scan ix
     | ix >= len = Nothing
-    | otherwise = case tryRewriteAt constTags mutated blkUsed stmts ix of
+    | otherwise = case tryRewriteAt constTags mutated blkUsed scopeParams stmts ix of
         Just { nextIx, emitted } -> Just (go nextIx (Array.slice 0 ix stmts <> emitted))
         Nothing -> scan (ix + 1)
 
   go ix acc
     | ix >= len = acc
-    | otherwise = case tryRewriteAt constTags mutated blkUsed stmts ix of
+    | otherwise = case tryRewriteAt constTags mutated blkUsed scopeParams stmts ix of
         Just { nextIx, emitted } -> go nextIx (acc <> emitted)
         Nothing -> case Array.index stmts ix of
           Just s -> go (ix + 1) (Array.snoc acc s)
           Nothing -> acc
 
 tryRewriteAt
-  :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
-tryRewriteAt constTags mutated used stmts ix =
+  :: ConstTagMap
+  -> Set JsIdent
+  -> Set JsIdent
+  -> Set JsIdent
+  -> Array JsStmt
+  -> Int
+  -> Maybe RewriteStep
+tryRewriteAt constTags mutated used scopeParams stmts ix =
   let
-    rw = rewriteBlock constTags mutated used
+    rw = rewriteBlock constTags mutated used Set.empty
   in
-    case tryRewriteConstCtorBind mutated used rw stmts ix of
-      Just r -> Just r
-      Nothing -> case tryRewriteTernaryChain constTags mutated used stmts ix of
-        Just r -> Just r
-        Nothing -> case tryRewriteTwoIfs mutated used stmts ix of
-          Just r -> Just r
-          Nothing -> case tryRewriteIfElse mutated used stmts ix of
-            Just r -> Just r
-            Nothing ->
-              case tryRewriteConstTagTernary constTags mutated used rw stmts ix of
-                Just r -> Just r
-                Nothing -> case tryRewriteSingleIf constTags mutated used stmts ix of
-                  Just r -> Just r
-                  Nothing -> case tryRewriteCompoundAndIf mutated used stmts ix of
-                    Just r -> Just r
-                    Nothing ->
-                      case tryRewriteIifeChain constTags rw stmts ix of
-                        Just r -> Just r
-                        Nothing -> case tryRewriteCtorIifeConsumer mutated used rw stmts ix of
-                          Just r -> Just r
-                          Nothing -> case tryUnboxTernaryCtor mutated used rw stmts ix of
-                            Just r -> Just r
-                            Nothing -> tryLetBranchSplit used rw stmts ix
+    tryRewriteConstCtorBind mutated used scopeParams rw stmts ix
+      <|> tryRewriteTernaryChain constTags mutated used stmts ix
+      <|> tryRewriteTwoIfs mutated used stmts ix
+      <|> tryRewriteIfElse mutated used stmts ix
+      <|> tryRewriteConstTagTernary constTags mutated used rw stmts ix
+      <|> tryRewriteSingleIf constTags mutated used stmts ix
+      <|> tryRewriteCompoundAndIf mutated used stmts ix
+      <|> tryRewriteIifeChain constTags rw stmts ix
+      <|> tryRewriteCtorIifeConsumer mutated used rw stmts ix
+      <|> tryUnboxTernaryCtor mutated used rw stmts ix
+      <|> tryLetBranchSplit used rw stmts ix
 
 tryRewriteTernaryChain
   :: ConstTagMap -> Set JsIdent -> Set JsIdent -> Array JsStmt -> Int -> Maybe RewriteStep
@@ -183,7 +186,7 @@ tryRewriteTernaryChain constTags mutated used stmts ix = do
           let newStmt = JsConst (NonEmptyArray.singleton (Tuple dstId (JsTernary newCond eT' eF')))
           Just
             { nextIx: Array.length stmts
-            , emitted: rewriteBlock constTags mutated used (Array.cons newStmt restStmts)
+            , emitted: rewriteBlock constTags mutated used Set.empty (Array.cons newStmt restStmts)
             }
     _ -> Nothing
 
@@ -381,7 +384,8 @@ tryRewriteSingleIf constTags mutated used stmts ix = do
           rest' = replaceFieldReads mutated used hoistAllFall tmpId fallCtor.fields restStmts
         Just
           { nextIx: Array.length stmts
-          , emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock constTags mutated used rest'
+          , emitted: [ JsIf ifCond body1' [] ] <> rewriteBlock constTags mutated used Set.empty
+              rest'
           }
 
 matchTernaryCtorBind :: JsStmt -> Maybe (Tuple JsIdent (Tuple JsExpr (Tuple CtorApp CtorApp)))
