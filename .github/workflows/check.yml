@@ -375,7 +375,7 @@ jobs:
 
   benchmark-guard:
     needs: native-build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     defaults:
       run:
@@ -412,8 +412,11 @@ jobs:
           git -C ../polypurs fetch --depth 1 origin "$polypurs_rev"
           git -C ../polypurs checkout -q FETCH_HEAD
 
-      - name: Run polypurs compile and runtime guardrails (148/148 oracles)
-        run: node tools/test/ci-benchmark-guard.mjs --bin bin/purjs-native --polypurs ../polypurs --json bench-guard.json
+      - name: Verify polypurs README manifest sync
+        run: python3 -B ../polypurs/bin/ci/readme_manifest.py --backend purjs --check-sync
+
+      - name: Run polypurs compile and runtime guardrails (universal calibrator + all oracles)
+        run: node tools/test/ci-benchmark-guard.mjs --bin bin/purjs-native --polypurs ../polypurs --json bench-guard.json --summary-file "$GITHUB_STEP_SUMMARY"
 
       - name: Upload benchmark guardrail report
         if: always()
@@ -422,6 +425,129 @@ jobs:
           name: benchmark-guard-report
           path: purjs/bench-guard.json
           retention-days: 7
+
+  polypurs-coverage:
+    needs: native-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ['core-extra+extended', 'rewrites-0/2', 'rewrites-1/2']
+    defaults:
+      run:
+        working-directory: purjs
+    steps:
+      - name: Checkout purjs
+        uses: actions/checkout@v4
+        with:
+          path: purjs
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: purjs/package-lock.json
+
+      - name: Download purjs-native candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: purjs-native-linux-amd64
+          path: purjs/bin
+
+      - name: Verify candidate SHA-256 and fetch pinned polypurs and PBO
+        run: |
+          (cd bin && sha256sum -c purjs-native-SHA256SUMS)
+          chmod +x bin/purjs-native
+          npm ci --ignore-scripts
+          polypurs_url="$(node -p "require('./bootstrap-sources.json').benchmark.polypurs.url")"
+          polypurs_rev="$(node -p "require('./bootstrap-sources.json').benchmark.polypurs.rev")"
+          mkdir -p ../polypurs
+          git -C ../polypurs init -q
+          git -C ../polypurs remote add origin "$polypurs_url"
+          git -C ../polypurs fetch --depth 1 origin "$polypurs_rev"
+          git -C ../polypurs checkout -q FETCH_HEAD
+          pbo_url="$(node -p "require('./bootstrap-sources.json').compiler.pbo.url")"
+          pbo_rev="$(node -p "require('./tools/check/toolchain.json').pbo.revision")"
+          mkdir -p ../purescript-backend-optimizer
+          git -C ../purescript-backend-optimizer init -q
+          git -C ../purescript-backend-optimizer remote add origin "$pbo_url"
+          git -C ../purescript-backend-optimizer fetch --depth 1 origin "$pbo_rev"
+          git -C ../purescript-backend-optimizer checkout -q FETCH_HEAD
+
+      - name: Cache polypurs Spago packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/polypurs-spago
+          key: polypurs-spago-${{ runner.os }}-${{ hashFiles('purjs/bootstrap-sources.json') }}
+          restore-keys: |
+            polypurs-spago-${{ runner.os }}-
+
+      - name: Verify polypurs README manifest sync
+        run: python3 -B ../polypurs/bin/ci/readme_manifest.py --backend purjs --check-sync
+
+      - name: Run polypurs coverage slice (${{ matrix.slice }})
+        run: |
+          case "${{ matrix.slice }}" in
+            core-extra+extended)
+              python3 -B ../polypurs/bin/ci/run_suite.py \
+                --backend purjs \
+                --compiler bin/purjs-native \
+                --pbo-dir ../purescript-backend-optimizer \
+                --spago-cache ~/.cache/polypurs-spago \
+                --spago-bin "$PWD/node_modules/.bin/spago" \
+                --category core-extra \
+                --profiles release,dev \
+                --rounds 1 \
+                --summary-file "$GITHUB_STEP_SUMMARY"
+              python3 -B ../polypurs/bin/ci/run_suite.py \
+                --backend purjs \
+                --compiler bin/purjs-native \
+                --pbo-dir ../purescript-backend-optimizer \
+                --spago-cache ~/.cache/polypurs-spago \
+                --spago-bin "$PWD/node_modules/.bin/spago" \
+                --category extended \
+                --profiles release \
+                --rounds 1 \
+                --summary-file "$GITHUB_STEP_SUMMARY"
+              ;;
+            rewrites-0/2)
+              python3 -B ../polypurs/bin/ci/run_suite.py \
+                --backend purjs \
+                --compiler bin/purjs-native \
+                --pbo-dir ../purescript-backend-optimizer \
+                --spago-cache ~/.cache/polypurs-spago \
+                --spago-bin "$PWD/node_modules/.bin/spago" \
+                --category rewrites \
+                --shard 0/2 \
+                --profiles release \
+                --rounds 1 \
+                --summary-file "$GITHUB_STEP_SUMMARY"
+              ;;
+            rewrites-1/2)
+              python3 -B ../polypurs/bin/ci/run_suite.py \
+                --backend purjs \
+                --compiler bin/purjs-native \
+                --pbo-dir ../purescript-backend-optimizer \
+                --spago-cache ~/.cache/polypurs-spago \
+                --spago-bin "$PWD/node_modules/.bin/spago" \
+                --category rewrites \
+                --shard 1/2 \
+                --profiles release \
+                --rounds 1 \
+                --summary-file "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "Unknown slice: ${{ matrix.slice }}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Verify working tree stays clean
+        run: |
+          rm -f bin/purjs-native-SHA256SUMS
+          test -z "$(git status --porcelain --untracked-files=all)"
 
   private-corpus-gate:
     needs: native-build
