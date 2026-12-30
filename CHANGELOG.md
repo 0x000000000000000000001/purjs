@@ -2,6 +2,16 @@
 
 All notable changes to `purjs` are documented in this file.
 
+## [1.1.1] - 2026-12-30
+
+- **Release JS pass soundness fixes (`EitherUnbox`, `ThunkSink`, `ProductDeforest.Ternary`):**
+  - `Purjs.JsPass.EitherUnbox`: added `EitherUnbox.CbCheck` mirroring `EitherUnbox.Rewrite` 1-to-1 so candidate unboxed callback parameters are only accepted when every free reference lies in a position guaranteed to be rewritten to an unboxed call or forwarding site, re-stabilized `eligibleRaw` via `pruneEligibleFixedPoint`, preserved block-declared `retAccums` across child-block shadowing (`rwChildBlock`), aligned tail `[const id = rhs, return id]` handling in `ReturnCheck`, and covered `JsLabeled`/`JsSwitch` uniformly.
+  - `Purjs.JsPass.ThunkSink`: refactored wrapper unwrapping to a top-down lexically scoped walk filtering shadowed names by rendered JS name (`identToString`) at every `JsArrow`, `JsIf`, `JsWhile`, `JsFor`, `JsForIn`, `JsLabeled`, and `JsSwitch` boundary, with cycle-safe recursive unwrapping and `JsSwitch`/shadowing guards in `ThunkSink.NullarySink` and `ThunkSink.HofInline`.
+  - `Purjs.JsPass.ProductDeforest.Ternary`: prevented eager field dereferences on literal `undefined`/`null` ternary branches (such as `MaybeDeforest.ScalarSplit` outputs) and guarded arbitrary `alt` expressions against nullish values, with rendered-name shadowing checks in `ProductDeforest`.
+  - Added multi-type Release/dev and AST-level regression suite (`tests/codegen/jspass/release-pass-soundness.mjs`).
+- **CI coverage and universal benchmark calibration:**
+  - Updated pinned `polypurs` revision to `2a555e33a35a9f1fda2d0891fcea621f0ab001af`, upgraded `tools/test/ci-benchmark-guard.mjs` to consume `polypurs/bin/ci/calibrator.mjs` (interleaved C11 multi-profile probe, emitted code size tracking, unified thresholds, and conditional Pass-2 paired ABBA escalation), and wired 100% README-driven `polypurs-coverage` shards (`core-extra+extended`, `rewrites-0/2`, `rewrites-1/2`) and `readme_manifest.py --check-sync` into `.github/workflows/check.yml`.
+
 ## [1.1.0] - 2026-12-30
 
 - **Whole-program `Purlog.Demand` reachability, multi-root pruning, and stale output cleanup:**
