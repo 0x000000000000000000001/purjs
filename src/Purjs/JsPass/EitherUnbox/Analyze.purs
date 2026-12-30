@@ -6,6 +6,7 @@ module Purjs.JsPass.EitherUnbox.Analyze
   , collectTopFns
   , findEligibleFixedPoint
   , moduleHasEitherCtor
+  , pruneEligibleFixedPoint
   ) where
 
 import Prelude
@@ -29,17 +30,14 @@ import Purjs.JsAst
   , identToString
   )
 import Purjs.JsPass.AstUtil (countLocalRefsStmts)
+import Purjs.JsPass.EitherUnbox.CbCheck (cbParamConsistent)
 import Purjs.JsPass.EitherUnbox.ReturnCheck (bodyAlwaysReturnsEither, hasAnyEitherCtor)
 import Purjs.JsPass.EitherUnbox.Uses
   ( CurriedInfo
   , FnInfo
-  , canRewriteCbCallBlock
   , collectRetAccumVars
-  , isRewritableDispatch
-  , matchDirectOrCurriedCall
   , matchEitherCtor
   , peelCurriedApp
-  , peelCurriedCall
   )
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
@@ -120,6 +118,14 @@ scanCbStmt p acc stmt
       JsForIn r ->
         if r.keyIdent == p then scanCbExpr p acc r.objExpr
         else foldl (scanCbStmt p) (scanCbExpr p acc r.objExpr) r.body
+      JsLabeled _ b -> foldl (scanCbStmt p) acc b
+      JsSwitch scrut cases def ->
+        foldl (scanCbStmt p)
+          ( foldl (\a (Tuple k b) -> foldl (scanCbStmt p) (scanCbExpr p a k) b)
+              (scanCbExpr p acc scrut)
+              cases
+          )
+          def
       _ -> acc
 
 scanCbExpr :: JsIdent -> CbScan -> JsExpr -> CbScan
@@ -191,6 +197,11 @@ moduleHasEitherCtor = Array.any checkStmt
         || checkExpr r.step
         || Array.any checkStmt r.body
     JsForIn r -> checkExpr r.objExpr || Array.any checkStmt r.body
+    JsLabeled _ b -> Array.any checkStmt b
+    JsSwitch scrut cases def ->
+      checkExpr scrut
+        || Array.any (\(Tuple k b) -> checkExpr k || Array.any checkStmt b) cases
+        || Array.any checkStmt def
     _ -> false
 
   checkExpr e = case matchEitherCtor e of
@@ -223,7 +234,14 @@ findEligibleFixedPoint curried topFns =
       , arity: Array.length tf.params
       , cbParams: tf.candCbParams
       }
-    converged = iteratePrune curried topFns (Map.fromFoldable (map mkInfo topFns))
+  in
+    pruneEligibleFixedPoint curried topFns (Map.fromFoldable (map mkInfo topFns))
+
+pruneEligibleFixedPoint
+  :: Map JsIdent CurriedInfo -> Array TopFn -> Map JsIdent FnInfo -> Map JsIdent FnInfo
+pruneEligibleFixedPoint curried topFns initial =
+  let
+    converged = iteratePrune curried topFns initial
   in
     if hasAnyEitherCtor topFns converged then converged else Map.empty
 
@@ -253,7 +271,8 @@ iteratePrune curried topFns cur =
     Nothing -> acc
     Just info ->
       let
-        validCb = Map.filterWithKey (\idx ar -> cbParamConsistent acc curried tf idx ar)
+        validCb = Map.filterWithKey
+          (\idx ar -> cbParamConsistent acc curried tf info.cbParams idx ar)
           info.cbParams
         info' = info { cbParams = validCb }
         cbIds = Set.fromFoldable $
@@ -265,130 +284,3 @@ iteratePrune curried topFns cur =
           Map.insert tf.fnId info' acc
         else
           Map.delete tf.fnId acc
-
-cbParamConsistent
-  :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> TopFn -> Int -> Int -> Boolean
-cbParamConsistent eligible curried tf idx k = case Array.index tf.params idx of
-  Nothing -> false
-  Just p -> checkCbBlock eligible curried p k true tf.body
-
-checkCbBlock
-  :: Map JsIdent FnInfo
-  -> Map JsIdent CurriedInfo
-  -> JsIdent
-  -> Int
-  -> Boolean
-  -> Array JsStmt
-  -> Boolean
-checkCbBlock eligible curried p k inDirect stmts =
-  (k > 1 || canRewriteCbCallBlock p inDirect stmts)
-    && Array.all identity (Array.mapWithIndex checkAt stmts)
-  where
-  cbSet = if k == 1 then Set.singleton p else Set.empty
-
-  checkAt ix = case _ of
-    JsConst bs
-      | [ Tuple xId (JsCall (JsArrow [] innerBody) []) ] <- NonEmptyArray.toArray bs ->
-          let
-            innerDirect = isRewritableDispatch inDirect xId stmts ix
-              && bodyAlwaysReturnsEither eligible curried cbSet (collectRetAccumVars innerBody)
-                innerBody
-          in
-            checkCbBlock eligible curried p k innerDirect innerBody
-    stmt -> checkCbStmt eligible curried p k inDirect stmt
-
-checkCbStmt
-  :: Map JsIdent FnInfo
-  -> Map JsIdent CurriedInfo
-  -> JsIdent
-  -> Int
-  -> Boolean
-  -> JsStmt
-  -> Boolean
-checkCbStmt eligible curried p k inDirect = case _ of
-  JsConst bs -> case NonEmptyArray.toArray bs of
-    [ Tuple _ (JsCall (JsVar (Qualified Nothing fnId)) [ JsArrayVal arg ]) ]
-      | k == 1 && fnId == p -> countLocalRefsStmts p [ JsExprStmt arg ] == 0
-    arr -> Array.all (\(Tuple _ e) -> checkCbExpr eligible curried p k e) arr
-  JsLet bs -> Array.all (\(Tuple _ mb) -> maybe true (checkCbExpr eligible curried p k) mb)
-    (NonEmptyArray.toArray bs)
-  JsExprStmt e -> checkCbExpr eligible curried p k e
-  JsReturn (Just (JsCall (JsVar (Qualified Nothing fnId)) [ JsArrayVal arg ]))
-    | k == 1 && fnId == p && inDirect -> countLocalRefsStmts p [ JsExprStmt arg ] == 0
-  JsReturn mb -> maybe true (checkCbExpr eligible curried p k) mb
-  JsIf c t f ->
-    checkCbExpr eligible curried p k c && checkCbBlock eligible curried p k inDirect t
-      && checkCbBlock eligible curried p k inDirect f
-  JsWhile c b -> checkCbExpr eligible curried p k c && checkCbBlock eligible curried p k inDirect b
-  JsFor r -> checkCbExpr eligible curried p k r.initExpr
-    && maybe true (\(Tuple _ e) -> checkCbExpr eligible curried p k e) r.endIdent
-    && checkCbExpr eligible curried p k r.cond
-    && checkCbExpr eligible curried p k r.step
-    && checkCbBlock eligible curried p k inDirect r.body
-  JsForIn r ->
-    checkCbExpr eligible curried p k r.objExpr
-      && (r.keyIdent == p || checkCbBlock eligible curried p k inDirect r.body)
-  _ -> true
-
-checkCbExpr :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> JsIdent -> Int -> JsExpr -> Boolean
-checkCbExpr eligible curried p k expr = case matchDirectOrCurriedCall eligible curried expr of
-  Just { info, args } ->
-    Array.all identity $ Array.mapWithIndex
-      ( \aIdx arg -> case Map.lookup aIdx info.cbParams of
-          Just expAr -> checkCbArg eligible curried p k expAr arg
-          Nothing -> checkCbExpr eligible curried p k arg
-      )
-      args
-  Nothing -> case expr of
-    JsVar (Qualified Nothing id) | id == p -> false
-    JsRuntimeCall _ args -> Array.all (checkCbExpr eligible curried p k) args
-    JsIntrinsic _ args -> Array.all (checkCbExpr eligible curried p k) args
-    JsArray elems -> Array.all (\el -> checkCbExpr eligible curried p k (arrExpr el)) elems
-    JsObject elems -> Array.all (\el -> checkCbExpr eligible curried p k (objExpr el)) elems
-    JsProp e _ -> checkCbExpr eligible curried p k e
-    JsIndex a b -> checkCbExpr eligible curried p k a && checkCbExpr eligible curried p k b
-    JsCall fn args ->
-      checkCbExpr eligible curried p k fn
-        && Array.all (\el -> checkCbExpr eligible curried p k (arrExpr el)) args
-    JsNew fn args ->
-      checkCbExpr eligible curried p k fn
-        && Array.all (\el -> checkCbExpr eligible curried p k (arrExpr el)) args
-    JsArrow ps b -> Array.elem p ps || countLocalRefsStmts p b == 0
-    JsUnary _ e -> checkCbExpr eligible curried p k e
-    JsBinary _ a b -> checkCbExpr eligible curried p k a && checkCbExpr eligible curried p k b
-    JsTernary c t f -> checkCbExpr eligible curried p k c && checkCbExpr eligible curried p k t
-      && checkCbExpr eligible curried p k f
-    JsAssign a b -> checkCbExpr eligible curried p k a && checkCbExpr eligible curried p k b
-    JsSeq es -> Array.all (checkCbExpr eligible curried p k) es
-    JsPure e -> checkCbExpr eligible curried p k e
-    JsComment _ e -> checkCbExpr eligible curried p k e
-    _ -> true
-
-checkCbArg
-  :: Map JsIdent FnInfo -> Map JsIdent CurriedInfo -> JsIdent -> Int -> Int -> JsExpr -> Boolean
-checkCbArg eligible curried p k expAr arg = case arg of
-  JsVar (Qualified Nothing id) | id == p -> k == expAr
-  JsArrow [ param ] body
-    | expAr == 1 ->
-        param == p
-          ||
-            ( bodyAlwaysReturnsEither eligible curried
-                (if k == 1 then Set.singleton p else Set.empty)
-                (collectRetAccumVars body)
-                body
-                && checkCbBlock eligible curried p k true body
-            )
-  _ -> case peelCurriedApp arg of
-    Just app | app.headId == p ->
-      k - Array.length app.args == expAr && Array.all (checkCbExpr eligible curried p k) app.args
-    _ -> case peelCurriedCall curried arg of
-      Just part
-        | part.arity - Array.length part.args == expAr
-        , Just ti <- Map.lookup part.targetId eligible ->
-            Array.all identity $ Array.mapWithIndex
-              ( \idx e -> case Map.lookup idx ti.cbParams of
-                  Just subAr -> checkCbArg eligible curried p k subAr e
-                  Nothing -> checkCbExpr eligible curried p k e
-              )
-              part.args
-      _ -> checkCbExpr eligible curried p k arg

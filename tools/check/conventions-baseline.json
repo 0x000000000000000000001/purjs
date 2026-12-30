@@ -10,7 +10,7 @@
     "src/Purjs/CodeGen/Convert.purs": 1997,
     "src/Purjs/JsPass/IifeSimplify.purs": 416,
     "src/Purjs/JsPass/LoopClean.purs": 401,
-    "src/Purjs/JsPass/ProductDeforest.purs": 408,
+    "src/Purjs/JsPass/ProductDeforest.purs": 406,
     "src/Purjs/JsPass/TcoRecordOpt.purs": 508,
     "src/Purjs/Printer.purs": 571,
     "src/Purjs/TastPass/Common/ScopeWalk.purs": 952,

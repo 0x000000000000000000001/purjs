@@ -14,10 +14,10 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NEA
 import Data.Foldable (all, any, foldl)
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), maybe)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst)
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsExpr(..)
@@ -33,7 +33,7 @@ import Purjs.JsPass.AstUtil
   , substStmts
   )
 import Purjs.JsPass.IifeSimplify.BetaReduce (extractPlainArgs)
-import Purjs.JsPass.Scope (allBoundInStmts, pickFresh, renameCollidingDecls)
+import Purjs.JsPass.Scope (allBoundInStmts, disjointRenderedNames, pickFresh, renameCollidingDecls)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 inlineLocalHofs :: Set JsIdent -> Array JsStmt -> Array JsStmt
@@ -61,7 +61,9 @@ inlineLocalHofs mutated stmts = go 0 []
           , freeVars <-
               Set.difference (localRefsInStmts body)
                 (Set.union (Set.fromFoldable params) (allBoundInStmts body))
-          , Set.isEmpty (Set.intersection freeVars (allBoundInStmts rest))
+          , boundRest <- allBoundInStmts rest
+          , disjointRenderedNames (Set.singleton fnId) boundRest
+          , disjointRenderedNames freeVars boundRest
           , Set.isEmpty (Set.intersection freeVars mutated) ->
               let
                 replaced = replaceHofCalls mutated fnId params body rest
@@ -121,6 +123,8 @@ stmtSize = foldl (\a s -> a + one s) 0
     JsFor r -> 1 + stmtSize r.body
     JsForIn r -> 1 + stmtSize r.body
     JsLabeled _ b -> 1 + stmtSize b
+    JsSwitch _ cases def ->
+      1 + foldl (\a (Tuple _ b) -> a + stmtSize b) (stmtSize def) cases
     _ -> 1
 
 hasCalledParam :: Array JsIdent -> Array JsStmt -> Boolean
@@ -142,6 +146,10 @@ hasCalledParam params = any checkStmt
     JsFor r -> checkExpr r.initExpr || checkExpr r.cond || checkExpr r.step || any checkStmt r.body
     JsForIn r -> checkExpr r.objExpr || any checkStmt r.body
     JsLabeled _ b -> any checkStmt b
+    JsSwitch scrut cases def ->
+      checkExpr scrut
+        || any (\(Tuple k b) -> checkExpr k || any checkStmt b) cases
+        || any checkStmt def
     _ -> false
 
   checkExpr = case _ of
@@ -180,9 +188,18 @@ onlySaturatedHofCalls target arity = all checkStmt
     JsReturn (Just e) -> checkExpr e
     JsIf c t f -> checkExpr c && all checkStmt t && all checkStmt f
     JsWhile c b -> checkExpr c && all checkStmt b
-    JsFor r -> checkExpr r.initExpr && checkExpr r.cond && checkExpr r.step && all checkStmt r.body
-    JsForIn r -> checkExpr r.objExpr && all checkStmt r.body
+    JsFor r ->
+      checkExpr r.initExpr && maybe true (\(Tuple _ e) -> checkExpr e) r.endIdent
+        &&
+          ( r.initIdent == target || map fst r.endIdent == Just target
+              || (checkExpr r.cond && checkExpr r.step && all checkStmt r.body)
+          )
+    JsForIn r -> checkExpr r.objExpr && (r.keyIdent == target || all checkStmt r.body)
     JsLabeled _ b -> all checkStmt b
+    JsSwitch scrut cases def ->
+      checkExpr scrut
+        && all (\(Tuple k b) -> checkExpr k && all checkStmt b) cases
+        && all checkStmt def
     _ -> true
 
   checkExpr = case _ of
@@ -232,6 +249,10 @@ hasArrowOrFnArg localFns target = any checkStmt
     JsFor r -> checkExpr r.initExpr || checkExpr r.cond || checkExpr r.step || any checkStmt r.body
     JsForIn r -> checkExpr r.objExpr || any checkStmt r.body
     JsLabeled _ b -> any checkStmt b
+    JsSwitch scrut cases def ->
+      checkExpr scrut
+        || any (\(Tuple k b) -> checkExpr k || any checkStmt b) cases
+        || any checkStmt def
     _ -> false
 
   checkExpr = case _ of
@@ -266,15 +287,16 @@ replaceHofCalls mutated target params body = map rwStmt
     JsReturn mb -> JsReturn (map rwExpr mb)
     JsIf c t f -> JsIf (rwExpr c) (map rwStmt t) (map rwStmt f)
     JsWhile c b -> JsWhile (rwExpr c) (map rwStmt b)
-    JsFor r -> JsFor r
-      { initExpr = rwExpr r.initExpr
-      , endIdent = map (\(Tuple id e) -> Tuple id (rwExpr e)) r.endIdent
-      , cond = rwExpr r.cond
-      , step = rwExpr r.step
-      , body = map rwStmt r.body
+    JsFor r -> rwFor target rwExpr rwStmt r
+    JsForIn r -> JsForIn r
+      { objExpr = rwExpr r.objExpr
+      , body = if r.keyIdent == target then r.body else map rwStmt r.body
       }
-    JsForIn r -> JsForIn r { objExpr = rwExpr r.objExpr, body = map rwStmt r.body }
     JsLabeled l b -> JsLabeled l (map rwStmt b)
+    JsSwitch scrut cases def ->
+      JsSwitch (rwExpr scrut)
+        (map (\(Tuple k b) -> Tuple (rwExpr k) (map rwStmt b)) cases)
+        (map rwStmt def)
     other -> other
 
   rwExpr = case _ of
@@ -284,12 +306,12 @@ replaceHofCalls mutated target params body = map rwStmt
           JsCall (JsArrow [] (bindArgsSafe mutated params (map rwExpr vals) body)) []
     JsRuntimeCall h args -> JsRuntimeCall h (map rwExpr args)
     JsIntrinsic op args -> JsIntrinsic op (map rwExpr args)
-    JsArray es -> JsArray (map rwArr es)
-    JsObject es -> JsObject (map rwObj es)
+    JsArray es -> JsArray (map (mapArrE rwExpr) es)
+    JsObject es -> JsObject (map (mapObjE rwExpr) es)
     JsProp e p -> JsProp (rwExpr e) p
     JsIndex a b -> JsIndex (rwExpr a) (rwExpr b)
-    JsCall fn args -> JsCall (rwExpr fn) (map rwArr args)
-    JsNew fn args -> JsNew (rwExpr fn) (map rwArr args)
+    JsCall fn args -> JsCall (rwExpr fn) (map (mapArrE rwExpr) args)
+    JsNew fn args -> JsNew (rwExpr fn) (map (mapArrE rwExpr) args)
     JsArrow ps b -> if Array.elem target ps then JsArrow ps b else JsArrow ps (map rwStmt b)
     JsUnary op e -> JsUnary op (rwExpr e)
     JsBinary op a b -> JsBinary op (rwExpr a) (rwExpr b)
@@ -300,13 +322,39 @@ replaceHofCalls mutated target params body = map rwStmt
     JsComment l e -> JsComment l (rwExpr e)
     other -> other
 
-  rwArr = case _ of
-    JsArrayVal e -> JsArrayVal (rwExpr e)
-    JsArraySpread e -> JsArraySpread (rwExpr e)
+rwFor
+  :: JsIdent
+  -> (JsExpr -> JsExpr)
+  -> (JsStmt -> JsStmt)
+  -> { initIdent :: JsIdent
+     , initExpr :: JsExpr
+     , endIdent :: Maybe (Tuple JsIdent JsExpr)
+     , cond :: JsExpr
+     , step :: JsExpr
+     , body :: Array JsStmt
+     }
+  -> JsStmt
+rwFor target rwExpr rwStmt r =
+  let
+    shadowed = r.initIdent == target || map fst r.endIdent == Just target
+  in
+    JsFor r
+      { initExpr = rwExpr r.initExpr
+      , endIdent = map (\(Tuple id e) -> Tuple id (rwExpr e)) r.endIdent
+      , cond = if shadowed then r.cond else rwExpr r.cond
+      , step = if shadowed then r.step else rwExpr r.step
+      , body = if shadowed then r.body else map rwStmt r.body
+      }
 
-  rwObj = case _ of
-    JsObjProp k e -> JsObjProp k (rwExpr e)
-    JsObjSpread e -> JsObjSpread (rwExpr e)
+mapArrE :: (JsExpr -> JsExpr) -> JsArrayElem -> JsArrayElem
+mapArrE f = case _ of
+  JsArrayVal e -> JsArrayVal (f e)
+  JsArraySpread e -> JsArraySpread (f e)
+
+mapObjE :: (JsExpr -> JsExpr) -> JsObjElem -> JsObjElem
+mapObjE f = case _ of
+  JsObjProp k e -> JsObjProp k (f e)
+  JsObjSpread e -> JsObjSpread (f e)
 
 arrE :: JsArrayElem -> JsExpr
 arrE = case _ of

@@ -34,6 +34,7 @@ import Purjs.JsPass.EitherUnbox.Analyze
   , collectTopFns
   , findEligibleFixedPoint
   , moduleHasEitherCtor
+  , pruneEligibleFixedPoint
   )
 import Purjs.JsPass.EitherUnbox.Flatten (inlineCurriedPartialAliases)
 import Purjs.JsPass.EitherUnbox.Rewrite (rewriteBoxedCallSites, rewriteStmts)
@@ -65,7 +66,8 @@ runOpt stmts0
           let
             eligible0 = findEligibleFixedPoint curried topFns
             usedSet = collectInternalEitherCallTargets eligible0 curried stmts
-            eligibleRaw = Map.filterKeys (\k -> Set.member k usedSet) eligible0
+            eligibleFiltered = Map.filterKeys (\k -> Set.member k usedSet) eligible0
+            eligibleRaw = pruneEligibleFixedPoint curried topFns eligibleFiltered
           in
             if Map.isEmpty eligibleRaw then Nothing
             else

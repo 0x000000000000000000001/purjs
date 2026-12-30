@@ -19,7 +19,7 @@ import Data.Foldable (all, foldl)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
@@ -47,7 +47,7 @@ import Purjs.JsPass.AstUtil
   )
 import Purjs.JsPass.ProductDeforest.Spread (matchPureObjSpreadAlias, simplifyObjSpreadsOpt)
 import Purjs.JsPass.ProductDeforest.Ternary (matchTernaryRecordScalarize)
-import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
+import Purjs.JsPass.Scope (allBoundInStmts, disjointRenderedNames, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), ModuleName(..), Qualified(..))
 
 run :: Array JsStmt -> Array JsStmt
@@ -84,7 +84,7 @@ runOpt stmts = case stepOpt stmts of
 
 rewriteBlockOpt :: Set JsIdent -> Array JsStmt -> Maybe (Array JsStmt)
 rewriteBlockOpt mutated stmts =
-  if not (Array.any isCandidateConst stmts) then Nothing
+  if not (Array.any (isJust <<< candidateConstId) stmts) then Nothing
   else go 0 false [] Set.empty
   where
   len = Array.length stmts
@@ -119,11 +119,6 @@ rewriteBlockOpt mutated stmts =
                       go (ix + 1) changed (Array.snoc acc stmt)
                         (Set.union accRefs (localRefsInStmt stmt))
 
-isCandidateConst :: JsStmt -> Boolean
-isCandidateConst stmt = case candidateConstId stmt of
-  Just _ -> true
-  Nothing -> false
-
 candidateConstId :: JsStmt -> Maybe JsIdent
 candidateConstId = case _ of
   JsConst bs | [ Tuple id rhs ] <- NonEmptyArray.toArray bs -> case rhs of
@@ -140,11 +135,14 @@ tryDeforestProduct mutated stmt rest = case matchProductBind stmt of
   Just (Tuple id fieldList) ->
     let
       fieldMap = Map.fromFoldable fieldList
+      innerBound = allBoundInStmts rest
     in
-      if onlySafeFieldReads mutated true id fieldMap rest then
+      if
+        disjointRenderedNames (Set.singleton id) innerBound && onlySafeFieldReads mutated true id
+          fieldMap
+          rest then
         let
           counts = countFieldReads id rest
-          innerBound = allBoundInStmts rest
           fieldRefs = foldl (\s (Tuple _ e) -> Set.union s (localRefsInExpr e)) Set.empty fieldList
           initUsed = Set.unions [ innerBound, localRefsInStmts rest, fieldRefs ]
           prepared = foldl

@@ -17,10 +17,12 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..), fst)
 import Purjs.JsAst
-  ( JsExpr(..)
+  ( JsBinaryOp(..)
+  , JsExpr(..)
   , JsIdent
   , JsObjElem(..)
   , JsStmt(..)
+  , JsUnaryOp(..)
   , identToString
   )
 import Purjs.JsPass.AstUtil
@@ -28,7 +30,7 @@ import Purjs.JsPass.AstUtil
   , localRefsInExpr
   , localRefsInStmts
   )
-import Purjs.JsPass.Scope (allBoundInStmts, pickFresh)
+import Purjs.JsPass.Scope (allBoundInStmts, disjointRenderedNames, pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type ScalarOps =
@@ -91,7 +93,9 @@ scalarizeBoth ops id cond pairsT pairsF rest =
         && all (\(Tuple k e) -> Map.member k counts || isPureExpr e) pairsF
   in
     if
-      not (Array.null usedPairs) && unusedPure && ops.onlySafe id fieldMapT rest then
+      not (Array.null usedPairs) && unusedPure
+        && disjointRenderedNames (Set.singleton id) (allBoundInStmts rest)
+        && ops.onlySafe id fieldMapT rest then
       let
         used = Set.unions
           [ allBoundInStmts rest
@@ -104,30 +108,9 @@ scalarizeBoth ops id cond pairsT pairsF rest =
       in
         map
           ( \neLets ->
-              let
-                letDecl = JsLet neLets
-                thenStmts = map
-                  ( \v -> JsExprStmt
-                      ( JsAssign (JsVar (Qualified Nothing v.varId))
-                          ( case Map.lookup v.key fieldMapT of
-                              Just e -> e
-                              Nothing -> JsUndefined
-                          )
-                      )
-                  )
-                  vars
-                elseStmts = map
-                  ( \v -> JsExprStmt
-                      ( JsAssign (JsVar (Qualified Nothing v.varId))
-                          ( case Map.lookup v.key fieldMapF of
-                              Just e -> e
-                              Nothing -> JsUndefined
-                          )
-                      )
-                  )
-                  vars
-              in
-                [ letDecl, JsIf cond thenStmts elseStmts ] <> ops.rewriteReads id repl rest
+              [ JsLet neLets
+              , JsIf cond (mkObjAssigns fieldMapT vars) (mkObjAssigns fieldMapF vars)
+              ] <> ops.rewriteReads id repl rest
           )
           (NonEmptyArray.fromArray (map (\v -> Tuple v.varId Nothing) vars))
     else Nothing
@@ -148,7 +131,10 @@ scalarizeOneSide ops id cond objOnThen pairs alt rest =
     usedPairs = Array.filter (\(Tuple k _) -> Map.member k counts) pairs
     unusedPure = all (\(Tuple k e) -> Map.member k counts || isPureExpr e) pairs
   in
-    if not (Array.null usedPairs) && unusedPure && ops.onlySafe id fieldMap rest then
+    if
+      not (Array.null usedPairs) && unusedPure
+        && disjointRenderedNames (Set.singleton id) (allBoundInStmts rest)
+        && ops.onlySafe id fieldMap rest then
       let
         used0 = Set.unions
           [ allBoundInStmts rest
@@ -164,31 +150,59 @@ scalarizeOneSide ops id cond objOnThen pairs alt rest =
           ( \neLets ->
               let
                 letDecl = JsLet neLets
-                objStmts = map
-                  ( \v -> JsExprStmt
-                      ( JsAssign (JsVar (Qualified Nothing v.varId))
-                          ( case Map.lookup v.key fieldMap of
-                              Just e -> e
-                              Nothing -> JsUndefined
-                          )
-                      )
-                  )
-                  vars
-                altRef = JsVar (Qualified Nothing altId)
-                altStmts = Array.cons (JsConst (NonEmptyArray.singleton (Tuple altId alt))) $
-                  map
-                    ( \v -> JsExprStmt
-                        (JsAssign (JsVar (Qualified Nothing v.varId)) (JsProp altRef v.key))
-                    )
-                    vars
-                ifStmt =
-                  if objOnThen then JsIf cond objStmts altStmts
-                  else JsIf cond altStmts objStmts
+                objStmts = mkObjAssigns fieldMap vars
+                ifStmt = mkOneSideIf cond objOnThen objStmts altId alt vars
               in
                 [ letDecl, ifStmt ] <> ops.rewriteReads id repl rest
           )
           (NonEmptyArray.fromArray (map (\v -> Tuple v.varId Nothing) vars))
     else Nothing
+
+mkObjAssigns
+  :: Map String JsExpr
+  -> Array { key :: String, varId :: JsIdent }
+  -> Array JsStmt
+mkObjAssigns fieldMap = map \v ->
+  JsExprStmt
+    ( JsAssign (JsVar (Qualified Nothing v.varId))
+        ( case Map.lookup v.key fieldMap of
+            Just e -> e
+            Nothing -> JsUndefined
+        )
+    )
+
+-- | Build the branch statement for one-sided ternary record scalarization.
+-- | Never eagerly dereferences literal `undefined`/`null` (e.g. from
+-- | `MaybeDeforest.ScalarSplit`), and guards arbitrary `alt` expressions
+-- | against nullish values so dead branches never throw spurious `TypeError`.
+mkOneSideIf
+  :: JsExpr
+  -> Boolean
+  -> Array JsStmt
+  -> JsIdent
+  -> JsExpr
+  -> Array { key :: String, varId :: JsIdent }
+  -> JsStmt
+mkOneSideIf cond objOnThen objStmts altId alt vars
+  | alt == JsUndefined || alt == JsNull =
+      if objOnThen then JsIf cond objStmts []
+      else JsIf (JsUnary JsNot cond) objStmts []
+  | otherwise =
+      let
+        altRef = JsVar (Qualified Nothing altId)
+        nonNullCond = JsBinary JsAnd
+          (JsBinary JsNotEq altRef JsUndefined)
+          (JsBinary JsNotEq altRef JsNull)
+        assignStmts = map
+          (\v -> JsExprStmt (JsAssign (JsVar (Qualified Nothing v.varId)) (JsProp altRef v.key)))
+          vars
+        altStmts =
+          [ JsConst (NonEmptyArray.singleton (Tuple altId alt))
+          , JsIf nonNullCond assignStmts []
+          ]
+      in
+        if objOnThen then JsIf cond objStmts altStmts
+        else JsIf cond altStmts objStmts
 
 allocFieldVars
   :: Set JsIdent

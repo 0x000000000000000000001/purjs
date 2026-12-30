@@ -66,6 +66,18 @@ collectTargetStmt eligible curried acc = case _ of
   JsForIn r ->
     foldl (collectTargetStmt eligible curried) (collectTargetExpr eligible curried acc r.objExpr)
       r.body
+  JsLabeled _ b -> foldl (collectTargetStmt eligible curried) acc b
+  JsSwitch scrut cases def ->
+    foldl (collectTargetStmt eligible curried)
+      ( foldl
+          ( \a (Tuple k b) -> foldl (collectTargetStmt eligible curried)
+              (collectTargetExpr eligible curried a k)
+              b
+          )
+          (collectTargetExpr eligible curried acc scrut)
+          cases
+      )
+      def
   _ -> acc
 
 collectTargetExpr

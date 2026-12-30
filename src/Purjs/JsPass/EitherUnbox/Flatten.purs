@@ -88,6 +88,11 @@ usedInLoopOrArrow target = A.any goStmt
     JsWhile c b -> countLocalRefsStmts target [ JsWhile c b ] > 0
     JsFor r -> countLocalRefsStmts target [ JsFor r ] > 0
     JsForIn r -> countLocalRefsStmts target [ JsForIn r ] > 0
+    JsLabeled _ b -> A.any goStmt b
+    JsSwitch scrut cases def ->
+      goExpr scrut
+        || A.any (\(Tuple k b) -> goExpr k || A.any goStmt b) cases
+        || A.any goStmt def
     _ -> false
 
   goExpr = case _ of
@@ -184,6 +189,9 @@ allReturnsAreLeft = go Set.empty
     JsWhile _ b -> go knownLeft b
     JsFor r -> go knownLeft r.body
     JsForIn r -> go knownLeft r.body
+    JsLabeled _ b -> go knownLeft b
+    JsSwitch _ cases def ->
+      A.all (\(Tuple _ b) -> go knownLeft b) cases && go knownLeft def
     _ -> true
 
 isLeftExpr :: Set JsIdent -> JsExpr -> Boolean

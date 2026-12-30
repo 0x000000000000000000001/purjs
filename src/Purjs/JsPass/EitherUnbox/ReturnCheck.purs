@@ -16,6 +16,7 @@ import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
 import Purjs.JsAst (JsExpr(..), JsIdent, JsStmt(..))
+import Purjs.JsPass.AstUtil (localRefsInStmts)
 import Purjs.JsPass.EitherUnbox.Uses
   ( CurriedInfo
   , EitherTag
@@ -48,12 +49,17 @@ checkRetStmts
   -> Array JsStmt
   -> { rets :: Int, ok :: Boolean }
   -> { rets :: Int, ok :: Boolean }
-checkRetStmts eligible curried cbIds retAccums known xs acc = case xs of
-  [ JsConst bs, JsReturn (Just (JsVar (Qualified Nothing retId))) ]
-    | [ Tuple id rhs ] <- NonEmptyArray.toArray bs
+checkRetStmts eligible curried cbIds retAccums known xs acc = case Array.unsnoc xs of
+  Just { init, last: JsReturn (Just (JsVar (Qualified Nothing retId))) }
+    | Just { init: prefix, last: JsConst bs } <- Array.unsnoc init
+    , [ Tuple id rhs ] <- NonEmptyArray.toArray bs
     , id == retId
+    , not (Set.member id (localRefsInStmts [ JsExprStmt rhs ]))
     , isEitherRetExpr eligible curried cbIds retAccums known rhs ->
-        acc { rets = acc.rets + 1 }
+        let
+          acc1 = foldl (checkRetStmt eligible curried cbIds retAccums known) acc prefix
+        in
+          if acc1.ok then acc1 { rets = acc1.rets + 1 } else acc1
   _ -> foldl (checkRetStmt eligible curried cbIds retAccums known) acc xs
 
 checkRetStmt
@@ -87,6 +93,12 @@ checkRetStmt eligible curried cbIds retAccums known acc stmt
       JsWhile _ b -> checkRetStmts eligible curried cbIds retAccums known b acc
       JsFor r -> checkRetStmts eligible curried cbIds retAccums known r.body acc
       JsForIn r -> checkRetStmts eligible curried cbIds retAccums known r.body acc
+      JsLabeled _ b -> checkRetStmts eligible curried cbIds retAccums known b acc
+      JsSwitch _ cases def ->
+        checkRetStmts eligible curried cbIds retAccums known def
+          ( foldl (\a (Tuple _ b) -> checkRetStmts eligible curried cbIds retAccums known b a) acc
+              cases
+          )
       _ -> acc
 
 isEitherRetExpr
@@ -128,6 +140,9 @@ hasAnyEitherCtor topFns eligible =
     JsWhile _ b -> stmtsHaveEitherCtor b
     JsFor r -> stmtsHaveEitherCtor r.body
     JsForIn r -> stmtsHaveEitherCtor r.body
+    JsLabeled _ b -> stmtsHaveEitherCtor b
+    JsSwitch _ cases def ->
+      Array.any (\(Tuple _ b) -> stmtsHaveEitherCtor b) cases || stmtsHaveEitherCtor def
     _ -> false
 
   exprHasCtor e = case matchEitherCtor e of

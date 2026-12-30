@@ -4,7 +4,6 @@ module Purjs.JsPass.EitherUnbox.Uses
   ( CurriedInfo
   , EitherTag(..)
   , FnInfo
-  , canRewriteCbCallBlock
   , collectCurriedWrappers
   , collectRetAccumVars
   , isRewritableDispatch
@@ -219,24 +218,6 @@ isValidRetAccum stmts target =
         other ->
           if countLocalRefsStmts target [ other ] > 0 then acc { ok = false } else acc
 
--- | Verify every `const $x = p(arg)` directly in `stmts` satisfies a rewritable
--- | Either dispatch pattern so unboxed callback params are never left boxed.
-canRewriteCbCallBlock :: JsIdent -> Boolean -> Array JsStmt -> Boolean
-canRewriteCbCallBlock p inUnboxedFn stmts = go 0
-  where
-  len = Array.length stmts
-
-  go ix
-    | ix >= len = true
-    | otherwise = case Array.index stmts ix of
-        Nothing -> true
-        Just (JsConst bs)
-          | [ Tuple xId (JsCall (JsVar (Qualified Nothing fnId)) [ JsArrayVal _ ]) ] <-
-              NonEmptyArray.toArray bs
-          , fnId == p ->
-              isRewritableDispatch inUnboxedFn xId stmts ix && go (ix + 1)
-        _ -> go (ix + 1)
-
 isRewritableDispatch :: Boolean -> JsIdent -> Array JsStmt -> Int -> Boolean
 isRewritableDispatch inUnboxedFn xId stmts ix =
   let
@@ -289,6 +270,11 @@ safeUnboxedUses inUnboxedFn target _ = Array.all checkStmt
       && checkExpr r.step
       && Array.all checkStmt r.body
     JsForIn r -> checkExpr r.objExpr && (r.keyIdent == target || Array.all checkStmt r.body)
+    JsLabeled _ b -> Array.all checkStmt b
+    JsSwitch scrut cases def ->
+      checkExpr scrut
+        && Array.all (\(Tuple k b) -> checkExpr k && Array.all checkStmt b) cases
+        && Array.all checkStmt def
     _ -> true
 
   checkExpr = case _ of
@@ -344,6 +330,11 @@ rwUseStmt inUnboxedFn target tag stmt = case stmt of
     { objExpr = rwUseExpr target tag r.objExpr
     , body = if r.keyIdent == target then r.body else map goS r.body
     }
+  JsLabeled l b -> JsLabeled l (map goS b)
+  JsSwitch scrut cases def ->
+    JsSwitch (rwUseExpr target tag scrut)
+      (map (\(Tuple k b) -> Tuple (rwUseExpr target tag k) (map goS b)) cases)
+      (map goS def)
   other -> other
   where
   goS s = rwUseStmt inUnboxedFn target tag s

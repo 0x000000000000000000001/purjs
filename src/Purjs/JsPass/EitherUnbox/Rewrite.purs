@@ -12,26 +12,24 @@ import Data.Array.NonEmpty as NonEmptyArray
 import Data.Foldable (foldl, foldr)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust)
+import Data.Maybe (Maybe(..), isJust, maybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.TraversableWithIndex (traverseWithIndex)
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), fst)
 import Purjs.JsAst
   ( JsArrayElem(..)
   , JsBinaryOp(..)
   , JsExpr(..)
   , JsIdent(..)
   , JsStmt(..)
-  , JsUnaryOp(..)
   )
 import Purjs.JsPass.AstUtil
-  ( countLocalRefsStmts
-  , declaredInStmts
-  , endsWithControlTransfer
+  ( declaredInStmts
   , localRefsInStmts
   )
-import Purjs.JsPass.EitherUnbox.Flatten (tryFlattenUnboxedIife, trySinkCallIntoIife)
+import Purjs.JsPass.EitherUnbox.Dispatch (tryMatchSingleLeftGuard, tryMatchTwoBranchDispatch)
+import Purjs.JsPass.EitherUnbox.Flatten (trySinkCallIntoIife)
 import Purjs.JsPass.EitherUnbox.ReturnCheck (bodyAlwaysReturnsEither)
 import Purjs.JsPass.EitherUnbox.Uses
   ( CurriedInfo
@@ -41,15 +39,11 @@ import Purjs.JsPass.EitherUnbox.Uses
   , matchAnyTagCheck
   , matchDirectOrCurriedCall
   , matchEitherCtor
-  , matchEitherTagCheck
-  , mkIsLeft
   , mkLeftExpr
   , peelCurriedApp
   , peelCurriedCall
-  , rewriteUnboxedUses
-  , safeUnboxedUses
   )
-import Purjs.JsPass.Scope (disjointRenderedNames, pickFresh)
+import Purjs.JsPass.Scope (pickFresh)
 import PureScript.Backend.Optimizer.CoreFn (Qualified(..))
 
 type RewriteCtx =
@@ -88,6 +82,21 @@ rewriteBoxedCallSites eligible curried scopeParams =
     }
     Map.empty
 
+dropCtxNames :: Set JsIdent -> RewriteCtx -> RewriteCtx
+dropCtxNames names ctx = ctx
+  { cbParamArities = Map.filterKeys (\id -> not (Set.member id names)) ctx.cbParamArities
+  , retAccums = Set.difference ctx.retAccums names
+  }
+
+rwChildBlock :: RewriteCtx -> Map JsIdent EitherTag -> Array JsStmt -> Array JsStmt
+rwChildBlock ctx knownTags stmts =
+  let
+    decls = declaredInStmts stmts
+    c' = dropCtxNames decls (ctx { scopeParams = Set.empty })
+    kt' = Map.filterKeys (\id -> not (Set.member id decls)) knownTags
+  in
+    rwBlock c' kt' stmts
+
 rwBlock :: RewriteCtx -> Map JsIdent EitherTag -> Array JsStmt -> Array JsStmt
 rwBlock ctx knownTags stmts = go 0 knownTags []
   where
@@ -120,7 +129,7 @@ rwSingleStmt ctx knownTags = case _ of
         in
           JsConst
             ( NonEmptyArray.singleton
-                (Tuple id (JsCall (JsArrow [] (rwBlock innerCtx Map.empty innerBody)) []))
+                (Tuple id (JsCall (JsArrow [] (rwChildBlock innerCtx Map.empty innerBody)) []))
             )
   JsReturn (Just e) | ctx.inUnboxedFn ->
     JsReturn (Just (unboxRetExpr ctx knownTags e))
@@ -132,12 +141,32 @@ rwSingleStmt ctx knownTags = case _ of
       kt = case matchAnyTagCheck c of
         Just (Tuple v tag) -> Map.insert v tag knownTags
         Nothing -> knownTags
-      childCtx = ctx { scopeParams = Set.empty }
     in
-      JsIf c (rwBlock childCtx kt t) (rwBlock childCtx knownTags f)
-  JsWhile c b -> JsWhile c (rwBlock (ctx { scopeParams = Set.empty }) knownTags b)
-  JsFor r -> JsFor (r { body = rwBlock (ctx { scopeParams = Set.empty }) knownTags r.body })
-  JsForIn r -> JsForIn (r { body = rwBlock (ctx { scopeParams = Set.empty }) knownTags r.body })
+      JsIf c (rwChildBlock ctx kt t) (rwChildBlock ctx knownTags f)
+  JsWhile c b -> JsWhile c (rwChildBlock ctx knownTags b)
+  JsFor r ->
+    let
+      forDrop = Set.insert r.initIdent (maybe Set.empty (Set.singleton <<< fst) r.endIdent)
+      c' = dropCtxNames forDrop ctx
+      kt' = Map.filterKeys (\id -> not (Set.member id forDrop)) knownTags
+    in
+      JsFor (r { body = rwChildBlock c' kt' r.body })
+  JsForIn r ->
+    let
+      c' = dropCtxNames (Set.singleton r.keyIdent) ctx
+      kt' = Map.delete r.keyIdent knownTags
+    in
+      JsForIn (r { body = rwChildBlock c' kt' r.body })
+  JsLabeled l b -> JsLabeled l (rwChildBlock ctx knownTags b)
+  JsSwitch scrut cases def ->
+    let
+      switchDecls = Set.union (declaredInStmts def)
+        (foldl (\s (Tuple _ b) -> Set.union s (declaredInStmts b)) Set.empty cases)
+      c' = dropCtxNames switchDecls ctx
+      kt' = Map.filterKeys (\id -> not (Set.member id switchDecls)) knownTags
+    in
+      JsSwitch scrut (map (\(Tuple k b) -> Tuple k (rwChildBlock c' kt' b)) cases)
+        (rwChildBlock c' kt' def)
   other -> other
 
 unboxRetExpr :: RewriteCtx -> Map JsIdent EitherTag -> JsExpr -> JsExpr
@@ -148,7 +177,7 @@ unboxRetExpr ctx knownTags expr = case matchEitherCtor expr of
     JsTernary c t f ->
       JsTernary c (unboxRetExpr ctx knownTags t) (unboxRetExpr ctx knownTags f)
     JsCall (JsArrow [] body) [] ->
-      JsCall (JsArrow [] (rwBlock (ctx { scopeParams = Set.empty }) knownTags body)) []
+      JsCall (JsArrow [] (rwChildBlock ctx knownTags body)) []
     JsCall fn args -> case rewriteEligibleCall ctx fn args of
       Just unboxedCall -> unboxedCall
       Nothing -> boxToUnboxed expr
@@ -192,121 +221,16 @@ tryRewriteUnboxedCall ctx knownTags stmts ix = do
       | ctx.inUnboxedFn && retId == xId ->
           Just { nextIx: Array.length stmts, emitted: [ JsReturn (Just callExpr) ] }
     _ ->
-      tryMatchTwoBranchDispatch ctx knownTags xId callExpr stmts ix
-        <|> tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix
-
-tryMatchTwoBranchDispatch
-  :: RewriteCtx
-  -> Map JsIdent EitherTag
-  -> JsIdent
-  -> JsExpr
-  -> Array JsStmt
-  -> Int
-  -> Maybe { nextIx :: Int, emitted :: Array JsStmt }
-tryMatchTwoBranchDispatch ctx knownTags xId callExpr stmts ix = do
-  s1 <- Array.index stmts (ix + 1)
-  Tuple t1 b1 <- matchTagIf xId s1
-  s2 <- Array.index stmts (ix + 2)
-  Tuple t2 b2 <- matchTagIf xId s2
-  if t1 == t2 then Nothing
-  else do
-    let
-      restStart = ix + 3
-      hasFail = case Array.index stmts restStart of
-        Just (JsExprStmt (JsRuntimeCall "fail" [])) -> true
-        _ -> false
-      afterIdx = if hasFail then restStart + 1 else restStart
-      afterStmts = Array.drop afterIdx stmts
-    if countLocalRefsStmts xId afterStmts > 0 then Nothing
-    else if not (endsWithControlTransfer b1 && endsWithControlTransfer b2) then Nothing
-    else if
-      not (safeUnboxedUses ctx.inUnboxedFn xId t1 b1 && safeUnboxedUses ctx.inUnboxedFn xId t2 b2) then
-      Nothing
-    else
       let
-        childCtx = ctx { scopeParams = Set.empty }
-        b1' = rwBlock childCtx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
-        b2' = rwBlock childCtx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t2 b2)
-        guard1 =
-          if t1 == TagLeft then mkIsLeft (JsVar (Qualified Nothing xId))
-          else JsUnary JsNot (mkIsLeft (JsVar (Qualified Nothing xId)))
-        bindStmt = JsConst (NonEmptyArray.singleton (Tuple xId callExpr))
-        beforeStmts = Array.take ix stmts
-        outerScopeNames = Set.unions
-          [ ctx.scopeParams
-          , declaredInStmts beforeStmts
-          , Set.singleton xId
-          , declaredInStmts afterStmts
-          , localRefsInStmts afterStmts
-          ]
-        canSpliceB2 = disjointRenderedNames (declaredInStmts b2') outerScopeNames
-        flattenOuterNames = Set.unions
-          [ outerScopeNames, declaredInStmts b2', localRefsInStmts b2' ]
-        dispatchStmts =
-          if canSpliceB2 then Array.cons (JsIf guard1 b1' []) b2'
-          else [ JsIf guard1 b1' b2' ]
+        cb =
+          { inUnboxedFn: ctx.inUnboxedFn
+          , scopeParams: ctx.scopeParams
+          , rwSame: rwBlock ctx
+          , rwChild: rwChildBlock ctx
+          }
       in
-        case
-          if ctx.inUnboxedFn && t1 == TagLeft && canSpliceB2 then
-            tryFlattenUnboxedIife xId callExpr b1' b2' flattenOuterNames
-          else Nothing
-          of
-          Just flat -> Just { nextIx: afterIdx, emitted: flat }
-          Nothing -> Just { nextIx: afterIdx, emitted: Array.cons bindStmt dispatchStmts }
-
-tryMatchSingleLeftGuard
-  :: RewriteCtx
-  -> Map JsIdent EitherTag
-  -> JsIdent
-  -> JsExpr
-  -> Array JsStmt
-  -> Int
-  -> Maybe { nextIx :: Int, emitted :: Array JsStmt }
-tryMatchSingleLeftGuard ctx knownTags xId callExpr stmts ix = do
-  let rest = Array.drop (ix + 1) stmts
-  { head: s1, tail } <- Array.uncons rest
-  Tuple t1 b1 <- matchTagIf xId s1
-  if not (endsWithControlTransfer b1) then Nothing
-  else
-    let
-      t2 = if t1 == TagLeft then TagRight else TagLeft
-    in
-      if
-        not
-          (safeUnboxedUses ctx.inUnboxedFn xId t1 b1 && safeUnboxedUses ctx.inUnboxedFn xId t2 tail) then
-        Nothing
-      else
-        let
-          b1' = rwBlock (ctx { scopeParams = Set.empty }) knownTags
-            (rewriteUnboxedUses ctx.inUnboxedFn xId t1 b1)
-          tail' = rwBlock ctx knownTags (rewriteUnboxedUses ctx.inUnboxedFn xId t2 tail)
-          guard1 =
-            if t1 == TagLeft then mkIsLeft (JsVar (Qualified Nothing xId))
-            else JsUnary JsNot (mkIsLeft (JsVar (Qualified Nothing xId)))
-          bindStmt = JsConst (NonEmptyArray.singleton (Tuple xId callExpr))
-          beforeStmts = Array.take ix stmts
-          flattenOuterNames = Set.unions
-            [ ctx.scopeParams
-            , declaredInStmts beforeStmts
-            , Set.singleton xId
-            , declaredInStmts tail'
-            , localRefsInStmts tail'
-            ]
-        in
-          case
-            if ctx.inUnboxedFn && t1 == TagLeft then
-              tryFlattenUnboxedIife xId callExpr b1' tail' flattenOuterNames
-            else Nothing
-            of
-            Just flat -> Just { nextIx: Array.length stmts, emitted: flat }
-            Nothing ->
-              Just
-                { nextIx: Array.length stmts, emitted: [ bindStmt, JsIf guard1 b1' [] ] <> tail' }
-
-matchTagIf :: JsIdent -> JsStmt -> Maybe (Tuple EitherTag (Array JsStmt))
-matchTagIf xId = case _ of
-  JsIf c body [] | Just tag <- matchEitherTagCheck xId c -> Just (Tuple tag body)
-  _ -> Nothing
+        tryMatchTwoBranchDispatch cb knownTags xId callExpr stmts ix
+          <|> tryMatchSingleLeftGuard cb knownTags xId callExpr stmts ix
 
 matchEligibleCallBind :: RewriteCtx -> JsStmt -> Maybe (Tuple JsIdent JsExpr)
 matchEligibleCallBind ctx = case _ of
@@ -320,9 +244,10 @@ matchEligibleCallBind ctx = case _ of
               innerAccums
               innerBody then
             let
+              innerCbs = Map.filterKeys (\id -> not (Set.member id (declaredInStmts innerBody)))
+                ctx.cbParamArities
               innerUnboxed =
-                rewriteStmts ctx.eligible ctx.curried ctx.cbParamArities innerAccums Set.empty
-                  innerBody
+                rewriteStmts ctx.eligible ctx.curried innerCbs innerAccums Set.empty innerBody
             in
               Just (Tuple xId (JsCall (JsArrow [] innerUnboxed) []))
           else Nothing
@@ -351,7 +276,8 @@ unboxCbArgZeroAlloc :: RewriteCtx -> Int -> JsExpr -> Maybe JsExpr
 unboxCbArgZeroAlloc ctx expAr arg = case arg of
   JsVar (Qualified Nothing id)
     | Map.lookup id ctx.cbParamArities == Just expAr -> Just arg
-    | expAr == 1
+    | not (Map.member id ctx.cbParamArities)
+    , expAr == 1
     , Just info <- Map.lookup id ctx.eligible
     , info.arity == 1
     , Map.isEmpty info.cbParams ->
@@ -369,10 +295,10 @@ unboxCbArgZeroAlloc ctx expAr arg = case arg of
               )
           else Nothing
   _ -> case peelCurriedApp arg of
-    Just app
-      | Just pAr <- Map.lookup app.headId ctx.cbParamArities
-      , pAr - Array.length app.args == expAr ->
-          Just arg
+    Just app | Map.member app.headId ctx.cbParamArities ->
+      case Map.lookup app.headId ctx.cbParamArities of
+        Just pAr | pAr - Array.length app.args == expAr -> Just arg
+        _ -> Nothing
     _ -> case peelCurriedCall ctx.curried arg of
       Just part
         | part.arity - Array.length part.args == expAr
