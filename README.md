@@ -151,7 +151,7 @@ Lower is better. Measured on Apple M4 Pro (macOS arm64, Node 24 / V8, Bun). Full
 
 ![Runtime comparison ratio vs purs JS across 151 benchmarks: purjs vs JS FFI, Arista backend-es, iris, and purs JS (lower is better)](docs/assets/bench-runtime-ratio-js.svg?v=044b65a6)
 
-<sub>Source table: [151 benchmarks](https://github.com/0x000000000000000000001/polypurs#javascript)<br>Related tables: [Full-suite comparison](https://github.com/0x000000000000000000001/polypurs#c-reference) · [Extended](https://github.com/0x000000000000000000001/polypurs#extended-results) · [Applications](https://github.com/0x000000000000000000001/polypurs#application-results)</sub>
+<sub>Source table: [151 benchmarks](https://github.com/0x000000000000000000001/polypurs#javascript)<br>Related tables: [Full-suite comparison](https://github.com/0x000000000000000000001/polypurs#c-reference) · [Extended](https://github.com/0x000000000000000000001/polypurs#extended-results) · [HTTP Server](https://github.com/0x000000000000000000001/polypurs#http-server-benchmark-results) · [Applications](https://github.com/0x000000000000000000001/polypurs#application-results)</sub>
 
 ### Compilation
 

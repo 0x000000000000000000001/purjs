@@ -9,6 +9,9 @@
 //     contractual array loop lowering, valid ESM entry)
 //   - Emitted JS code size tracking (+2% warn / +5% fail against calibrated baseline)
 //   - 100% exact oracle validation across all benchmarks via polypurs validate.py
+//   - Incremental cache invariants (.mu-cache + .purjs-cache): warm no-op (Release
+//     and --dev), entry literal edit, entry structural edit, and shared Bench.purs
+//     utility edit proving mu + backend per-binding early cutoff
 //
 // Layer 2 (universal ~50ms C11 multi-profile probe + conditional Pass-2 ABBA):
 //   - Interleaves polypurs universal probe (cpu_alu + mem_alloc) before and after
@@ -18,6 +21,7 @@
 //     baseline JSON with probe ratios is supplied)
 //   - Optional Pass-2 paired interleaved ABBA escalation (--base-compiler + --ab-on-alert):
 //     runs only when Pass-1 crosses alert thresholds (+5% blocking confirmation gate)
+//   - Generous wall-clock anti-explosion caps on incremental rebuild scenarios
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,6 +32,232 @@ import { runSpagoFetch } from './spago-helper.mjs';
 const rootDir = fileURLToPath(new URL('../..', import.meta.url));
 const M4_PRO_CPU_PROBE_MS = 28.5;
 const M4_PRO_148_BASELINE_MS = 38.1;
+
+export const DEFAULT_INCREMENTAL_CAPS = Object.freeze({
+  maxWarmNoopMs: 10000,
+  maxIncSingleMs: 15000,
+  maxIncSharedMs: 20000,
+});
+
+export function parseCompileOutput(stderr) {
+  const text = typeof stderr === 'string' ? stderr : '';
+  const muMatch = text.match(/\[purjs\] mu: (\d+) compiled, (\d+) cached \((\d+) total\)/);
+  const cacheMatch = text.match(/\[purjs\] cache: (\d+) hits, (\d+) misses, (\d+) stores/);
+  const totalMatch = text.match(/\[purjs\] backend total: (\d+) ms/);
+  const profileMatch = text.match(/\[purjs\] build-profile: (\{.+\})/);
+
+  let profile = null;
+  if (profileMatch) {
+    try {
+      profile = JSON.parse(profileMatch[1]);
+    } catch {
+      profile = null;
+    }
+  }
+
+  return {
+    muCompiled: muMatch ? Number(muMatch[1]) : null,
+    muCached: muMatch ? Number(muMatch[2]) : null,
+    muTotal: muMatch ? Number(muMatch[3]) : null,
+    cacheHits: cacheMatch ? Number(cacheMatch[1]) : null,
+    cacheMisses: cacheMatch ? Number(cacheMatch[2]) : null,
+    cacheStores: cacheMatch ? Number(cacheMatch[3]) : null,
+    backendTotalMs: totalMatch ? Number(totalMatch[1]) : null,
+    profile,
+  };
+}
+
+function isPositiveInt(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0;
+}
+
+function isNonNegativeInt(v) {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0;
+}
+
+export function evaluateIncrementalChecks({
+  warmNoop,
+  entryLiteral,
+  entryStructural,
+  sharedUtility,
+  devWarmNoop = null,
+  opts = {},
+} = {}) {
+  const skipDevRun = Boolean(opts?.skipDevRun);
+  const maxWarmNoopMs = opts?.maxWarmNoopMs ?? DEFAULT_INCREMENTAL_CAPS.maxWarmNoopMs;
+  const maxIncSingleMs = opts?.maxIncSingleMs ?? DEFAULT_INCREMENTAL_CAPS.maxIncSingleMs;
+  const maxIncSharedMs = opts?.maxIncSharedMs ?? DEFAULT_INCREMENTAL_CAPS.maxIncSharedMs;
+
+  const failures = [];
+  const checks = {};
+
+  const checkScenario = (key, sample, capMs, validateLayer1) => {
+    const scenarioFailures = [];
+    if (!sample || typeof sample !== 'object') {
+      scenarioFailures.push(`Layer 1 incremental (${key}): missing compile sample`);
+    } else {
+      validateLayer1(sample, scenarioFailures);
+
+      if (sample.profile && sample.profile.status && sample.profile.status !== 'completed') {
+        scenarioFailures.push(
+          `Layer 1 incremental (${key}): build-profile status=${sample.profile.status}`,
+        );
+      }
+
+      const elapsedMs = sample.wallMs ?? sample.backendTotalMs;
+      if (elapsedMs != null) {
+        if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+          scenarioFailures.push(
+            `Layer 2 incremental (${key}): invalid wall-clock duration ${String(elapsedMs)}`,
+          );
+        } else if (elapsedMs > capMs) {
+          scenarioFailures.push(
+            `Layer 2 incremental (${key}): wall-clock ceiling exceeded (${elapsedMs.toFixed(1)} ms > ${capMs} ms)`,
+          );
+        }
+      }
+    }
+
+    checks[key] = {
+      status: scenarioFailures.length === 0 ? 'pass' : 'fail',
+      capMs,
+      failures: scenarioFailures,
+    };
+    failures.push(...scenarioFailures);
+  };
+
+  // Active backend cache module count may be <= muTotal when Purlog.Demand prunes dead modules.
+  const warmCacheTotal =
+    isNonNegativeInt(warmNoop?.cacheHits) &&
+    isNonNegativeInt(warmNoop?.cacheMisses) &&
+    warmNoop.cacheHits + warmNoop.cacheMisses > 0
+      ? warmNoop.cacheHits + warmNoop.cacheMisses
+      : null;
+
+  checkScenario('warm_noop', warmNoop, maxWarmNoopMs, (s, errs) => {
+    if (!isPositiveInt(s.muTotal)) {
+      errs.push(`Layer 1 incremental (warm_noop): missing/invalid muTotal (${s.muTotal})`);
+    }
+    if (s.muCompiled !== 0) {
+      errs.push(`Layer 1 incremental (warm_noop): expected muCompiled=0, got ${s.muCompiled}`);
+    }
+    if (!isPositiveInt(s.muCached) || s.muCached !== s.muTotal) {
+      errs.push(
+        `Layer 1 incremental (warm_noop): expected muCached===muTotal (${s.muTotal}), got ${s.muCached}`,
+      );
+    }
+    if (s.cacheMisses !== 0) {
+      errs.push(`Layer 1 incremental (warm_noop): expected cacheMisses=0, got ${s.cacheMisses}`);
+    }
+    if (s.cacheStores !== 0) {
+      errs.push(`Layer 1 incremental (warm_noop): expected cacheStores=0, got ${s.cacheStores}`);
+    }
+    if (s.cacheHits !== undefined && !isPositiveInt(s.cacheHits)) {
+      errs.push(`Layer 1 incremental (warm_noop): expected cacheHits>0, got ${s.cacheHits}`);
+    }
+    if (Array.isArray(s.profile?.modules)) {
+      const optimized = s.profile.modules.filter((m) => m && m.source === 'optimized');
+      if (optimized.length > 0) {
+        const preview = optimized
+          .slice(0, 5)
+          .map((m) => m.name || '?')
+          .join(', ');
+        errs.push(
+          `Layer 1 incremental (warm_noop): expected 0 optimized modules in build-profile, got ${optimized.length} (${preview})`,
+        );
+      }
+    }
+  });
+
+  const validateSingleEntryEdit = (key) => (s, errs) => {
+    if (!isPositiveInt(s.muTotal)) {
+      errs.push(`Layer 1 incremental (${key}): missing/invalid muTotal (${s.muTotal})`);
+    }
+    if (s.muCompiled !== 1) {
+      errs.push(`Layer 1 incremental (${key}): expected muCompiled=1, got ${s.muCompiled}`);
+    }
+    if (s.muCached !== undefined && isPositiveInt(s.muTotal) && s.muCached !== s.muTotal - 1) {
+      errs.push(
+        `Layer 1 incremental (${key}): expected muCached=${s.muTotal - 1}, got ${s.muCached}`,
+      );
+    }
+    if (s.cacheMisses !== 1) {
+      errs.push(`Layer 1 incremental (${key}): expected cacheMisses=1, got ${s.cacheMisses}`);
+    }
+    const expectedCacheTotal = warmCacheTotal ?? (isPositiveInt(s.muTotal) ? s.muTotal : null);
+    if (expectedCacheTotal == null) {
+      errs.push(
+        `Layer 1 incremental (${key}): cannot validate cacheHits without valid module count`,
+      );
+    } else if (s.cacheHits !== expectedCacheTotal - 1) {
+      const detail =
+        expectedCacheTotal !== s.muTotal
+          ? ` (active cache modules=${expectedCacheTotal}, muTotal=${s.muTotal})`
+          : '';
+      errs.push(
+        `Layer 1 incremental (${key}): expected cacheHits=${expectedCacheTotal - 1}${detail}, got ${s.cacheHits}`,
+      );
+    }
+  };
+
+  checkScenario(
+    'entry_literal',
+    entryLiteral,
+    maxIncSingleMs,
+    validateSingleEntryEdit('entry_literal'),
+  );
+  checkScenario(
+    'entry_structural',
+    entryStructural,
+    maxIncSingleMs,
+    validateSingleEntryEdit('entry_structural'),
+  );
+
+  checkScenario('shared_utility', sharedUtility, maxIncSharedMs, (s, errs) => {
+    if (!isPositiveInt(s.muTotal)) {
+      errs.push(`Layer 1 incremental (shared_utility): missing/invalid muTotal (${s.muTotal})`);
+    }
+    if (s.muCompiled !== 1) {
+      errs.push(`Layer 1 incremental (shared_utility): expected muCompiled=1, got ${s.muCompiled}`);
+    }
+    if (s.muCached !== undefined && isPositiveInt(s.muTotal) && s.muCached !== s.muTotal - 1) {
+      errs.push(
+        `Layer 1 incremental (shared_utility): expected muCached=${s.muTotal - 1}, got ${s.muCached}`,
+      );
+    }
+    if (!isNonNegativeInt(s.cacheMisses) || s.cacheMisses < 1 || s.cacheMisses > 3) {
+      errs.push(
+        `Layer 1 incremental (shared_utility): expected 1 <= cacheMisses <= 3, got ${s.cacheMisses}`,
+      );
+    }
+  });
+
+  if (skipDevRun) {
+    checks.dev_warm_noop = { status: 'skipped', capMs: maxWarmNoopMs, failures: [] };
+  } else {
+    checkScenario('dev_warm_noop', devWarmNoop, maxWarmNoopMs, (s, errs) => {
+      if (!isPositiveInt(s.muTotal)) {
+        errs.push(`Layer 1 incremental (dev_warm_noop): missing/invalid muTotal (${s.muTotal})`);
+      }
+      if (s.muCompiled !== 0) {
+        errs.push(
+          `Layer 1 incremental (dev_warm_noop): expected muCompiled=0, got ${s.muCompiled}`,
+        );
+      }
+      if (s.muCached !== undefined && isPositiveInt(s.muTotal) && s.muCached !== s.muTotal) {
+        errs.push(
+          `Layer 1 incremental (dev_warm_noop): expected muCached===muTotal (${s.muTotal}), got ${s.muCached}`,
+        );
+      }
+    });
+  }
+
+  return {
+    ok: failures.length === 0,
+    checks,
+    failures,
+  };
+}
 
 function runCmd(cmd, args, opts = {}) {
   const t0 = performance.now();
@@ -59,6 +289,10 @@ function parseArgs(argv) {
     totalMultiplier: 3.5,
     relCompileCapMs: 60000,
     devCompileCapMs: 45000,
+    skipDevRun: false,
+    maxWarmNoopMs: DEFAULT_INCREMENTAL_CAPS.maxWarmNoopMs,
+    maxIncSingleMs: DEFAULT_INCREMENTAL_CAPS.maxIncSingleMs,
+    maxIncSharedMs: DEFAULT_INCREMENTAL_CAPS.maxIncSharedMs,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -74,6 +308,10 @@ function parseArgs(argv) {
     else if (a === '--total-multiplier') out.totalMultiplier = Number(argv[++i]);
     else if (a === '--rel-compile-cap-ms') out.relCompileCapMs = Number(argv[++i]);
     else if (a === '--dev-compile-cap-ms') out.devCompileCapMs = Number(argv[++i]);
+    else if (a === '--skip-dev-run') out.skipDevRun = true;
+    else if (a === '--max-warm-noop-ms') out.maxWarmNoopMs = Number(argv[++i]);
+    else if (a === '--max-inc-single-ms') out.maxIncSingleMs = Number(argv[++i]);
+    else if (a === '--max-inc-shared-ms') out.maxIncSharedMs = Number(argv[++i]);
   }
   return out;
 }
@@ -214,9 +452,15 @@ function checkCodegenSentinels(outDir) {
   return checks;
 }
 
-function invokeCompiler(compilerBin, work, extraArgs) {
+function invokeCompiler(compilerBin, work, extraArgs, { noCache = false } = {}) {
   const isJsBin = compilerBin.endsWith('.js');
-  const fullArgs = ['--spago', '--no-cache', '--main', 'AppWip', ...extraArgs];
+  const fullArgs = [
+    '--spago',
+    ...(noCache ? ['--no-cache'] : []),
+    '--main',
+    'AppWip',
+    ...extraArgs,
+  ];
   const res = runCmd(
     isJsBin ? process.execPath : compilerBin,
     isJsBin ? [compilerBin, ...fullArgs] : fullArgs,
@@ -226,6 +470,78 @@ function invokeCompiler(compilerBin, work, extraArgs) {
     throw new Error(`AppWip compile failed (${compilerBin}):\n${res.stderr.slice(-2000)}`);
   }
   return res;
+}
+
+function locateBenchPurs(work) {
+  for (const rel of ['src/common/Bench.purs', 'src/Bench.purs']) {
+    const full = path.join(work, rel);
+    if (fs.existsSync(full)) return full;
+  }
+  throw new Error(
+    `Missing Bench.purs in workspace (checked src/common/Bench.purs and src/Bench.purs): ${work}`,
+  );
+}
+
+function applyEntryLiteralEdit(source) {
+  const anchor = 'Preparing benchmark fixtures outside the measured actions...';
+  if (source.includes(anchor)) {
+    return source.replace(
+      anchor,
+      'Preparing benchmark fixtures outside the measured actions [inc-literal]...',
+    );
+  }
+  const mutated = source.replace(/log "/, 'log "[inc-literal] ');
+  if (mutated === source) {
+    throw new Error('Failed to apply entryLiteral edit to AppWip.purs');
+  }
+  return mutated;
+}
+
+function applyEntryStructuralEdit(source) {
+  const pattern = /main :: Effect Unit\r?\nmain = do/;
+  if (!pattern.test(source)) {
+    throw new Error('Failed to locate main :: Effect Unit in AppWip.purs for entryStructural edit');
+  }
+  return source.replace(
+    pattern,
+    [
+      'benchGuardStructuralHelper :: String -> Effect Unit',
+      'benchGuardStructuralHelper msg = log msg',
+      '',
+      'main :: Effect Unit',
+      'main = do',
+      '  benchGuardStructuralHelper "inc-structural-guard"',
+    ].join('\n'),
+  );
+}
+
+function applySharedUtilityEdit(source) {
+  if (source.includes('Batch iterations: ')) {
+    return source.replace('Batch iterations: ', 'Batch iterations [inc-guard]: ');
+  }
+  if (source.includes('(Output & Warm-up)')) {
+    return source.replace('(Output & Warm-up)', '(Output & Warm-up [inc-guard])');
+  }
+  throw new Error('Failed to apply sharedUtility edit inside runBench in Bench.purs');
+}
+
+function summarizeIncrementalSample(sample) {
+  if (!sample) return null;
+  const optimizedModules = Array.isArray(sample.profile?.modules)
+    ? sample.profile.modules.filter((m) => m && m.source === 'optimized').length
+    : null;
+  return {
+    wallMs: Number(sample.wallMs.toFixed(3)),
+    backendTotalMs: sample.backendTotalMs,
+    muCompiled: sample.muCompiled,
+    muCached: sample.muCached,
+    muTotal: sample.muTotal,
+    cacheHits: sample.cacheHits,
+    cacheMisses: sample.cacheMisses,
+    cacheStores: sample.cacheStores,
+    profileStatus: sample.profile?.status ?? null,
+    optimizedModules,
+  };
 }
 
 function runAndValidateAppWip(polypursDir, work, outDir) {
@@ -275,10 +591,38 @@ function writeSummaryMarkdown(summaryPath, report) {
     '| Metric | Raw median (ms) | Probe median (ms) | Normalized ratio | Status |',
     '| --- | ---: | ---: | ---: | --- |',
     `| Compile Release | ${report.compile.release.rawMedianMs.toFixed(1)} | ${report.compile.release.probeMedianMs.toFixed(2)} | ${report.compile.release.normMedianRatio.toFixed(3)}x | ${report.evaluations.compile_release.status.toUpperCase()} (${report.evaluations.compile_release.reason}) |`,
-    `| Compile --dev | ${report.compile.dev.rawMedianMs.toFixed(1)} | ${report.compile.dev.probeMedianMs.toFixed(2)} | ${report.compile.dev.normMedianRatio.toFixed(3)}x | ${report.evaluations.compile_dev.status.toUpperCase()} (${report.evaluations.compile_dev.reason}) |`,
-    `| Runtime AppWip (${report.runtime.cases} cases) | ${report.runtime.rawMedianMs.toFixed(2)} | ${report.runtime.probeMedianMs.toFixed(2)} | ${report.runtime.normMedianRatio.toFixed(4)}x | ${report.evaluations.runtime.status.toUpperCase()} (${report.evaluations.runtime.reason}) |`,
-    '',
   ];
+  if (report.compile.dev && report.evaluations.compile_dev) {
+    lines.push(
+      `| Compile --dev | ${report.compile.dev.rawMedianMs.toFixed(1)} | ${report.compile.dev.probeMedianMs.toFixed(2)} | ${report.compile.dev.normMedianRatio.toFixed(3)}x | ${report.evaluations.compile_dev.status.toUpperCase()} (${report.evaluations.compile_dev.reason}) |`,
+    );
+  }
+  lines.push(
+    `| Runtime AppWip (${report.runtime.cases} cases) | ${report.runtime.rawMedianMs.toFixed(2)} | ${report.runtime.probeMedianMs.toFixed(2)} | ${report.runtime.normMedianRatio.toFixed(4)}x | ${report.evaluations.runtime.status.toUpperCase()} (${report.evaluations.runtime.reason}) |`,
+  );
+  if (report.incremental?.scenarios) {
+    const incRows = [
+      ['Incremental warm no-op (Release)', 'warmNoop', 'warm_noop'],
+      ['Incremental entry literal', 'entryLiteral', 'entry_literal'],
+      ['Incremental entry structural', 'entryStructural', 'entry_structural'],
+      ['Incremental shared utility (Bench)', 'sharedUtility', 'shared_utility'],
+      ['Incremental warm no-op (--dev)', 'devWarmNoop', 'dev_warm_noop'],
+    ];
+    for (const [label, sampleKey, checkKey] of incRows) {
+      const sample = report.incremental.scenarios[sampleKey];
+      const check = report.incremental.checks?.[checkKey];
+      if (!sample || !check || check.status === 'skipped') continue;
+      const cachePart =
+        sample.cacheHits != null
+          ? `, cache=${sample.cacheHits}h/${sample.cacheMisses}m/${sample.cacheStores}s`
+          : '';
+      const detail = `mu=${sample.muCompiled}/${sample.muTotal}${cachePart}, cap ${check.capMs} ms`;
+      lines.push(
+        `| ${label} | ${sample.wallMs.toFixed(1)} | - | - | ${check.status.toUpperCase()} (${detail}) |`,
+      );
+    }
+  }
+  lines.push('');
   if (Object.keys(report.abEscalations).length > 0) {
     lines.push('#### Pass-2 Paired ABBA Escalations', '');
     for (const [metric, ab] of Object.entries(report.abEscalations)) {
@@ -325,24 +669,25 @@ async function main() {
       if (/rewrite limit/i.test(stderr)) {
         failures.push(`Layer 1 ${label}: rewrite-limit warning emitted`);
       }
-      const profileLine = stderr
-        .split('\n')
-        .find((l) => l.includes('[purjs] build-profile:') && l.includes('{'));
-      if (!profileLine) {
+      const { profile } = parseCompileOutput(stderr);
+      if (!profile) {
         failures.push(`Layer 1 ${label}: missing --profile-build JSON line`);
         return;
       }
-      const parsed = JSON.parse(profileLine.slice(profileLine.indexOf('{')));
-      if (parsed.status !== 'completed') {
-        failures.push(`Layer 1 ${label}: build-profile status=${parsed.status}`);
+      if (profile.status !== 'completed') {
+        failures.push(`Layer 1 ${label}: build-profile status=${profile.status}`);
       }
     };
 
-    const measureCompile = (label, extraArgs) => {
+    const measureColdCompile = (label, outDir, extraArgs) => {
       let lastStderr = '';
+      const outPath = path.join(work, outDir);
       const m = measureInterleaved(
         () => {
-          const res = invokeCompiler(opts.bin, work, extraArgs);
+          fs.rmSync(outPath, { recursive: true, force: true });
+          const res = invokeCompiler(opts.bin, work, [...extraArgs, '--output', outDir], {
+            noCache: false,
+          });
           lastStderr = res.stderr;
           return { elapsedMs: res.wallMs, payload: null };
         },
@@ -355,8 +700,10 @@ async function main() {
       return m;
     };
 
-    const rel = measureCompile('Release', ['--profile-build', '--output', 'output']);
-    const dev = measureCompile('--dev', ['--dev', '--profile-build', '--output', 'output-dev']);
+    const rel = measureColdCompile('Release', 'output', ['--profile-build']);
+    const dev = opts.skipDevRun
+      ? null
+      : measureColdCompile('--dev', 'output-dev', ['--dev', '--profile-build']);
 
     const codeSizeBytes = measureCodeSizeBytes(path.join(work, 'output'));
     console.log(`Emitted Release JS code size: ${codeSizeBytes.toLocaleString()} B`);
@@ -476,38 +823,58 @@ async function main() {
       abPairs: 3,
       abWarmupPairs: 0,
       makeAbFns: () => ({
-        baseFn: () => ({
-          elapsedMs: invokeCompiler(opts.baseCompiler, work, ['--output', 'output-ab-base']).wallMs,
-        }),
-        headFn: () => ({
-          elapsedMs: invokeCompiler(opts.bin, work, ['--output', 'output-ab-head']).wallMs,
-        }),
+        baseFn: () => {
+          fs.rmSync(path.join(work, 'output-ab-base'), { recursive: true, force: true });
+          return {
+            elapsedMs: invokeCompiler(opts.baseCompiler, work, ['--output', 'output-ab-base'], {
+              noCache: true,
+            }).wallMs,
+          };
+        },
+        headFn: () => {
+          fs.rmSync(path.join(work, 'output-ab-head'), { recursive: true, force: true });
+          return {
+            elapsedMs: invokeCompiler(opts.bin, work, ['--output', 'output-ab-head'], {
+              noCache: true,
+            }).wallMs,
+          };
+        },
       }),
     });
 
-    evaluations.compile_dev = evalWithOptionalAb({
-      key: 'compile_dev',
-      kind: 'compile',
-      measured: dev,
-      baseNorm: baseDevNorm,
-      baseRawMs: baseline?.compile?.dev?.rawMedianMs ?? null,
-      fallbackCapMs: opts.devCompileCapMs,
-      abPairs: 3,
-      abWarmupPairs: 0,
-      makeAbFns: () => ({
-        baseFn: () => ({
-          elapsedMs: invokeCompiler(opts.baseCompiler, work, [
-            '--dev',
-            '--output',
-            'output-ab-dev-b',
-          ]).wallMs,
+    if (dev) {
+      evaluations.compile_dev = evalWithOptionalAb({
+        key: 'compile_dev',
+        kind: 'compile',
+        measured: dev,
+        baseNorm: baseDevNorm,
+        baseRawMs: baseline?.compile?.dev?.rawMedianMs ?? null,
+        fallbackCapMs: opts.devCompileCapMs,
+        abPairs: 3,
+        abWarmupPairs: 0,
+        makeAbFns: () => ({
+          baseFn: () => {
+            fs.rmSync(path.join(work, 'output-ab-dev-b'), { recursive: true, force: true });
+            return {
+              elapsedMs: invokeCompiler(
+                opts.baseCompiler,
+                work,
+                ['--dev', '--output', 'output-ab-dev-b'],
+                { noCache: true },
+              ).wallMs,
+            };
+          },
+          headFn: () => {
+            fs.rmSync(path.join(work, 'output-ab-dev-h'), { recursive: true, force: true });
+            return {
+              elapsedMs: invokeCompiler(opts.bin, work, ['--dev', '--output', 'output-ab-dev-h'], {
+                noCache: true,
+              }).wallMs,
+            };
+          },
         }),
-        headFn: () => ({
-          elapsedMs: invokeCompiler(opts.bin, work, ['--dev', '--output', 'output-ab-dev-h'])
-            .wallMs,
-        }),
-      }),
-    });
+      });
+    }
 
     evaluations.runtime = evalWithOptionalAb({
       key: 'runtime',
@@ -519,13 +886,74 @@ async function main() {
       abPairs: DEFAULT_THRESHOLDS.ab_pairs,
       abWarmupPairs: 0,
       makeAbFns: () => {
-        invokeCompiler(opts.baseCompiler, work, ['--output', 'output-base']);
+        fs.rmSync(path.join(work, 'output-base'), { recursive: true, force: true });
+        invokeCompiler(opts.baseCompiler, work, ['--output', 'output-base'], { noCache: true });
         return {
           baseFn: () => runAndValidateAppWip(opts.polypurs, work, 'output-base'),
           headFn: () => runAndValidateAppWip(opts.polypurs, work, 'output'),
         };
       },
     });
+
+    // Incremental cache invariants (.mu-cache + .purjs-cache) run AFTER runtime oracle
+    // validation and ABBA so output/ and sources stay untouched during runtime checks.
+    const runIncrementalCompile = (label, extraArgs) => {
+      const res = invokeCompiler(opts.bin, work, ['--profile-build', ...extraArgs], {
+        noCache: false,
+      });
+      if (/rewrite limit/i.test(res.stderr)) {
+        failures.push(`Layer 1 incremental (${label}): rewrite-limit warning emitted`);
+      }
+      const parsed = parseCompileOutput(res.stderr);
+      if (!parsed.profile) {
+        failures.push(`Layer 1 incremental (${label}): missing --profile-build JSON line`);
+      }
+      const sample = { wallMs: res.wallMs, ...parsed };
+      const cacheInfo =
+        sample.cacheHits != null
+          ? `, cache=${sample.cacheHits}h/${sample.cacheMisses}m/${sample.cacheStores}s`
+          : '';
+      console.log(
+        `Incremental ${label.padEnd(16)}: wall=${sample.wallMs.toFixed(1)} ms, backend=${sample.backendTotalMs ?? '?'} ms, mu=${sample.muCompiled ?? '?'}/${sample.muTotal ?? '?'}${cacheInfo}`,
+      );
+      return sample;
+    };
+
+    const warmNoop = runIncrementalCompile('warm_noop', ['--output', 'output']);
+    const devWarmNoop = opts.skipDevRun
+      ? null
+      : runIncrementalCompile('dev_warm_noop', ['--dev', '--output', 'output-dev']);
+
+    const appWipPath = path.join(work, 'src/AppWip.purs');
+    const benchPath = locateBenchPurs(work);
+    const origAppWip = fs.readFileSync(appWipPath, 'utf8');
+    const origBench = fs.readFileSync(benchPath, 'utf8');
+    let entryLiteral;
+    let entryStructural;
+    let sharedUtility;
+    try {
+      fs.writeFileSync(appWipPath, applyEntryLiteralEdit(origAppWip));
+      entryLiteral = runIncrementalCompile('entry_literal', ['--output', 'output']);
+
+      fs.writeFileSync(appWipPath, applyEntryStructuralEdit(origAppWip));
+      entryStructural = runIncrementalCompile('entry_structural', ['--output', 'output']);
+
+      fs.writeFileSync(benchPath, applySharedUtilityEdit(origBench));
+      sharedUtility = runIncrementalCompile('shared_utility', ['--output', 'output']);
+    } finally {
+      fs.writeFileSync(appWipPath, origAppWip);
+      fs.writeFileSync(benchPath, origBench);
+    }
+
+    const incrementalEval = evaluateIncrementalChecks({
+      warmNoop,
+      entryLiteral,
+      entryStructural,
+      sharedUtility,
+      devWarmNoop,
+      opts,
+    });
+    failures.push(...incrementalEval.failures);
 
     const stripPayload = (m) => {
       const { payload: _ignored, ...rest } = m;
@@ -540,7 +968,7 @@ async function main() {
       codeSizeBytes,
       compile: {
         release: stripPayload(rel),
-        dev: stripPayload(dev),
+        dev: dev ? stripPayload(dev) : null,
       },
       sentinels,
       runtime: {
@@ -549,6 +977,23 @@ async function main() {
         expectedCases,
         totalMs: Number(totalMs.toFixed(3)),
         fallbackCapMs: Number(fallbackRuntimeCapMs.toFixed(1)),
+      },
+      incremental: {
+        ok: incrementalEval.ok,
+        capsMs: {
+          warmNoop: opts.maxWarmNoopMs,
+          incSingle: opts.maxIncSingleMs,
+          incShared: opts.maxIncSharedMs,
+        },
+        scenarios: {
+          warmNoop: summarizeIncrementalSample(warmNoop),
+          entryLiteral: summarizeIncrementalSample(entryLiteral),
+          entryStructural: summarizeIncrementalSample(entryStructural),
+          sharedUtility: summarizeIncrementalSample(sharedUtility),
+          devWarmNoop: summarizeIncrementalSample(devWarmNoop),
+        },
+        checks: incrementalEval.checks,
+        failures: incrementalEval.failures,
       },
       evaluations,
       abEscalations,
@@ -578,7 +1023,18 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err?.stack || String(err));
-  process.exit(1);
-});
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isEntrypoint()) {
+  main().catch((err) => {
+    console.error(err?.stack || String(err));
+    process.exit(1);
+  });
+}
