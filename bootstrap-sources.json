@@ -12,9 +12,9 @@
   },
   "nativeHost": {
     "purust": {
-      "version": "1.0.0",
+      "version": "1.6.0",
       "url": "https://github.com/0x000000000000000000001/purust.git",
-      "rev": "bd66c3adb56bbb83d39f763486b4efef34285a8c"
+      "rev": "8c56bf0a60805c63e4c61c7a861d15ce86a835db"
     },
     "gopurs": {
       "version": "1.6.0",
