@@ -2,6 +2,21 @@
 
 All notable changes to `purjs` are documented in this file.
 
+## [1.1.0] - 2026-12-30
+
+- **Whole-program `Purlog.Demand` reachability, multi-root pruning, and stale output cleanup:**
+  - Integrated `Purlog.Demand` (`purlog` `v0.1.0`) for Release reachability analysis and dead-binding/dead-module pruning across PureScript and JS FFI references (`src/Purjs/Analysis/PurlogDemand.purs`, `src/Purjs/Analysis/PurlogDemand/Facts.purs`).
+  - Added `--roots <csv>` (repeatable) for multi-entry reachability and Release `Purlog.Demand` pruning across multiple entrypoints and library roots, wired into build selection and daemon cache keys (`docs/cli.md`, `tests/codegen/cli/multi-roots.mjs`).
+  - Added stale output pruning (`syncEmittedModules`) to remove obsolete emitted module directories when modules become unreachable or are deleted.
+- **Persistent build daemon (`purjs daemon` / `--daemon` / `--no-daemon`):**
+  - Integrated the Unix-socket build daemon (`src/Main/Daemon.{purs,js,rs}`) keeping warm in-memory `mu` workspace snapshots and incremental build state across CLI invocations while preserving byte-identical output with cold builds.
+- **Sharing-preserving TAST/AST passes and JS codegen optimizations:**
+  - TAST pipeline: sharing-preserving `ScopeWalk`/`Simplify` (`*Opt`) passes, `StaticSpec` worker deduplication, pure dead-branch let sinking, staged dict/effect bind flattening, and expanded `CountedEndoFusion`.
+  - Codegen and JsPass pipeline: bundle tree-shaking (`Purjs.Printer.BundleShake`), `Int32Array`/rope lowering, `SwitchLower`, `ThunkSink`, `InlineSmallTop`, `LambdaLift`, `DictCse`, `LetSplit`, closed-record TCO, `arrayBind`/`foldr`/`length-filter` fusion, adjacent `charAt`/`charCodeAt` fusion, `Maybe`/`Ord` deforestation, `Data.Array.ST.Partial` inlining, `fromCodePointArraySlice` streaming, branchless `mod`, and IIFE flattening/hoisting.
+- **Soundness, cache, and toolchain alignment:**
+  - Aligned `intDiv` and `Foreign.Object.lookup` semantics across `--dev` and Release, emitted `return undefined` after fall-through tail `ST`/`Effect` loops, preserved target binder idents in `floatCommonBranchAbs`, and included Spago/test/package/sources in the `.mu-cache` scope key.
+  - Aligned pinned `pbo` (`33a0496daf4d`) and `mu` (`de4211c43499`) toolchain revisions across `tools/check/toolchain.json`, `bootstrap-sources.json`, `flake.nix`, and `.github/workflows/check.yml`.
+
 ## [1.0.2] - 2026-12-23
 
 - **Large-corpus public self-compilation stress test:**
