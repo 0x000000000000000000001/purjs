@@ -65,7 +65,7 @@ cd ~ && rm -rf /tmp/purjs-try
 
 ## Quick start
 
-Install `purjs` globally:
+Install (or update) `purjs` globally:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/purjs/main/install.sh | sh

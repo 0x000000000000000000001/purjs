@@ -4,7 +4,7 @@
 
 ## 1. Install `purjs`
 
-Install the standalone native binary (Linux amd64, Linux arm64, or macOS arm64; SHA-256 verified automatically):
+Install (or update) the standalone native binary (Linux amd64, Linux arm64, or macOS arm64; SHA-256 verified automatically):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/0x000000000000000000001/purjs/main/install.sh | sh
